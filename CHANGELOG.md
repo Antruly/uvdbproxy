@@ -30,11 +30,13 @@
 - 事务缓冲加固：批量重放包在从库 BEGIN/COMMIT 中，失败自动 ROLLBACK 避免半截事务；缓冲上限 16 MiB/10000 条；事务内 DDL 会按隐式提交语义先重放缓冲再重放 DDL
 - 持久化事务 outbox：`tx-outbox.sqlite3`（0600/WAL），主库提交前写 prepared、成功后标记 committed、从库重放成功后删除；启动时自动恢复 committed 记录
 - 批量重放使用多语句往返（`CLIENT_MULTI_STATEMENTS`），减少从库 round trip；失败仍 BEGIN/ROLLBACK 保证原子性
+- 新增 `/api/ws` WebSocket 实时推送（需登录 Cookie）；控制页提供显式开关，开启后每秒推送状态与日志，关闭/断开回退 5 秒轮询
+- 设置页配置按通用/主库/从库分组；新增主从 TLS 模式/CA、sql_mode、read_join_ms、write_timeout_ms 配置项；mode 仅允许 mirror_test
+- 预处理语句兼容支持（COM_STMT_PREPARE/EXECUTE/CLOSE/RESET/SEND_LONG_DATA），SELECT 返回列元数据；多表 UPDATE/DELETE 路由修复；上游 TLS 支持 required/verify_ca/verify_identity
 
 尚未实现，计划在 0.1.x 后续完成：
 
 - 从库同步独立 worker/有界队列（目前主库响应可能等待从库）
-- 上游 TLS 选项
 - 模式 B 读写分离、模式 C 容灾
 - 从库引擎兼容性矩阵（MariaDB/Wodenbase）
-- 持久化 outbox；事务内 DDL、超大事务缓存上限与失败重放恢复
+- 异步从库重放、超大事务/outbox 崩溃窗口自动恢复
