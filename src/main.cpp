@@ -21,6 +21,7 @@
 #include "fsutil.h"
 #include "proxy.h"
 #include "sql_store.h"
+#include "tx_outbox.h"
 #include "state.h"
 #include "upstream.h"
 
@@ -301,6 +302,23 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Durable transaction outbox: survives crashes between primary COMMIT and
+  // replica replay. If it cannot be opened the proxy still forwards traffic;
+  // the in-memory buffer path remains available.
+  mdp::TxOutbox tx_outbox;
+  {
+    const std::string outbox_path = cfg.data_dir + "/tx-outbox.sqlite3";
+    std::string outbox_err;
+    if (!tx_outbox.open(outbox_path, &outbox_err)) {
+      std::fprintf(stderr, "[proxy] outbox disabled (%s): %s\n",
+                   outbox_path.c_str(), outbox_err.c_str());
+    } else if (mdp::recover_tx_outbox(&tx_outbox, cfg) > 0) {
+      std::fprintf(stderr,
+                   "[proxy] WARNING: outbox has unresolved committed/prepared "
+                   "transactions; check stderr and consider recompare/resync\n");
+    }
+  }
+
   std::cout << "uvdbproxy 0.1.0\n" << mdp::describe_config(cfg);
   if (mdp::has_remote_listen(cfg)) {
     std::cout << mdp::remote_warning(cfg);
@@ -334,7 +352,7 @@ int main(int argc, char** argv) {
   uvcpp::uvcpp_loop loop;
   loop.init();
 
-  mdp::ProxyContext ctx(cfg, &logger, &state, &auth, &sql_store);
+  mdp::ProxyContext ctx(cfg, &logger, &state, &auth, &sql_store, &tx_outbox);
   ctx.set_loop(&loop);
 
   uvcpp::uvcpp_tcp_server server(&loop);
@@ -416,6 +434,7 @@ int main(int argc, char** argv) {
             << std::flush;
 
   loop.run();
+  tx_outbox.close();
   sql_store.close();
   std::cout << "shutting down\n" << std::flush;
   return 0;

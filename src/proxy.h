@@ -15,6 +15,7 @@
 #include "config.h"
 #include "mysql_proto.h"
 #include "sql_store.h"
+#include "tx_outbox.h"
 #include "state.h"
 #include "upstream.h"
 
@@ -76,7 +77,8 @@ struct FailureCapture {
 class ProxyContext {
  public:
   ProxyContext(const Config& cfg, DiffLogger* logger, FailureState* state,
-               AuthStore* auth, SqlStore* sql_store = nullptr);
+               AuthStore* auth, SqlStore* sql_store = nullptr,
+               TxOutbox* tx_outbox = nullptr);
   ~ProxyContext();
 
   const Config& cfg() const { return cfg_; }
@@ -84,6 +86,7 @@ class ProxyContext {
   FailureState* state() const { return state_; }
   AuthStore* auth() const { return auth_; }
   SqlStore* sql_store() const { return sql_store_; }
+  TxOutbox* tx_outbox() const { return tx_outbox_; }
   uvcpp::uvcpp_loop* loop() const { return loop_; }
   uvcpp::uvcpp_tcp_server* server() const { return server_; }
   uint64_t next_connection_id() { return ++next_conn_id_; }
@@ -135,6 +138,7 @@ class ProxyContext {
   FailureState* state_;
   AuthStore* auth_;
   SqlStore* sql_store_;
+  TxOutbox* tx_outbox_;
   uvcpp::uvcpp_loop* loop_ = nullptr;
   uvcpp::uvcpp_tcp_server* server_ = nullptr;
   uint64_t next_conn_id_ = 0;
@@ -174,6 +178,13 @@ class WorkItem {
   std::string mirror_sql;
   // Buffered transaction replay: run each statement in order on one connection.
   std::vector<std::string> batch_sql;
+  // Durable outbox prepared before the primary COMMIT/DDL.
+  TxOutbox* outbox = nullptr;
+  std::string outbox_tx_id;
+  std::string outbox_db;
+  std::vector<std::string> outbox_sqls;
+  bool outbox_ddl = false;
+  bool multi_statements = false;
 
   // Session dispatch.
   ClientSession* session = nullptr;
@@ -353,6 +364,12 @@ class ClientSession {
   std::vector<std::string> tx_buffer_;
   std::size_t tx_buffer_bytes_ = 0;
   std::vector<std::pair<std::string, std::size_t>> tx_savepoints_;
+  std::string pending_outbox_tx_id_;
+  std::string pending_outbox_db_;
+  std::vector<std::string> pending_outbox_sqls_;
+  bool pending_outbox_ddl_ = false;
+  std::string completed_outbox_tx_id_;
+  std::string replay_outbox_tx_id_;
   void start_tx_buffer_replay(const std::string& label);
   UpstreamLink primary_;
   UpstreamLink mirror_;

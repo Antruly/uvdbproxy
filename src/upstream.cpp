@@ -5,6 +5,7 @@
 #include <mysql/mysql.h>
 
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 
 namespace mdp {
@@ -28,7 +29,7 @@ void apply_connection_options(MYSQL* m, const Config& cfg) {
 }
 
 MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
-                  std::string* err) {
+                  std::string* err, bool multi_statements) {
   MYSQL* m = mysql_init(nullptr);
   if (m == nullptr) {
     *err = "mysql_init failed (out of memory?)";
@@ -36,9 +37,11 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
   }
   apply_connection_options(m, cfg);
   const char* db = b.db.empty() ? nullptr : b.db.c_str();
+  const unsigned long client_flags =
+      multi_statements ? CLIENT_MULTI_STATEMENTS : 0;
   if (mysql_real_connect(m, b.host.c_str(), b.user.c_str(), b.password.c_str(),
-                         db, static_cast<unsigned int>(b.port), nullptr, 0) ==
-      nullptr) {
+                         db, static_cast<unsigned int>(b.port), nullptr,
+                         client_flags) == nullptr) {
     char codebuf[24];
     std::snprintf(codebuf, sizeof(codebuf), " (errno %u)", mysql_errno(m));
     *err = std::string("connect to ") + b.host + ":" +
@@ -100,11 +103,12 @@ void UpstreamConnection::disconnect() {
 }
 
 bool UpstreamConnection::connect(const BackendConfig& b, const Config& cfg,
-                                 std::string* err) {
+                                 std::string* err, bool multi_statements) {
   disconnect();
   cfg_ = cfg;
   backend_ = b;
-  MYSQL* m = do_connect(b, cfg, err);
+  multi_statements_ = multi_statements;
+  MYSQL* m = do_connect(b, cfg, err, multi_statements);
   if (m == nullptr) return false;
   mysql_ = m;
   current_db_ = b.db;
@@ -267,10 +271,81 @@ QueryResult UpstreamConnection::run_query(const std::string& sql,
   return out;
 }
 
+QueryResult UpstreamConnection::run_batch(
+    const std::vector<std::string>& statements, const std::string& db,
+    CancelToken* cancel) {
+  QueryResult out;
+  if (mysql_ == nullptr) {
+    out.set_error(2006, "HY000", "not connected");
+    return out;
+  }
+  if (db != current_db_) {
+    std::string err;
+    if (!select_db(db, &err)) {
+      out.set_error(1049, "42000", err);
+      return out;
+    }
+  }
+  // Send BEGIN + all statements in one COM_QUERY; then COMMIT separately.
+  std::string combined = "BEGIN";
+  for (const std::string& raw : statements) {
+    std::string stmt = raw;
+    while (!stmt.empty() &&
+           (stmt.back() == ';' ||
+            std::isspace(static_cast<unsigned char>(stmt.back())))) {
+      stmt.pop_back();
+    }
+    combined += "\n;\n";
+    combined += stmt;
+    combined += "\n";
+  }
+  if (mysql_real_query(mysql_, combined.data(),
+                       static_cast<unsigned long>(combined.size())) != 0) {
+    const int code = mysql_errno(mysql_);
+    out.set_error(code, mysql_sqlstate(mysql_) ? mysql_sqlstate(mysql_) : "HY000",
+                  mysql_error(mysql_) ? mysql_error(mysql_) : "batch failed");
+    last_error_ = out.error_message;
+    run_query("ROLLBACK", db, nullptr);
+    if (is_connection_error(code)) close_broken();
+    return out;
+  }
+  bool ok = true;
+  while (true) {
+    MYSQL_RES* res = mysql_store_result(mysql_);
+    if (res != nullptr) {
+      mysql_free_result(res);
+    } else if (mysql_field_count(mysql_) != 0) {
+      const int code = mysql_errno(mysql_);
+      out.set_error(code, mysql_sqlstate(mysql_) ? mysql_sqlstate(mysql_) : "HY000",
+                    mysql_error(mysql_) ? mysql_error(mysql_) : "batch result failed");
+      last_error_ = out.error_message;
+      ok = false;
+      if (is_connection_error(code)) close_broken();
+      break;
+    }
+    const int next = mysql_next_result(mysql_);
+    if (next > 0) {
+      const int code = mysql_errno(mysql_);
+      out.set_error(code, mysql_sqlstate(mysql_) ? mysql_sqlstate(mysql_) : "HY000",
+                    mysql_error(mysql_) ? mysql_error(mysql_) : "batch statement failed");
+      last_error_ = out.error_message;
+      ok = false;
+      if (is_connection_error(code)) close_broken();
+      break;
+    }
+    if (next < 0) break;
+  }
+  if (!ok) {
+    run_query("ROLLBACK", db, nullptr);
+    return out;
+  }
+  return run_query("COMMIT", db, cancel);
+}
+
 QueryResult UpstreamConnection::run_query_isolated(const std::string& sql,
                                                    const std::string& db) {
   std::string err;
-  MYSQL* m = do_connect(backend_, cfg_, &err);
+  MYSQL* m = do_connect(backend_, cfg_, &err, false);
   QueryResult out;
   if (m == nullptr) {
     out.set_error(2003, "HY000", err);
@@ -293,7 +368,7 @@ std::string UpstreamConnection::escape_string(const std::string& in) {
 QueryResult UpstreamConnection::probe(const std::string& sql,
                                       const std::string& db) {
   std::string err;
-  MYSQL* m = do_connect(backend_, cfg_, &err);
+  MYSQL* m = do_connect(backend_, cfg_, &err, false);
   QueryResult out;
   if (m == nullptr) {
     out.set_error(2003, "HY000", err);

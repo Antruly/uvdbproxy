@@ -144,38 +144,55 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           return;
         }
         if (!it->conn) it->conn.reset(new UpstreamConnection());
+        if (it->conn->connected() && it->multi_statements &&
+            !it->conn->multi_enabled()) {
+          // The pooled write connection was opened without multi-statements;
+          // reconnect once so a batch can use one round trip.
+          it->conn->disconnect();
+        }
         if (!it->conn->connected() &&
-            !it->conn->connect(it->backend, it->config, &it->connect_error)) {
+            !it->conn->connect(it->backend, it->config, &it->connect_error,
+                               it->multi_statements)) {
           it->connect_failed = true;
           it->result.set_error(2003, "HY000", it->connect_error);
           return;
         }
+        if (it->outbox != nullptr && !it->outbox_sqls.empty() &&
+            !it->outbox_tx_id.empty()) {
+          std::string oerr;
+          if (!it->outbox->prepare(it->outbox_tx_id, it->outbox_db,
+                                   it->outbox_sqls, &oerr)) {
+            it->result.set_error(
+                1105, "HY000",
+                "outbox prepare failed: " + oerr);
+            return;
+          }
+        }
         if (!it->batch_sql.empty()) {
-          QueryResult last = it->conn->run_query(
-              "BEGIN", it->db, it->cancel ? it->cancel.get() : nullptr);
-          if (last.ok) {
-            for (const std::string& statement : it->batch_sql) {
-              last = it->conn->run_query(
-                  statement, it->db,
-                  it->cancel ? it->cancel.get() : nullptr);
-              if (!last.ok) break;
-            }
-          }
-          if (last.ok) {
-            last = it->conn->run_query(
-                "COMMIT", it->db, it->cancel ? it->cancel.get() : nullptr);
-          } else {
-            QueryResult rb = it->conn->run_query(
-                "ROLLBACK", it->db, it->cancel ? it->cancel.get() : nullptr);
-            if (!rb.ok) {
-              last.error_message += " (rollback failed: " + rb.error_message + ")";
-            }
-          }
-          it->result = last;
+          it->result = it->conn->run_batch(
+              it->batch_sql, it->db,
+              it->cancel ? it->cancel.get() : nullptr);
         } else {
           it->result = it->conn->run_query(
               it->sql, it->db,
               it->cancel ? it->cancel.get() : nullptr);
+        }
+        if (it->outbox != nullptr && !it->outbox_tx_id.empty()) {
+          std::string oerr;
+          if (it->result.ok) {
+            if (!it->outbox->mark_committed(it->outbox_tx_id, &oerr)) {
+              std::fprintf(stderr,
+                           "[outbox] mark_committed %s failed: %s\n",
+                           it->outbox_tx_id.c_str(), oerr.c_str());
+            }
+          } else if (!it->outbox_ddl) {
+            it->outbox->discard(it->outbox_tx_id, &oerr);
+          } else {
+            std::fprintf(stderr,
+                         "[outbox] DDL transaction %s failed on primary; "
+                         "leaving prepared record\n",
+                         it->outbox_tx_id.c_str());
+          }
         }
         if (!it->batch_sql.empty()) {
           // Replay result is checked as a batch, not affected-row-by-row.
@@ -396,12 +413,13 @@ std::string build_write_failed_record(uint64_t connection_id,
 
 ProxyContext::ProxyContext(const Config& cfg, DiffLogger* logger,
                            FailureState* state, AuthStore* auth,
-                           SqlStore* sql_store)
+                           SqlStore* sql_store, TxOutbox* tx_outbox)
     : cfg_(cfg),
       logger_(logger),
       state_(state),
       auth_(auth),
-      sql_store_(sql_store) {
+      sql_store_(sql_store),
+      tx_outbox_(tx_outbox) {
   stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
   // Log records carry the replica engine so an experimental backend is
   // visible in the SQL log too, not just in /api/status.
@@ -990,6 +1008,11 @@ void ClientSession::start_command() {
   primary_read_ms_ = 0;
   write_primary_ms_ = 0;
   pending_mirror_sql_.clear();
+  pending_outbox_tx_id_.clear();
+  pending_outbox_db_.clear();
+  pending_outbox_sqls_.clear();
+  pending_outbox_ddl_ = false;
+  completed_outbox_tx_id_.clear();
   read_job_.reset();
   write_job_.reset();
 
@@ -1071,6 +1094,26 @@ void ClientSession::start_command() {
       start_mirror(read_job_);
     }
   }
+  if (ctx_->tx_outbox() != nullptr && !ctx_->wodenbase_failed() &&
+      tx_buffer_mode_ && !tx_buffer_.empty()) {
+    const int ac_for_outbox = parse_autocommit_setting(lower_sql);
+    const bool outbox_commit = first_kw == "COMMIT" && !rollback_to;
+    const bool outbox_ac1 = ac_for_outbox == 1 && autocommit_off_;
+    const bool outbox_ddl = is_ddl_keyword(first_kw) &&
+                            lower_sql.find("temporary") == std::string::npos;
+    if (outbox_commit || outbox_ac1 || outbox_ddl) {
+      pending_outbox_sqls_ = tx_buffer_;
+      if (outbox_ddl && cmd_route_.dual) {
+        pending_outbox_sqls_.push_back(cmd_.sql);
+      }
+      pending_outbox_ddl_ = outbox_ddl;
+      pending_outbox_tx_id_ =
+          std::to_string(connection_id_) + "-" + std::to_string(now_ms()) +
+          "-" + std::to_string(++token_seq_);
+      pending_outbox_db_ =
+          current_db_.empty() ? ctx_->cfg().target_db : current_db_;
+    }
+  }
   start_mysql(cmd_.sql);
 }
 
@@ -1083,6 +1126,11 @@ void ClientSession::start_mysql(const std::string& sql) {
   item->config = ctx_->cfg();
   item->sql = sql;
   item->db = current_db_;
+  item->outbox = ctx_->tx_outbox();
+  item->outbox_tx_id = pending_outbox_tx_id_;
+  item->outbox_db = pending_outbox_db_;
+  item->outbox_sqls = pending_outbox_sqls_;
+  item->outbox_ddl = pending_outbox_ddl_;
   item->rewrite_on_update =
       !cmd_is_read_ && cmd_route_.dual && cmd_class_.first_keyword == "UPDATE";
   item->session = this;
@@ -1116,6 +1164,7 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   const uint64_t token = item->token;
   const bool was_init_db = cmd_.kind == QueuedCommand::Kind::kInitDb;
   pending_mirror_sql_ = item->mirror_sql;
+  completed_outbox_tx_id_ = item->outbox_tx_id;
   delete item;
 
   if (conn && conn->connected()) {
@@ -1497,6 +1546,8 @@ void ClientSession::start_tx_buffer_replay(const std::string& label) {
   std::vector<std::string> batch;
   batch.swap(tx_buffer_);
   tx_buffer_bytes_ = 0;
+  replay_outbox_tx_id_ = completed_outbox_tx_id_;
+  completed_outbox_tx_id_.clear();
   if (batch.empty()) {
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -1550,6 +1601,7 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     item->sql = job->sql;
     item->db = current_db_;
     item->batch_sql = job->batch_sqls;
+    item->multi_statements = job->batch;
     item->session = this;
     item->alive = alive_;
     item->token = job->token;
@@ -1715,6 +1767,14 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   }
   if (write_job_->batch) {
     emit_job_record(write_job_, "success", elapsed, std::string());
+    if (ctx_->tx_outbox() != nullptr && !replay_outbox_tx_id_.empty()) {
+      std::string oerr;
+      if (!ctx_->tx_outbox()->mark_applied(replay_outbox_tx_id_, &oerr)) {
+        std::fprintf(stderr, "[outbox] mark_applied %s failed: %s\n",
+                     replay_outbox_tx_id_.c_str(), oerr.c_str());
+      }
+    }
+    replay_outbox_tx_id_.clear();
     ctx_->stats().writes_equal++;
     send_result(cmd_.seq, write_primary_);
     finish_command();

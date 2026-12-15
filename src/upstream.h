@@ -43,15 +43,21 @@ class UpstreamConnection {
   UpstreamConnection& operator=(const UpstreamConnection&) = delete;
 
   // Connects to `b`. Returns false with *err set (never includes the password).
-  bool connect(const BackendConfig& b, const Config& cfg, std::string* err);
+  bool connect(const BackendConfig& b, const Config& cfg, std::string* err,
+               bool multi_statements = false);
   void disconnect();
   bool connected() const { return mysql_ != nullptr; }
+  bool multi_enabled() const { return multi_statements_; }
 
   // Runs `sql`, selecting `db` for the statement if non-empty and different
   // from the connection's current database. Blocking. If *cancel is set, the
   // result is abandoned as soon as the token flips.
   QueryResult run_query(const std::string& sql, const std::string& db,
                         CancelToken* cancel);
+  // Runs a batch inside BEGIN/COMMIT using one multi-statement round trip for
+  // the body (connection must have been opened with multi_statements=true).
+  QueryResult run_batch(const std::vector<std::string>& statements,
+                        const std::string& db, CancelToken* cancel);
   // Runs `sql` on a separate connection with autocommit off and rolls back.
   // Used only to test that a cancellation path works; not used by the proxy.
   QueryResult run_query_isolated(const std::string& sql,
@@ -78,6 +84,7 @@ class UpstreamConnection {
   void close_broken();
   static void kill_native(MYSQL* m);
 
+  bool multi_statements_ = false;
   MYSQL* mysql_;  // opaque MYSQL* kept out of the header's C++ surface
   Config cfg_;
   BackendConfig backend_;

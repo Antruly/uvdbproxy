@@ -157,6 +157,41 @@ ON UPDATE 时间同步测试: 11 checks, 0 failures（修复后）
 外键 / 触发器 / 存储过程 观察实验已完成
 ```
 
+
+## 持久化事务 outbox（2026-12-16 补充）
+
+事务缓冲新增 `tx-outbox.sqlite3`（数据目录，0600，WAL，`synchronous=NORMAL`）：
+
+1. 在主库 COMMIT / 隐式提交的 DDL 前，worker 先把缓冲 SQL 以 `prepared` 状态写入 outbox
+   （一个 SQLite 事务，包含全部语句）；
+2. 主库成功后标记为 `committed`；主库失败则丢弃（DDL 失败保留 prepared，见下）；
+3. 从库批量重放成功后再删除 outbox 记录；
+4. 代理启动时 `recover_tx_outbox()` 会按入队顺序重放 `committed` 记录；`prepared` 记录说明
+   代理在“主库 COMMIT 成功但尚未标记 committed”之间崩溃，属于语义不明确，启动时打印警告，
+   不盲目重放，需人工 `recompare/resync` 确认。
+
+已验证：手工向 outbox 注入一条 `committed` 记录（`INSERT INTO t VALUES (999,'recover')`）后重启
+代理，启动恢复自动在 Wodenbase 重放成功，outbox 清理为 0 行。
+
+批量重放改用多语句一次发送（mirror 写连接启用 `CLIENT_MULTI_STATEMENTS`）：`BEGIN + 全部缓冲
+语句` 一次往返，再单独 `COMMIT`；失败仍 `ROLLBACK`。
+
+## 性能对比（本机，MySQL 8.0.46 → Wodenbase 1.1.0 debug）
+
+用同一持久连接、同一张表，100 次事务（每次 5 条 INSERT）+ 300 次主键 SELECT + 50 次自动提交
+INSERT，直接连 MySQL 与经代理对比（第二轮预热后）：
+
+```text
+事务(5 条 INSERT): 直连约 1.4 ms/事务；经代理约 8.3~10.4 ms/事务
+主键 SELECT:       直连约 0.07 ms；经代理约 0.6~0.7 ms
+自动提交 INSERT:   直连约 1.1 ms；经代理约 3.0 ms
+```
+
+事务路径的额外时间主要是 Wodenbase 重放 5 条 INSERT 的执行时间（实测批量重放 replica_ms 约
+7.5 ms；单条自动提交 INSERT 的 replica_ms 约 2 ms），不是代理解析或 SQLite 写入。outbox 写入
+开销被批量多语句重放抵消，事务延迟与加 outbox 前基本持平；要在保持“从库必须真正写入并可比对”
+的前提下继续接近直连，下一步需要异步重放（提交先返回、从库按 outbox 顺序追赶）或从库侧优化。
+
 ## 已知边界
 
 - Wodenbase 目前验证了常规 SQL、JSON/ENUM/SET/BLOB、外键、基础触发器和存储过程调用；
