@@ -1,0 +1,156 @@
+cmake_minimum_required(VERSION 3.20)
+project(uvdbproxy VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# --- libuvcpp -------------------------------------------------------------
+if(MINGW)
+  if(NOT UVCPP_ROOT)
+    message(FATAL_ERROR "MinGW build needs -DUVCPP_ROOT=<libuvcpp mingw prefix>")
+  endif()
+  set(UVP_UVCPP_TARGET "${UVCPP_ROOT}/lib/libuvcpp.dll.a")
+  if(NOT EXISTS "${UVP_UVCPP_TARGET}")
+    message(FATAL_ERROR "libuvcpp MinGW import library not found: ${UVP_UVCPP_TARGET}")
+  endif()
+  include_directories("${UVCPP_ROOT}/include")
+  set(UVP_UVCPP_ROUTE "MinGW prebuilt (${UVCPP_ROOT})")
+else()
+  # libuvcpp is located either through its CMake package or, for prebuilt
+  # release archives, through pkg-config. Both routes are kept.
+  option(UVP_USE_PKGCONFIG "Force the pkg-config route for libuvcpp" OFF)
+  if(NOT UVP_USE_PKGCONFIG)
+    find_package(uvcpp 1.7.0 CONFIG QUIET)
+  endif()
+
+  if(uvcpp_FOUND)
+    set(UVP_UVCPP_TARGET uvcpp::uvcpp)
+    set(UVP_UVCPP_ROUTE "CMake package (${uvcpp_DIR})")
+  else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(UVCPP REQUIRED IMPORTED_TARGET "uvcpp>=1.7.0")
+    set(UVP_UVCPP_TARGET PkgConfig::UVCPP)
+    set(UVP_UVCPP_ROUTE "pkg-config (${UVCPP_VERSION})")
+  endif()
+endif()
+
+message(STATUS "uvp: libuvcpp via ${UVP_UVCPP_ROUTE}")
+
+# --- libmysqlclient -------------------------------------------------------
+if(MINGW)
+  # A MariaDB Connector/C Windows drop has include/mysql/mysql.h and
+  # libdllimp/libdll (import library and runtime DLL).
+  set(MYSQLCLIENT_ROOT "" CACHE PATH
+      "MariaDB Connector/C Windows prefix (include/mysql and libdllimp)")
+  set(MYSQLCLIENT_INCLUDE_DIR "${MYSQLCLIENT_ROOT}/include")
+  set(MYSQLCLIENT_LIBRARY "${MYSQLCLIENT_ROOT}/libdllimp")
+  if(NOT EXISTS "${MYSQLCLIENT_INCLUDE_DIR}/mysql/mysql.h")
+    message(FATAL_ERROR "mysql.h not found under ${MYSQLCLIENT_INCLUDE_DIR}")
+  endif()
+  if(NOT EXISTS "${MYSQLCLIENT_LIBRARY}")
+    message(FATAL_ERROR "MariaDB import library not found: ${MYSQLCLIENT_LIBRARY}")
+  endif()
+else()
+  # The local development drop ships headers under <root>/include/mysql and a
+  # static archive under <root>/lib/x86_64-linux-gnu. Its libmysqlclient.so is
+  # a dangling symlink, so a static archive is preferred when present and a
+  # shared library only when one really resolves.
+  set(MYSQLCLIENT_ROOT "" CACHE PATH
+      "Prefix whose include/mysql/mysql.h and lib*/libmysqlclient.* are used")
+
+  find_path(MYSQLCLIENT_INCLUDE_DIR
+    NAMES mysql/mysql.h
+    HINTS "${MYSQLCLIENT_ROOT}/include"
+          "${MYSQLCLIENT_ROOT}/usr/include"
+          /home/zwy/.local/mysqlclient-dev/usr/include
+    DOC "Directory containing mysql/mysql.h")
+
+  set(_mysql_static_candidates
+    "${MYSQLCLIENT_ROOT}/lib/x86_64-linux-gnu/libmysqlclient.a"
+    "${MYSQLCLIENT_ROOT}/usr/lib/x86_64-linux-gnu/libmysqlclient.a"
+    "${MYSQLCLIENT_ROOT}/lib/libmysqlclient.a"
+    "${MYSQLCLIENT_ROOT}/usr/lib/libmysqlclient.a")
+  set(MYSQLCLIENT_LIBRARY "")
+  foreach(_cand ${_mysql_static_candidates})
+    if(EXISTS "${_cand}")
+      set(MYSQLCLIENT_LIBRARY "${_cand}")
+      break()
+    endif()
+  endforeach()
+  if(NOT MYSQLCLIENT_LIBRARY)
+    find_library(MYSQLCLIENT_LIBRARY
+      NAMES mysqlclient
+      HINTS "${MYSQLCLIENT_ROOT}/lib/x86_64-linux-gnu"
+            "${MYSQLCLIENT_ROOT}/usr/lib/x86_64-linux-gnu"
+            "${MYSQLCLIENT_ROOT}/lib"
+            "${MYSQLCLIENT_ROOT}/usr/lib")
+  endif()
+
+  if(NOT MYSQLCLIENT_INCLUDE_DIR OR NOT MYSQLCLIENT_LIBRARY)
+    message(FATAL_ERROR
+      "libmysqlclient not found. Pass -DMYSQLCLIENT_ROOT=<prefix> whose "
+      "include/mysql/mysql.h and lib*/libmysqlclient.* live.")
+  endif()
+  find_package(OpenSSL REQUIRED)
+  find_package(ZLIB REQUIRED)
+endif()
+
+find_package(Threads REQUIRED)
+message(STATUS "libmysqlclient: ${MYSQLCLIENT_LIBRARY}")
+message(STATUS "libmysqlclient headers: ${MYSQLCLIENT_INCLUDE_DIR}")
+
+add_executable(uvdbproxy
+  src/main.cpp
+  src/config.cpp
+  src/mysql_proto.cpp
+  src/compare.cpp
+  src/dashboard.cpp
+  src/upstream.cpp
+  src/state.cpp
+  src/proxy.cpp
+)
+
+target_include_directories(uvdbproxy PRIVATE
+  "${MYSQLCLIENT_INCLUDE_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+if(MINGW)
+  target_link_libraries(uvdbproxy PRIVATE
+    ${UVP_UVCPP_TARGET}
+    "${MYSQLCLIENT_LIBRARY}"
+    ws2_32 secur32 crypt32 advapi32 iphlpapi userenv shell32 ole32
+    Threads::Threads)
+else()
+  target_link_libraries(uvdbproxy PRIVATE
+    ${UVP_UVCPP_TARGET}
+    uv
+    "${MYSQLCLIENT_LIBRARY}"
+    OpenSSL::SSL OpenSSL::Crypto
+    ZLIB::ZLIB
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+    resolv
+    m)
+endif()
+
+# The static libmysqlclient also needs zstd on Ubuntu builds of the client.
+if(NOT MINGW)
+  find_library(ZSTD_LIBRARY NAMES zstd)
+  if(ZSTD_LIBRARY)
+    target_link_libraries(uvdbproxy PRIVATE "${ZSTD_LIBRARY}")
+  endif()
+endif()
+
+# glibc resolves a dependency's own dependencies from that library's
+# DT_RUNPATH; the prebuilt libuvcpp ships as a shared object next to its
+# dependencies. Keep the legacy DT_RPATH tag so the build-tree binary starts.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(uvdbproxy PRIVATE "LINKER:--disable-new-dtags")
+endif()
+
+if(MSVC)
+  target_compile_options(uvdbproxy PRIVATE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(uvdbproxy PRIVATE -Wall -Wextra -Wpedantic)
+endif()

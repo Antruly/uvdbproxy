@@ -1,0 +1,123 @@
+<p align="center">
+  <img src="docs/logo.svg" width="320" alt="uvdbproxy">
+</p>
+
+# uvdbproxy
+
+一个用 C++ 写的 **MySQL 主从代理与从库验证服务**。应用连接 uvdbproxy，主库负责完整读写；
+同一个写操作同步到从库/测试库，用来验证从库的数据一致性、稳定性和性能。
+
+构建在 [libuvcpp](https://github.com/Antruly/libuvcpp) 之上：代理协议、事件循环和上游 MySQL
+客户端来自 libuvcpp，uvdbproxy 负责路由、鉴权、主从同步支路、对比和运维控制台。
+
+- 许可证：**MIT**
+- 状态：**0.1.x（开发中）**，仅实现主从测试模式
+- 首个版本：**0.1.0**
+- 当前数据库：**MySQL 8**
+- 仓库：<https://github.com/Antruly/uvdbproxy>
+- 设计 issue：<https://github.com/Antruly/uvdbproxy/issues/1>
+
+> 从库在 0.1.0 中只用于**测试和一致性验证**，不作为生产读库，也不承诺故障接管。
+> 从库异常不会影响主库业务；从库与主库不一致时，只停止从库支路。
+
+---
+
+## 它是什么，不是什么
+
+| 是 | 不是 |
+|---|---|
+| MySQL 主库读写代理 | 不是通用数据库网关 |
+| 主库写入到从库/测试库的同步验证工具 | 不是 MySQL 原生复制的替代品 |
+| 默认只监听 `127.0.0.1` 的本地服务 | 不是默认对公网开放的服务 |
+| 带管理员初始化、登录和配置控制台 | 不是无认证的裸转发器 |
+| 主库权威，从库支路可随时降级 | 0.1.0 不做自动故障切换 |
+
+## 模式
+
+### 模式 A：主从测试模式（0.1.0）
+
+```text
+应用 -> uvdbproxy -> MySQL 主库（读 + 写，权威）
+                       └── 写 SQL -> 从库/测试库（仅同步验证）
+```
+
+- 所有读、写走主库。
+- 写成功后，从库支路按顺序执行同一份写 SQL。
+- 从库结果只用于对比，不返回给应用。
+- 从库失败、超时、数据不一致：停止从库支路并显示原因，主库继续。
+
+### 模式 B：读写分离（计划）
+
+写走主库，读按权重在主库/从库之间负载均衡；权重 1–10，默认 1:1。
+需要处理复制延迟、事务边界和读己之写。
+
+### 模式 C：容灾模式（计划）
+
+写走主库，读走负载均衡；主库故障时从库接管全部功能并邮件告警。
+需要明确的故障判定、提升流程和 RPO/RTO。
+
+详见 [`docs/MODES.md`](docs/MODES.md)；完整计划见 [issue #1](https://github.com/Antruly/uvdbproxy/issues/1)。
+
+## 快速开始
+
+依赖：CMake ≥ 3.20、C++17 编译器、libuvcpp（含 Web/DB 模块）、libmariadb/libmysqlclient。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DUVCPP_ROOT=$HOME/.local/opt/libuvcpp
+cmake --build build -j
+```
+
+首次启动会在数据目录创建配置，并要求在浏览器中完成管理员初始化：
+
+```bash
+./build/uvdbproxy --data-dir ~/.local/share/uvdbproxy
+# 打开 http://127.0.0.1:3308/ 完成 setup
+```
+
+默认监听：
+
+```text
+MySQL 代理：127.0.0.1:3307
+管理控制台：127.0.0.1:3308
+```
+
+只有显式配置 `--bind 0.0.0.0` 才会监听所有地址；此时必须配置认证和 TLS，控制台会显示高风险提示。
+
+## 安全
+
+- 首次启动必须设置管理员账号密码。
+- MySQL 客户端连接代理必须使用代理访问账号，不能接受任意用户名/密码。
+- 默认仅回环监听。
+- 上游 MySQL TLS 可配置；不安全的远程明文连接会被拒绝或明确告警。
+- 凭据只保存在服务端 `0600` 文件中，日志和控制台不回显明文。
+- 详细边界见 [`SECURITY.md`](SECURITY.md)。
+
+## 数据与日志
+
+- 配置、管理员哈希、代理用户和 SQLite 计时数据默认放在 `--data-dir`。
+- SQL 计时采用有界队列 + 批量 SQLite 写入，不阻塞代理转发。
+- 从库同步支路使用独立队列/线程，有队列上限和超时。
+- 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；持久化 outbox 在后续版本实现。
+
+## 开发
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+贡献前请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。提交、PR、issue 使用维护者本人身份。
+
+## 版本规则
+
+- 第一位：大版本迭代，暂不计划。
+- 第二位：正式发布 / 大功能更新。
+- 第三位：小功能、修复、测试版；每次打包递增。
+
+当前：`VERSION` = `0.1.0`。
+
+## 许可证
+
+MIT，见 [`LICENSE`](LICENSE)。

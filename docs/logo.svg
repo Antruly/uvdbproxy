@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 96" role="img" aria-label="uvdbproxy">
+  <rect x="8" y="16" width="64" height="64" rx="16" fill="#0f766e"/>
+  <g fill="none" stroke="#ccfbf1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 34h12l4 8 4-8h12"/>
+    <path d="M24 48h32"/>
+    <path d="M24 62h12l4-8 4 8h12"/>
+  </g>
+  <text x="88" y="50" fill="#0f172a" font-family="Segoe UI, PingFang SC, sans-serif" font-size="30" font-weight="700">uvdbproxy</text>
+  <text x="90" y="72" fill="#64748b" font-family="Segoe UI, PingFang SC, sans-serif" font-size="13">MySQL primary / replica proxy</text>
+</svg>

@@ -1,0 +1,10 @@
+build/
+build-*/
+data/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+proxy-outbox.sqlite3
+.DS_Store
+__pycache__/

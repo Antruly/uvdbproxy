@@ -1,0 +1,425 @@
+#include "upstream.h"
+
+#include "compare.h"  // json_quote
+
+#include <mysql/mysql.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace mdp {
+namespace {
+
+void apply_connection_options(MYSQL* m, const Config& cfg) {
+  unsigned int ct = static_cast<unsigned int>(cfg.connect_timeout_sec);
+  unsigned int rt = static_cast<unsigned int>(
+      (cfg.read_background_ms + 999) / 1000 > 0
+          ? (cfg.read_background_ms + 999) / 1000
+          : 1);
+  unsigned int wt = 30;
+  mysql_options(m, MYSQL_OPT_CONNECT_TIMEOUT, &ct);
+  mysql_options(m, MYSQL_OPT_READ_TIMEOUT, &rt);
+  mysql_options(m, MYSQL_OPT_WRITE_TIMEOUT, &wt);
+  mysql_options(m, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+#if defined(MYSQL_OPT_SSL_MODE)
+  unsigned int ssl_mode = SSL_MODE_DISABLED;
+  mysql_options(m, MYSQL_OPT_SSL_MODE, &ssl_mode);
+#endif
+}
+
+MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
+                  std::string* err) {
+  MYSQL* m = mysql_init(nullptr);
+  if (m == nullptr) {
+    *err = "mysql_init failed (out of memory?)";
+    return nullptr;
+  }
+  apply_connection_options(m, cfg);
+  const char* db = b.db.empty() ? nullptr : b.db.c_str();
+  if (mysql_real_connect(m, b.host.c_str(), b.user.c_str(), b.password.c_str(),
+                         db, static_cast<unsigned int>(b.port), nullptr, 0) ==
+      nullptr) {
+    char codebuf[24];
+    std::snprintf(codebuf, sizeof(codebuf), " (errno %u)", mysql_errno(m));
+    *err = std::string("connect to ") + b.host + ":" +
+           std::to_string(b.port) + " failed: " + mysql_error(m) + codebuf;
+    mysql_close(m);
+    return nullptr;
+  }
+  if (mysql_set_character_set(m, "utf8mb4") != 0) {
+    *err = std::string("SET NAMES utf8mb4 failed: ") + mysql_error(m);
+    mysql_close(m);
+    return nullptr;
+  }
+  if (!b.session_sql_mode.empty()) {
+    std::string escaped(b.session_sql_mode.size() * 2 + 1, '\0');
+    const unsigned long n = mysql_real_escape_string(
+        m, &escaped[0], b.session_sql_mode.data(),
+        static_cast<unsigned long>(b.session_sql_mode.size()));
+    escaped.resize(n);
+    const std::string stmt = "SET SESSION sql_mode='" + escaped + "'";
+    if (mysql_real_query(m, stmt.data(), static_cast<unsigned long>(stmt.size())) != 0) {
+      *err = std::string("SET SESSION sql_mode failed: ") + mysql_error(m);
+      mysql_close(m);
+      return nullptr;
+    }
+    MYSQL_RES* r = mysql_store_result(m);
+    if (r != nullptr) mysql_free_result(r);
+  }
+  return m;
+}
+
+ColumnDef field_to_column(const MYSQL_FIELD& f) {
+  ColumnDef c;
+  c.catalog.assign(f.catalog ? f.catalog : "def");
+  c.schema.assign(f.db ? f.db : "");
+  c.table.assign(f.table ? f.table : "");
+  c.org_table.assign(f.org_table ? f.org_table : "");
+  c.name.assign(f.name ? f.name : "");
+  c.org_name.assign(f.org_name ? f.org_name : "");
+  c.charset = static_cast<uint16_t>(f.charsetnr);
+  c.length = static_cast<uint32_t>(f.length);
+  c.type = static_cast<uint8_t>(f.type);
+  c.flags = static_cast<uint16_t>(f.flags);
+  c.decimals = static_cast<uint8_t>(f.decimals);
+  return c;
+}
+
+}  // namespace
+
+UpstreamConnection::UpstreamConnection() : mysql_(nullptr) {}
+
+UpstreamConnection::~UpstreamConnection() { disconnect(); }
+
+void UpstreamConnection::disconnect() {
+  if (mysql_ != nullptr) {
+    mysql_close(mysql_);
+    mysql_ = nullptr;
+  }
+  current_db_.clear();
+}
+
+bool UpstreamConnection::connect(const BackendConfig& b, const Config& cfg,
+                                 std::string* err) {
+  disconnect();
+  cfg_ = cfg;
+  backend_ = b;
+  MYSQL* m = do_connect(b, cfg, err);
+  if (m == nullptr) return false;
+  mysql_ = m;
+  current_db_ = b.db;
+  const char* ver = mysql_get_server_info(m);
+  server_version_.assign(ver ? ver : "");
+  return true;
+}
+
+bool UpstreamConnection::select_db(const std::string& db, std::string* err) {
+  if (mysql_ == nullptr) {
+    *err = "not connected";
+    return false;
+  }
+  if (db == current_db_) return true;
+  std::string stmt = "USE `";
+  for (char c : db) {
+    if (c == '`') stmt += "``";
+    else stmt += c;
+  }
+  stmt += "`";
+  if (mysql_real_query(mysql_, stmt.data(), stmt.size()) != 0) {
+    *err = std::string(mysql_error(mysql_));
+    return false;
+  }
+  if (mysql_field_count(mysql_) != 0) {
+    MYSQL_RES* r = mysql_store_result(mysql_);
+    if (r) mysql_free_result(r);
+  }
+  current_db_ = db;
+  return true;
+}
+
+void UpstreamConnection::close_broken() {
+  if (mysql_ != nullptr) {
+    mysql_close(mysql_);
+    mysql_ = nullptr;
+  }
+  current_db_.clear();
+}
+
+namespace {
+
+bool is_connection_error(int code) {
+  // 2003: can't connect / server handshake failed
+  // 2006: server has gone away
+  // 2013: lost connection during query
+  // 2055: lost connection at reading/parsing packets
+  return code == 2003 || code == 2006 || code == 2013 || code == 2055;
+}
+
+}  // namespace
+
+QueryResult UpstreamConnection::run_on(MYSQL* m, const std::string& sql,
+                                       bool store_rows, CancelToken* cancel) {
+  QueryResult out;
+  if (mysql_real_query(m, sql.data(), static_cast<unsigned long>(sql.size())) !=
+      0) {
+    const int code = mysql_errno(m);
+    out.set_error(code, mysql_sqlstate(m) ? mysql_sqlstate(m) : "HY000",
+                  mysql_error(m) ? mysql_error(m) : "unknown upstream error");
+    last_error_ = out.error_message;
+    // A dead pooled connection must not be reused: otherwise every later
+    // write keeps returning the same 2003/2013 without ever reconnecting.
+    if (is_connection_error(code)) close_broken();
+    return out;
+  }
+  if (!store_rows) {
+    out.ok = true;
+    out.affected_rows = static_cast<uint64_t>(mysql_affected_rows(m));
+    out.last_insert_id = static_cast<uint64_t>(mysql_insert_id(m));
+    return out;
+  }
+
+  MYSQL_RES* res = mysql_store_result(m);
+  if (res == nullptr) {
+    if (mysql_field_count(m) != 0) {
+      const int code = mysql_errno(m) ? mysql_errno(m) : 2013;
+      out.set_error(code, mysql_sqlstate(m) ? mysql_sqlstate(m) : "HY000",
+                    mysql_error(m) ? mysql_error(m) : "store_result failed");
+      last_error_ = out.error_message;
+      if (is_connection_error(code)) close_broken();
+      return out;
+    }
+    out.ok = true;
+    out.affected_rows = static_cast<uint64_t>(mysql_affected_rows(m));
+    out.last_insert_id = static_cast<uint64_t>(mysql_insert_id(m));
+    return out;
+  }
+
+  const unsigned int nf = mysql_num_fields(res);
+  MYSQL_FIELD* fields = mysql_fetch_fields(res);
+  out.columns.reserve(nf);
+  for (unsigned int i = 0; i < nf; ++i) {
+    out.columns.push_back(field_to_column(fields[i]));
+  }
+
+  MYSQL_ROW row = nullptr;
+  while ((row = mysql_fetch_row(res)) != nullptr) {
+    if (cancel != nullptr && cancel->requested()) {
+      // Abandon the transfer: kill our side of the socket so the server stops
+      // writing rows we are not going to use, and report a cancellation as a
+      // network-class error. The connection is unusable afterwards.
+      mysql_free_result(res);
+      kill_native(m);
+      out.set_error(1317, "70100", "query interrupted (proxy cancelled)");
+      out.ok = false;
+      last_error_ = out.error_message;
+      close_broken();
+      return out;
+    }
+    unsigned long* lengths = mysql_fetch_lengths(res);
+    Row r;
+    r.cells.resize(nf);
+    for (unsigned int i = 0; i < nf; ++i) {
+      if (row[i] == nullptr) {
+        r.cells[i].is_null = true;
+      } else {
+        r.cells[i].is_null = false;
+        r.cells[i].value.assign(row[i], lengths[i]);
+        out.payload_bytes += lengths[i];
+      }
+    }
+    out.rows.push_back(std::move(r));
+  }
+  mysql_free_result(res);
+  const int fetch_error = mysql_errno(m);
+  if (fetch_error != 0 && is_connection_error(fetch_error)) {
+    out.set_error(fetch_error, mysql_sqlstate(m) ? mysql_sqlstate(m) : "HY000",
+                  mysql_error(m) ? mysql_error(m) : "connection lost while fetching rows");
+    last_error_ = out.error_message;
+    close_broken();
+    return out;
+  }
+  out.ok = true;
+  out.affected_rows = static_cast<uint64_t>(out.rows.size());
+  out.last_insert_id = static_cast<uint64_t>(mysql_insert_id(m));
+  return out;
+}
+
+QueryResult UpstreamConnection::run_query(const std::string& sql,
+                                          const std::string& db,
+                                          CancelToken* cancel) {
+  QueryResult out;
+  if (mysql_ == nullptr) {
+    out.set_error(2006, "HY000", "upstream not connected");
+    return out;
+  }
+  if (!db.empty() && db != current_db_) {
+    std::string derr;
+    if (!select_db(db, &derr)) {
+      out.set_error(1049, "42000", "USE `" + db + "` failed: " + derr);
+      return out;
+    }
+  }
+  out = run_on(mysql_, sql, true, cancel);
+  if (mysql_ == nullptr) {
+    // Cancellation or a lost connection: the session connection is gone.
+    last_error_ = out.error_message;
+  }
+  return out;
+}
+
+QueryResult UpstreamConnection::run_query_isolated(const std::string& sql,
+                                                   const std::string& db) {
+  std::string err;
+  MYSQL* m = do_connect(backend_, cfg_, &err);
+  QueryResult out;
+  if (m == nullptr) {
+    out.set_error(2003, "HY000", err);
+    return out;
+  }
+  out = run_on(m, sql, true, nullptr);
+  mysql_close(m);
+  return out;
+}
+
+QueryResult UpstreamConnection::probe(const std::string& sql,
+                                      const std::string& db) {
+  std::string err;
+  MYSQL* m = do_connect(backend_, cfg_, &err);
+  QueryResult out;
+  if (m == nullptr) {
+    out.set_error(2003, "HY000", err);
+    return out;
+  }
+  if (!db.empty()) {
+    std::string stmt = "USE `";
+    for (char c : db) {
+      if (c == '`') stmt += "``";
+      else stmt += c;
+    }
+    stmt += "`";
+    if (mysql_real_query(m, stmt.data(), stmt.size()) != 0) {
+      out.set_error(mysql_errno(m), mysql_sqlstate(m) ? mysql_sqlstate(m) : "HY000",
+                    mysql_error(m) ? mysql_error(m) : "USE failed");
+      mysql_close(m);
+      return out;
+    }
+    if (mysql_field_count(m) != 0) {
+      MYSQL_RES* r = mysql_store_result(m);
+      if (r) mysql_free_result(r);
+    }
+  }
+  out = run_on(m, sql, true, nullptr);
+  mysql_close(m);
+  return out;
+}
+
+void UpstreamConnection::kill_native(MYSQL* m) {
+  if (m == nullptr) return;
+  // Before libmysqlclient 8.0.24 this is mysql_kill(); the 8.0.46 header
+  // keeps it as a macro over mysql_real_query("KILL CONNECTION ..."), which
+  // is not safe from another thread (the call itself is the blocking read we
+  // are escaping). Closing our own side is the portable way to interrupt it.
+  // mysql_thread_kill (dbug only) does not exist here, so the socket close in
+  // run_on() does the work; this hook exists for future protocol-level kills.
+  (void)m;
+}
+
+// --- binlog position ------------------------------------------------------
+
+BinlogPosition capture_binlog_position(UpstreamConnection* conn,
+                                       const std::string& db) {
+  BinlogPosition p;
+  struct Attempt {
+    const char* sql;
+    const char* label;
+  };
+  const Attempt attempts[] = {
+      {"SHOW MASTER STATUS", "SHOW MASTER STATUS"},
+      {"SHOW BINARY LOG STATUS", "SHOW BINARY LOG STATUS"},
+  };
+  std::string last_error;
+  for (const Attempt& a : attempts) {
+    QueryResult r = conn->probe(a.sql, db);
+    if (!r.ok) {
+      if (!last_error.empty()) last_error += "; ";
+      last_error = std::string(a.label) + ": " + std::to_string(r.error_code) +
+                   " " + r.error_message;
+      continue;
+    }
+    if (r.rows.empty()) {
+      if (!last_error.empty()) last_error += "; ";
+      last_error = std::string(a.label) + ": empty result set";
+      continue;
+    }
+    p.found = true;
+    p.statement = a.label;
+    for (const Cell& c : r.rows[0].cells) {
+      p.file_and_position.push_back(c.is_null ? std::string("NULL") : c.value);
+    }
+    return p;
+  }
+  // Fall back to SHOW BINARY LOGS only to report *why* nothing was found; it
+  // does not provide a position.
+  QueryResult logs = conn->probe("SHOW BINARY LOGS", db);
+  if (!logs.ok) {
+    if (!last_error.empty()) last_error += "; ";
+    last_error += "SHOW BINARY LOGS: " + std::to_string(logs.error_code) + " " +
+                  logs.error_message;
+  } else {
+    if (!last_error.empty()) last_error += "; ";
+    last_error += "SHOW BINARY LOGS: succeeded but provides no position";
+  }
+  p.error = last_error;
+  return p;
+}
+
+std::string binlog_position_to_json(const BinlogPosition& p) {
+  std::string out = "{\"captured\":";
+  out += p.found ? "true" : "false";
+  if (p.found) {
+    out += ",\"statement\":";
+    out += json_quote(p.statement);
+    out += ",\"file\":";
+    out += json_quote(p.file_and_position.empty() ? "" : p.file_and_position[0]);
+    out += ",\"position\":";
+    if (p.file_and_position.size() > 1) {
+      out += json_quote(p.file_and_position[1]);
+    } else {
+      out += "null";
+    }
+    out += ",\"raw\":[";
+    for (std::size_t i = 0; i < p.file_and_position.size(); ++i) {
+      if (i) out += ",";
+      out += json_quote(p.file_and_position[i]);
+    }
+    out += "]";
+  } else {
+    out += ",\"error\":";
+    out += json_quote(p.error.empty() ? "unknown" : p.error);
+  }
+  out += "}";
+  return out;
+}
+
+// --- DiffLogger -----------------------------------------------------------
+
+bool DiffLogger::open(const std::string& path, std::string* err) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (out_.is_open()) out_.close();
+  path_ = path;
+  out_.open(path.c_str(), std::ios::out | std::ios::app | std::ios::binary);
+  if (!out_) {
+    *err = "cannot open log file " + path;
+    return false;
+  }
+  return true;
+}
+
+void DiffLogger::write_line(const std::string& json_line) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!out_.is_open()) return;
+  out_ << json_line << '\n';
+  out_.flush();  // keep a crash from losing the last difference record
+}
+
+}  // namespace mdp

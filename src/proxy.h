@@ -1,0 +1,341 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "compare.h"
+#include "config.h"
+#include "mysql_proto.h"
+#include "state.h"
+#include "upstream.h"
+
+namespace uvcpp {
+class uvcpp_tcp_client;
+class uvcpp_tcp_server;
+class uvcpp_timer;
+class uvcpp_loop;
+}  // namespace uvcpp
+
+namespace mdp {
+
+class ClientSession;
+class WorkItem;
+struct FailureCapture;
+struct MirrorJob;
+
+// Liveness marker shared with in-flight WorkItems: a client may disconnect
+// while a worker still runs, and the after-work callback must not touch the
+// session afterwards.
+struct SessionToken {
+  std::atomic<bool> alive{true};
+};
+
+// One upstream role. `conn` is handed to a worker while a statement runs and
+// given back on completion; a cancelled/broken one is replaced next time.
+struct UpstreamLink {
+  BackendConfig backend;
+  std::unique_ptr<UpstreamConnection> conn;
+};
+
+struct Stats {
+  uint64_t connections = 0;
+  uint64_t reads_equal = 0;
+  uint64_t reads_diff = 0;
+  uint64_t reads_missing = 0;
+  uint64_t writes_equal = 0;
+  uint64_t writes_failed = 0;
+  uint64_t primary_only = 0;
+  uint64_t unsupported = 0;
+  uint64_t equal_read_mysql_ms = 0;
+  uint64_t equal_read_mirror_ms = 0;
+};
+
+// Both binlog probes report into this; the `stopped` record is written once
+// both have finished.
+struct FailureCapture {
+  std::string reason;
+  std::string sql;
+  std::string started;
+  uint64_t connection_id = 0;
+  BinlogPosition mysql;
+  BinlogPosition mirror;
+  int captured = 0;
+  std::mutex mu;
+};
+
+// Process-wide services, owned by main. All callbacks run on the loop thread.
+class ProxyContext {
+ public:
+  ProxyContext(const Config& cfg, DiffLogger* logger, FailureState* state);
+  ~ProxyContext();
+
+  const Config& cfg() const { return cfg_; }
+  DiffLogger* logger() const { return logger_; }
+  FailureState* state() const { return state_; }
+  uvcpp::uvcpp_loop* loop() const { return loop_; }
+  uvcpp::uvcpp_tcp_server* server() const { return server_; }
+  uint64_t next_connection_id() { return ++next_conn_id_; }
+  const std::string& server_version() const { return server_version_; }
+  Stats& stats() { return stats_; }
+
+  void set_loop(uvcpp::uvcpp_loop* loop) { loop_ = loop; }
+  void set_server(uvcpp::uvcpp_tcp_server* server) { server_ = server; }
+
+  void add_session(ClientSession* s) { sessions_.push_back(s); }
+  void remove_session(ClientSession* s);
+  bool has_sessions() const { return !sessions_.empty(); }
+  void abort_all_mirror();
+
+  // True when Wodenbase must receive nothing (latch set or failure pending).
+  bool wodenbase_failed() const;
+  bool mirror_enabled() const { return mirror_enabled_.load(); }
+  // Dashboard controls: pause/resume only the Wodenbase side. MySQL traffic is
+  // never interrupted.
+  void set_mirror_enabled(bool enabled);
+  bool resume_mirror(std::string* err);
+  bool stop_on_mismatch() const { return stop_on_mismatch_.load(); }
+  void set_stop_on_mismatch(bool stop) { stop_on_mismatch_.store(stop); }
+  // The first failure latches synchronously; both binlog positions are then
+  // captured on worker threads and the state file is written.
+  void begin_failure(const std::string& reason, uint64_t connection_id,
+                     const std::string& sql);
+  void on_binlog_captured(ProxyContext* owner, FailureCapture* cap,
+                          uint64_t connection_id, BinlogPosition pos,
+                          bool mirror);
+  bool shutting_down() const { return shutting_down_.load(); }
+  void request_shutdown();
+
+ private:
+  void finalize_failure(FailureCapture* cap);
+
+  Config cfg_;
+  DiffLogger* logger_;
+  FailureState* state_;
+  uvcpp::uvcpp_loop* loop_ = nullptr;
+  uvcpp::uvcpp_tcp_server* server_ = nullptr;
+  uint64_t next_conn_id_ = 0;
+  std::vector<ClientSession*> sessions_;
+  std::string server_version_ = "8.0.46-dualproxy-0.1";
+  Stats stats_;
+  std::atomic<bool> failure_pending_{false};
+  std::atomic<bool> mirror_enabled_{true};
+  std::atomic<bool> stop_on_mismatch_{true};
+  std::atomic<bool> shutting_down_{false};
+  std::mutex pending_mu_;
+  std::vector<std::shared_ptr<FailureCapture>> pending_captures_;
+};
+
+// One unit of blocking work. The worker opens the connection itself when it is
+// not connected. The WorkItem is always deleted by its after-work callback;
+// nothing on the loop thread keeps a pointer to it, so a session may end while
+// it runs. Cancellation is signalled through the shared CancelToken.
+class WorkItem {
+ public:
+  enum class Op { kQuery, kBinlog };
+
+  Op op = Op::kQuery;
+  bool mirror = false;
+  std::unique_ptr<UpstreamConnection> conn;
+  BackendConfig backend;
+  Config config;
+  std::string sql;
+  std::string db;
+  std::shared_ptr<CancelToken> cancel;  // may be null (never cancels)
+  bool write_link = false;  // uses the dedicated write connection
+  QueryResult result;
+  bool connect_failed = false;
+  std::string connect_error;
+
+  // Session dispatch.
+  ClientSession* session = nullptr;
+  std::shared_ptr<SessionToken> alive;
+  uint64_t token = 0;
+
+  // Binlog dispatch.
+  ProxyContext* owner = nullptr;
+  FailureCapture* failure = nullptr;  // owned by the context's shared_ptr
+  uint64_t connection_id = 0;
+  BinlogPosition binlog;
+};
+
+struct QueuedCommand {
+  enum class Kind { kQuery, kInitDb, kPing, kQuit } kind = Kind::kQuery;
+  std::string sql;
+  uint8_t seq = 1;  // first response sequence byte (request seq + 1)
+  bool multi = false;       // part of a COM_QUERY batch
+  bool multi_more = false;  // another result set follows this one
+};
+
+// One mirror unit of work. Reads compare full result sets; writes compare
+// affected rows. At most one runs per session.
+struct MirrorJob {
+  enum class Kind { kRead, kWrite } kind = Kind::kRead;
+
+  uint64_t token = 0;
+  std::string sql;
+  bool has_order_by = false;
+  QueryResult primary;
+  uint64_t primary_ms = 0;
+  uint8_t answer_seq = 1;
+
+  bool answer_pending = false;  // client answer still gated on this job
+  bool answered = false;        // client response for this read already sent
+  bool abandoned = false;       // no longer reported (timeout already logged)
+  bool aborted = false;         // failure latch / disconnect
+  bool have_result = false;     // the mirror result arrived
+  std::string note;             // connect_failed | cancelled | error
+  QueryResult result;           // the mirror's result (never the primary's)
+  std::shared_ptr<CancelToken> cancel;
+  uint64_t started_ms = 0;
+  uint64_t elapsed_ms = 0;
+  uint64_t background_deadline_ms = 0;  // report missing after this
+};
+
+// Per-client protocol state machine. One command at a time; MySQL's result
+// gates the answer; Wodenbase never blocks the client beyond the join window.
+class ClientSession {
+ public:
+  ClientSession(ProxyContext* ctx, uvcpp::uvcpp_tcp_client* client,
+                uint64_t connection_id);
+  ~ClientSession();
+
+  ClientSession(const ClientSession&) = delete;
+  ClientSession& operator=(const ClientSession&) = delete;
+
+  void attach();
+  void on_data(const char* data, size_t len);
+  void on_closed();
+  void abort_mirror();
+  bool closed() const { return closed_; }
+
+  uint64_t connection_id() const { return connection_id_; }
+  void on_work_done(WorkItem* item);
+
+ private:
+  void process_input();
+  void handle_packet(const std::string& payload, uint8_t seq);
+  void handle_handshake_response(const std::string& payload);
+  void handle_command(uint8_t cmd, const std::string& payload, uint8_t seq);
+
+  void enqueue(QueuedCommand cmd);
+  void pump();
+  void start_command();
+  void start_mysql(const std::string& sql);
+  void finish_command();
+  void answer_mysql_only();
+
+  void on_mysql_done(WorkItem* item);
+  void on_read_mysql_done();
+  void on_write_mysql_done();
+
+  void start_mirror(const std::shared_ptr<MirrorJob>& job);
+  void pump_mirror();
+  void on_mirror_done(WorkItem* item);
+  void after_write_mirror_result(const QueryResult& result,
+                                 const std::string& note);
+  void report_write_failure(const QueryResult& mirror, uint64_t mirror_ms,
+                            const std::string& note, const std::string& detail);
+  void latch(const std::string& reason, const std::string& sql);
+  void evaluate_read(const std::shared_ptr<MirrorJob>& job);
+  void report_background_timeout(const std::shared_ptr<MirrorJob>& job);
+  void schedule_background_timer();
+  void retire_pending(const std::shared_ptr<MirrorJob>& job);
+
+  void send_bytes(const std::string& bytes);
+  void write_next();
+  void write_frame(uint8_t seq, PacketOut& pkt);
+  void write_ok(uint8_t seq, const QueryResult& source);
+  void write_err(uint8_t seq, uint16_t code, const std::string& state,
+                 const std::string& message);
+  void send_result(uint8_t seq, const QueryResult& r);
+
+  void arm_timer(int which, uint64_t after_ms);
+  void stop_timers();
+  void on_timer(const std::string& tag);
+
+  void close_socket();
+  void log_json(const std::string& body);
+  void log_primary_only(const std::string& sql, const std::string& why);
+
+  ProxyContext* ctx_;
+  uvcpp::uvcpp_tcp_client* client_;
+  uint64_t connection_id_;
+  std::shared_ptr<SessionToken> alive_;
+  bool tore_down_ = false;
+
+  std::string input_;
+  std::string output_;
+  bool write_in_flight_ = false;
+  bool closed_ = false;
+  bool socket_closing_ = false;
+  bool handshake_done_ = false;
+  bool quit_requested_ = false;
+
+  uint32_t capabilities_ = 0;
+  std::string current_db_;
+  uint32_t connection_key_ = 0;
+
+  UpstreamLink primary_;
+  UpstreamLink mirror_;
+
+  std::deque<QueuedCommand> queue_;
+  bool in_command_ = false;
+  QueuedCommand cmd_;
+  ClassifiedStatement cmd_class_;
+  StatementRoute cmd_route_;
+  bool cmd_is_read_ = false;
+  uint64_t token_seq_ = 0;
+  uint64_t cmd_start_ms_ = 0;
+  uint8_t multi_seq_ = 1;
+
+  bool waiting_mysql_ = false;
+  uint64_t mysql_token_ = 0;
+  uint64_t write_job_item_token_ = 0;
+
+  QueryResult primary_result_;
+  uint64_t primary_read_ms_ = 0;
+  QueryResult write_primary_;
+  uint64_t write_primary_ms_ = 0;
+
+  std::shared_ptr<MirrorJob> read_job_;
+  std::shared_ptr<MirrorJob> write_job_;
+  std::deque<std::shared_ptr<MirrorJob>> mirror_queue_;
+  std::shared_ptr<MirrorJob> active_job_;
+  // Read jobs the client was already answered for; still running on the mirror
+  // and still subject to the background deadline.
+  std::deque<std::shared_ptr<MirrorJob>> pending_reads_;
+  bool read_link_busy_ = false;
+  bool write_link_busy_ = false;
+  UpstreamLink mirror_read_;  // dedicated connection for read jobs
+
+  uvcpp::uvcpp_timer* join_timer_ = nullptr;
+  uvcpp::uvcpp_timer* background_timer_ = nullptr;
+  uvcpp::uvcpp_timer* write_timer_ = nullptr;
+  void* timer_owners_[3] = {nullptr, nullptr, nullptr};
+
+  std::vector<std::string> noted_primary_only_;
+};
+
+std::string build_diff_record(const std::string& kind, uint64_t connection_id,
+                              const std::string& sql,
+                              const QueryResult& primary, uint64_t primary_ms,
+                              const QueryResult& mirror, uint64_t mirror_ms,
+                              const ComparisonResult* cmp,
+                              const CaptureLimits& limits,
+                              const std::string& mirror_note);
+
+std::string build_write_failed_record(uint64_t connection_id,
+                                      const std::string& sql,
+                                      const QueryResult& primary,
+                                      uint64_t primary_ms,
+                                      const QueryResult& mirror,
+                                      uint64_t mirror_ms,
+                                      const std::string& mirror_note,
+                                      const std::string& detail);
+
+}  // namespace mdp

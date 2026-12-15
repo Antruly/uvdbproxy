@@ -1,0 +1,41 @@
+# 架构
+
+```text
+┌──────────────────────────────────────────────┐
+│ Web 控制台（静态页面 + JSON API）            │
+│  setup / login / config / status / SQL 分析  │
+└───────────────┬──────────────────────────────┘
+                │
+┌───────────────▼──────────────────────────────┐
+│ uvdbproxy core                               │
+│  - config store（0600）                      │
+│  - auth（admin + proxy users）               │
+│  - router（模式 A/B/C）                      │
+│  - primary pool（权威）                      │
+│  - replica pool（镜像）                      │
+│  - comparator / status classifier            │
+│  - bounded mirror queue + worker             │
+│  - SQL timing queue + SQLite writer          │
+└───────┬───────────────────────┬──────────────┘
+        │                       │
+   MySQL 主库               MySQL 从库/测试库
+```
+
+## 不变量
+
+1. 主库是唯一权威；应用拿到的结果来自主库。
+2. 主库 SQL 原样执行；从库支路不能改变主库结果。
+3. 从库不能阻塞主库；从库异常只降级从库支路。
+4. 转发 loop 不做 SQLite、元数据查询、重试、全表扫描。
+5. 凭据只存服务端 `0600` 文件，日志不回显。
+6. 默认只监听 `127.0.0.1`。
+
+## 0.1.0 组件
+
+- MySQL 协议前端：握手、认证、COM_QUERY、结果集、OK/ERR、ping、quit、init db
+- 主库连接池：读写权威
+- 从库镜像队列：写 SQL 顺序执行、超时、错误隔离
+- 结果对比：内容、行数、排序差异、affected_rows
+- 配置存储：管理员哈希、代理用户、主库/从库、监听、模式
+- 控制台：初始化、登录、控制、SQL 数据、分析
+- SQL 计时：有界队列、独立 worker、批量 SQLite

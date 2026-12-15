@@ -1,0 +1,1488 @@
+#include "proxy.h"
+
+#include <handle/uvcpp_loop.h>
+#include <handle/uvcpp_timer.h>
+#include <net/uvcpp_net_read.h>
+#include <net/uvcpp_tcp_client.h>
+#include <net/uvcpp_tcp_server.h>
+#include <req/uvcpp_work.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+#include "compare.h"
+
+namespace mdp {
+namespace {
+
+std::mutex g_log_mu;
+
+uint64_t now_ms() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(duration_cast<milliseconds>(
+                                   steady_clock::now().time_since_epoch())
+                                   .count());
+}
+
+uint32_t derive_connection_key(uint64_t connection_id) {
+  uint32_t v = static_cast<uint32_t>(connection_id * 2654435761u) ^ 0x9e3779b9u;
+  return v == 0 ? 1u : v;
+}
+
+// Number of protocol packets append_query_response() emits for one result.
+// Used to carry the packet sequence across a split multi-statement batch.
+std::size_t query_response_packet_count(const QueryResult& r) {
+  if (!r.ok || r.columns.empty()) return 1;
+  return r.columns.size() + r.rows.size() + 3;
+}
+
+std::string build_scramble(uint64_t connection_id) {
+  std::string s(20, '\0');
+  uint64_t x = connection_id * 6364136223846793005ULL + 1442695040888963407ULL;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    s[i] = static_cast<char>(0x21 + (x >> 33) % 90);
+  }
+  return s;
+}
+
+// Owns a heap uvcpp_timer. uvcpp_timer's destructor is empty and uvcpp_handle
+// clears handle->data before the close callback, so the wrapper must be
+// released from a closure registered at close time.
+struct TimerOwner {
+  uvcpp::uvcpp_timer* timer = nullptr;
+};
+
+void release_timer(TimerOwner* owner) {
+  if (owner == nullptr) return;
+  uvcpp::uvcpp_timer* t = owner->timer;
+  owner->timer = nullptr;
+  delete owner;
+  delete t;
+}
+
+void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
+  uvcpp::uvcpp_work* w = new uvcpp::uvcpp_work();
+  w->set_data(item);
+  w->queue_work(
+      loop,
+      [](uvcpp::uvcpp_work* self) {
+        WorkItem* it = static_cast<WorkItem*>(self->get_data());
+        if (it == nullptr) return;
+        if (it->op == WorkItem::Op::kBinlog) {
+          UpstreamConnection c;
+          std::string err;
+          if (!c.connect(it->backend, it->config, &err)) {
+            it->result.set_error(2003, "HY000", "connect failed: " + err);
+            it->connect_failed = true;
+            return;
+          }
+          return;
+        }
+        if (!it->conn) it->conn.reset(new UpstreamConnection());
+        if (!it->conn->connected() &&
+            !it->conn->connect(it->backend, it->config, &it->connect_error)) {
+          it->connect_failed = true;
+          it->result.set_error(2003, "HY000", it->connect_error);
+          return;
+        }
+        it->result = it->conn->run_query(it->sql, it->db,
+                                         it->cancel ? it->cancel.get() : nullptr);
+      },
+      [](uvcpp::uvcpp_work* self, int status) {
+        (void)status;
+        WorkItem* it = static_cast<WorkItem*>(self->get_data());
+        // invoke_completion clears the slot before calling back, so deleting
+        // the request object here is safe.
+        delete self;
+        if (it == nullptr) return;
+        if (it->op == WorkItem::Op::kBinlog) {
+          if (it->owner != nullptr) {
+            it->owner->on_binlog_captured(it->owner, it->failure,
+                                          it->connection_id, it->binlog,
+                                          it->mirror);
+          }
+          delete it;
+          return;
+        }
+        ClientSession* s = it->session;
+        if (s != nullptr && it->alive && it->alive->alive.load()) {
+          s->on_work_done(it);  // deletes `it`
+        } else {
+          delete it;
+        }
+      });
+}
+
+std::string status_json(const QueryResult& r) {
+  std::string out = "{\"status\":";
+  out += r.ok ? "\"ok\"" : "\"error\"";
+  out += ",\"rows\":";
+  out += std::to_string(r.rows.size());
+  out += ",\"columns\":";
+  out += std::to_string(r.columns.size());
+  out += ",\"affected_rows\":";
+  out += std::to_string(r.affected_rows);
+  if (!r.ok) {
+    out += ",\"error_code\":";
+    out += std::to_string(r.error_code);
+    out += ",\"sqlstate\":";
+    out += json_quote(r.sqlstate);
+    out += ",\"error\":";
+    out += json_quote(r.error_message);
+  }
+  out += "}";
+  return out;
+}
+
+std::string first_diff_json(const ComparisonResult* cmp) {
+  if (cmp == nullptr) return "null";
+  std::string out = "{\"has_diff\":";
+  out += cmp->has_first_diff ? "true" : "false";
+  out += ",\"reason\":";
+  out += json_quote(cmp->reason);
+  out += ",\"order_by_present\":";
+  out += cmp->order_by_present ? "true" : "false";
+  out += ",\"order_only\":";
+  out += cmp->order_only ? "true" : "false";
+  if (cmp->has_first_diff) {
+    out += ",\"row\":";
+    out += std::to_string(cmp->first_diff_row);
+    out += ",\"col\":";
+    out += std::to_string(cmp->first_diff_col);
+    if (!cmp->cell_diffs.empty()) {
+      const CellDiff& d = cmp->cell_diffs[0];
+      out += ",\"mysql\":";
+      out += d.primary_null ? "null" : json_quote(d.primary);
+      out += ",\"wodenbase\":";
+      out += d.mirror_null ? "null" : json_quote(d.mirror);
+    }
+  }
+  out += ",\"column_diffs\":[";
+  for (std::size_t i = 0; i < cmp->column_diffs.size(); ++i) {
+    const ColumnDiff& d = cmp->column_diffs[i];
+    if (i) out += ",";
+    out += "{\"index\":";
+    out += std::to_string(d.index);
+    out += ",\"mysql_name\":";
+    out += json_quote(d.primary_name);
+    out += ",\"wodenbase_name\":";
+    out += json_quote(d.mirror_name);
+    out += ",\"mysql_type\":";
+    out += std::to_string(d.primary_type);
+    out += ",\"wodenbase_type\":";
+    out += std::to_string(d.mirror_type);
+    out += "}";
+  }
+  out += "],\"cell_diffs\":[";
+  for (std::size_t i = 0; i < cmp->cell_diffs.size(); ++i) {
+    const CellDiff& d = cmp->cell_diffs[i];
+    if (i) out += ",";
+    out += "{\"row\":";
+    out += std::to_string(d.row);
+    out += ",\"col\":";
+    out += std::to_string(d.col);
+    out += ",\"mysql\":";
+    out += d.primary_null ? "null" : json_quote(d.primary);
+    out += ",\"wodenbase\":";
+    out += d.mirror_null ? "null" : json_quote(d.mirror);
+    out += "}";
+  }
+  out += "],\"truncated\":";
+  out += cmp->diff_truncated ? "true" : "false";
+  out += "}";
+  return out;
+}
+
+std::string record_head(const std::string& kind, uint64_t connection_id,
+                        const std::string& sql) {
+  std::string out = "{\"ts\":";
+  out += json_quote(iso8601_now());
+  out += ",\"kind\":";
+  out += json_quote(kind);
+  out += ",\"connection_id\":";
+  out += std::to_string(connection_id);
+  out += ",\"sql\":";
+  out += json_quote(sql);
+  out += ",\"same\":false";
+  return out;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Record builders
+// ---------------------------------------------------------------------------
+
+std::string build_diff_record(const std::string& kind, uint64_t connection_id,
+                              const std::string& sql,
+                              const QueryResult& primary, uint64_t primary_ms,
+                              const QueryResult& mirror, uint64_t mirror_ms,
+                              const ComparisonResult* cmp,
+                              const CaptureLimits& limits,
+                              const std::string& mirror_note) {
+  std::string out = record_head(kind, connection_id, sql);
+  out += ",\"mysql\":";
+  out += status_json(primary);
+  out += ",\"mysql_elapsed_ms\":";
+  out += std::to_string(primary_ms);
+  out += ",\"wodenbase\":";
+  out += status_json(mirror);
+  out += ",\"wodenbase_elapsed_ms\":";
+  out += std::to_string(mirror_ms);
+  if (!mirror_note.empty()) {
+    out += ",\"wodenbase_note\":";
+    out += json_quote(mirror_note);
+  }
+  out += ",\"first_diff\":";
+  out += first_diff_json(cmp);
+  out += ",\"mysql_result\":";
+  out += capture_to_json(capture_result(primary, limits));
+  out += ",\"wodenbase_result\":";
+  out += capture_to_json(capture_result(mirror, limits));
+  out += "}";
+  return out;
+}
+
+std::string build_write_failed_record(uint64_t connection_id,
+                                      const std::string& sql,
+                                      const QueryResult& primary,
+                                      uint64_t primary_ms,
+                                      const QueryResult& mirror,
+                                      uint64_t mirror_ms,
+                                      const std::string& mirror_note,
+                                      const std::string& detail) {
+  std::string out = record_head("write_failed", connection_id, sql);
+  out += ",\"mysql\":";
+  out += status_json(primary);
+  out += ",\"mysql_elapsed_ms\":";
+  out += std::to_string(primary_ms);
+  out += ",\"wodenbase\":";
+  out += status_json(mirror);
+  out += ",\"wodenbase_elapsed_ms\":";
+  out += std::to_string(mirror_ms);
+  if (!mirror_note.empty()) {
+    out += ",\"wodenbase_note\":";
+    out += json_quote(mirror_note);
+  }
+  if (!detail.empty()) {
+    out += ",\"detail\":";
+    out += json_quote(detail);
+  }
+  out += "}";
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// ProxyContext
+// ---------------------------------------------------------------------------
+
+ProxyContext::ProxyContext(const Config& cfg, DiffLogger* logger,
+                           FailureState* state)
+    : cfg_(cfg), logger_(logger), state_(state) {
+  stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
+}
+
+ProxyContext::~ProxyContext() {}
+
+void ProxyContext::remove_session(ClientSession* s) {
+  sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s),
+                  sessions_.end());
+}
+
+void ProxyContext::abort_all_mirror() {
+  const std::vector<ClientSession*> copy = sessions_;
+  for (ClientSession* s : copy) {
+    if (s != nullptr && !s->closed()) s->abort_mirror();
+  }
+}
+
+bool ProxyContext::wodenbase_failed() const {
+  return !mirror_enabled_.load() || failure_pending_.load() ||
+         (state_ != nullptr && state_->failed());
+}
+
+void ProxyContext::set_mirror_enabled(bool enabled) {
+  mirror_enabled_.store(enabled);
+}
+
+bool ProxyContext::resume_mirror(std::string* err) {
+  if (state_ != nullptr) {
+    if (!state_->clear(err)) return false;
+  }
+  failure_pending_.store(false);
+  mirror_enabled_.store(true);
+  return true;
+}
+
+void ProxyContext::request_shutdown() {
+  shutting_down_.store(true);
+  if (loop_ != nullptr) loop_->stop();
+}
+
+void ProxyContext::begin_failure(const std::string& reason,
+                                 uint64_t connection_id,
+                                 const std::string& sql) {
+  bool expected = false;
+  if (!failure_pending_.compare_exchange_strong(expected, true)) return;
+  std::shared_ptr<FailureCapture> cap(new FailureCapture());
+  cap->reason = reason;
+  cap->connection_id = connection_id;
+  cap->sql = sql;
+  cap->started = iso8601_now();
+  // No further mirror work may start once this returns.
+  abort_all_mirror();
+
+  auto spawn = [&](bool mirror) {
+    WorkItem* it = new WorkItem();
+    it->op = WorkItem::Op::kBinlog;
+    it->owner = this;
+    it->mirror = mirror;
+    it->connection_id = connection_id;
+    it->backend = mirror ? cfg_.mirror : cfg_.primary;
+    it->config = cfg_;
+    it->db = mirror
+                 ? (cfg_.mirror.db.empty() ? cfg_.primary.db : cfg_.mirror.db)
+                 : cfg_.primary.db;
+    // The capture must outlive both workers; it is held by the context.
+    {
+      std::lock_guard<std::mutex> lock(pending_mu_);
+      pending_captures_.push_back(cap);
+    }
+    it->failure = cap.get();
+    enqueue_work(loop_, it);
+  };
+  spawn(false);
+  spawn(true);
+  std::fprintf(stderr,
+               "[proxy] Wodenbase failure (%s) on connection %llu; latching "
+               "FAILED and capturing binlog positions\n",
+               reason.c_str(),
+               static_cast<unsigned long long>(connection_id));
+}
+
+void ProxyContext::on_binlog_captured(ProxyContext* owner, FailureCapture* cap,
+                                      uint64_t connection_id,
+                                      BinlogPosition pos, bool mirror) {
+  (void)owner;
+  if (cap == nullptr) return;
+  bool ready = false;
+  {
+    std::lock_guard<std::mutex> lock(cap->mu);
+    if (mirror) {
+      cap->mirror = pos;
+    } else {
+      cap->mysql = pos;
+    }
+    ++cap->captured;
+    ready = cap->captured >= 2;
+  }
+  if (!ready) return;
+  finalize_failure(cap);
+  {
+    std::lock_guard<std::mutex> lock(pending_mu_);
+    for (auto it = pending_captures_.begin(); it != pending_captures_.end();
+         ++it) {
+      if (it->get() == cap) {
+        pending_captures_.erase(it);
+        break;
+      }
+    }
+  }
+  (void)connection_id;
+}
+
+void ProxyContext::finalize_failure(FailureCapture* cap) {
+  std::string err;
+  if (state_ != nullptr) {
+    state_->fail(cap->reason, cap->sql, cap->mysql, cap->mirror, &err);
+  }
+  std::string body = record_head("stopped", cap->connection_id, cap->sql);
+  body += ",\"reason\":";
+  body += json_quote(cap->reason);
+  body += ",\"stopped_at\":";
+  body += json_quote(cap->started);
+  body += ",\"mysql\":{\"binlog\":";
+  body += binlog_position_to_json(cap->mysql);
+  body += "},\"wodenbase\":{\"binlog\":";
+  body += binlog_position_to_json(cap->mirror);
+  body += "},\"state_file\":";
+  body += json_quote(state_ ? state_->path() : std::string());
+  if (!err.empty()) {
+    body += ",\"state_write_error\":";
+    body += json_quote(err);
+  }
+  body += "}";
+  if (logger_ != nullptr) {
+    std::lock_guard<std::mutex> lock(g_log_mu);
+    logger_->write_line(body);
+  }
+  if (!err.empty()) {
+    std::fprintf(stderr, "[proxy] state file write failed: %s\n", err.c_str());
+  } else {
+    std::fprintf(stderr,
+                 "[proxy] FAILED latched in %s: every statement is MySQL-only "
+                 "until restarted with PROXY_RESET_FAILURE=1\n",
+                 state_ ? state_->path().c_str() : "(none)");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ClientSession
+// ---------------------------------------------------------------------------
+
+ClientSession::ClientSession(ProxyContext* ctx, uvcpp::uvcpp_tcp_client* client,
+                             uint64_t connection_id)
+    : ctx_(ctx),
+      client_(client),
+      connection_id_(connection_id),
+      alive_(std::make_shared<SessionToken>()) {
+  current_db_ = ctx_->cfg().primary.db;
+  connection_key_ = derive_connection_key(connection_id_);
+  primary_.backend = ctx_->cfg().primary;
+  mirror_.backend = ctx_->cfg().mirror;
+  primary_.conn.reset(new UpstreamConnection());
+  mirror_.conn.reset(new UpstreamConnection());
+}
+
+ClientSession::~ClientSession() {
+  alive_->alive.store(false);
+  stop_timers();
+}
+
+void ClientSession::attach() {
+  uvcpp::uvcpp_tcp_client* c = client_;
+  ClientSession* self = this;
+  c->add_close_observer([self]() { self->on_closed(); });
+  c->read_start_events(
+      [self](uvcpp::uvcpp_tcp_client&, const uvcpp::net_read_result& r) {
+        if (self->closed_ || self->tore_down_) return;
+        if (r.is_data()) {
+          self->on_data(r.data, r.size);
+        } else {
+          // The close observer performs the teardown; here we only stop
+          // accepting input.
+          self->quit_requested_ = true;
+        }
+      });
+
+  PacketOut hs;
+  build_handshake_v10(&hs, static_cast<uint32_t>(connection_id_ & 0xffffffffu),
+                      ctx_->server_version(), build_scramble(connection_id_),
+                      kServerCapabilities, 45);
+  write_frame(0, hs);
+  ctx_->stats().connections++;
+}
+
+void ClientSession::on_data(const char* data, size_t len) {
+  if (closed_ || tore_down_) return;
+  input_.append(data, len);
+  process_input();
+}
+
+void ClientSession::on_closed() {
+  if (tore_down_) return;
+  tore_down_ = true;
+  closed_ = true;
+  alive_->alive.store(false);
+  stop_timers();
+  abort_mirror();
+  ctx_->remove_session(this);
+}
+
+void ClientSession::abort_mirror() {
+  for (auto& job : mirror_queue_) job->aborted = true;
+  mirror_queue_.clear();
+  for (auto& job : pending_reads_) job->aborted = true;
+  pending_reads_.clear();
+  if (active_job_) {
+    active_job_->aborted = true;
+    if (active_job_->cancel) active_job_->cancel->request();
+  }
+  // A foreground read waiting on the join window is answered from MySQL now.
+  // When this abort was triggered from that read's own answer path (the
+  // immediate-diff case in on_mirror_done / on_timer), that caller sends the
+  // result itself; mark the job answered so it cannot send a second response.
+  if (in_command_ && read_job_ && read_job_->answer_pending) {
+    arm_timer(0, 0);
+    read_job_->answer_pending = false;
+    read_job_->abandoned = true;
+    if (!read_job_->answered) {
+      read_job_->answered = true;
+      send_result(read_job_->answer_seq, primary_result_);
+    }
+    read_job_.reset();
+    finish_command();
+  }
+}
+
+void ClientSession::close_socket() {
+  if (socket_closing_) return;
+  socket_closing_ = true;
+  if (client_ != nullptr) {
+    uvcpp::uvcpp_tcp_client* c = client_;
+    std::shared_ptr<SessionToken> alive = alive_;
+    c->close([alive]() { (void)alive; });
+  }
+}
+
+void ClientSession::process_input() {
+  std::size_t offset = 0;
+  for (;;) {
+    std::string payload;
+    uint8_t seq = 0;
+    const int rc = take_packet(input_, &offset, &payload, &seq);
+    if (rc == 0) break;
+    if (rc < 0) {
+      PacketOut pkt;
+      build_err(&pkt, 1152, "08S01", "Malformed packet from client");
+      write_frame(static_cast<uint8_t>(seq + 1), pkt);
+      input_.clear();
+      close_socket();
+      return;
+    }
+    if (!handshake_done_) {
+      handle_handshake_response(payload);
+      if (closed_ || socket_closing_) return;
+    } else {
+      handle_packet(payload, static_cast<uint8_t>(seq + 1));
+      if (closed_ || socket_closing_) return;
+    }
+    if (quit_requested_) break;
+  }
+  if (offset > 0) input_.erase(0, offset);
+  pump();
+}
+
+void ClientSession::handle_packet(const std::string& payload,
+                                  uint8_t answer_seq) {
+  if (quit_requested_) return;
+  if (payload.empty()) {
+    write_err(answer_seq, 1064, "42000", "Empty command packet");
+    return;
+  }
+  handle_command(static_cast<uint8_t>(payload[0]), payload.substr(1),
+                 answer_seq);
+}
+
+void ClientSession::handle_handshake_response(const std::string& payload) {
+  Reader r(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  uint32_t caps = 0, max_packet = 0;
+  uint8_t charset = 0;
+  if (!r.u32le(&caps) || !r.u32le(&max_packet) || !r.u8(&charset) ||
+      !r.skip(23)) {
+    PacketOut pkt;
+    build_err(&pkt, 1043, "08S01", "Malformed handshake response");
+    write_frame(1, pkt);
+    close_socket();
+    return;
+  }
+  (void)max_packet;
+  (void)charset;
+  capabilities_ = caps & kServerCapabilities;
+  handshake_done_ = true;
+
+  std::string user;
+  r.nul_string(&user);  // credentials are accepted without verification
+  if (caps & kClientPluginAuthLenencClientData) {
+    uint64_t authlen = 0;
+    if (r.lenenc_int(&authlen) && authlen <= r.remaining()) {
+      r.skip(static_cast<std::size_t>(authlen));
+    }
+  } else {
+    uint8_t authlen = 0;
+    if (r.u8(&authlen)) r.skip(authlen);
+  }
+  std::string db;
+  if ((caps & kClientConnectWithDb) && !r.eof()) r.nul_string(&db);
+  if (!db.empty()) current_db_ = db;
+
+  PacketOut ok;
+  build_ok(&ok, 0, 0, kServerStatusAutocommit);
+  write_frame(2, ok);
+}
+
+void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
+                                   uint8_t answer_seq) {
+  switch (cmd) {
+    case kComQuit: {
+      quit_requested_ = true;
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kQuit;
+      q.seq = answer_seq;
+      enqueue(q);
+      return;
+    }
+    case kComPing: {
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kPing;
+      q.seq = answer_seq;
+      enqueue(q);
+      return;
+    }
+    case kComInitDb: {
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kInitDb;
+      q.sql = payload;
+      q.seq = answer_seq;
+      enqueue(q);
+      return;
+    }
+    case kComQuery: {
+      const std::vector<std::string> parts = split_statements(payload);
+      if (parts.size() > 1) {
+        multi_seq_ = answer_seq;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+          QueuedCommand q;
+          q.kind = QueuedCommand::Kind::kQuery;
+          q.sql = parts[i];
+          q.seq = answer_seq;
+          q.multi = true;
+          q.multi_more = (i + 1 < parts.size());
+          enqueue(q);
+        }
+        return;
+      }
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kQuery;
+      q.sql = payload;
+      q.seq = answer_seq;
+      enqueue(q);
+      return;
+    }
+    case kComFieldList:
+      ctx_->stats().unsupported++;
+      write_err(answer_seq, 1235, "42000",
+                "COM_FIELD_LIST is not supported by mysql-dual-proxy; use "
+                "SHOW COLUMNS FROM ...");
+      return;
+    case kComStmtPrepare:
+    case kComStmtExecute:
+    case kComStmtSendLongData:
+    case kComStmtClose:
+    case kComStmtReset:
+    case kComStmtFetch:
+      ctx_->stats().unsupported++;
+      write_err(answer_seq, 1295, "HY000",
+                "prepared statements (binary protocol) are not supported by "
+                "mysql-dual-proxy; use text-protocol COM_QUERY");
+      return;
+    case kComSetOption:
+      // Used for multi-statement toggles. Answer OK without enabling anything:
+      // the proxy never sends more than one result set.
+      write_ok(answer_seq, QueryResult());
+      return;
+    case kComResetConnection:
+      write_ok(answer_seq, QueryResult());
+      return;
+    case kComChangeUser:
+      ctx_->stats().unsupported++;
+      write_err(answer_seq, 1235, "42000",
+                "COM_CHANGE_USER is not supported by mysql-dual-proxy");
+      return;
+    case kComStatistics:
+    case kComProcessInfo:
+    case kComProcessKill:
+    case kComRefresh:
+    case kComDebug:
+    case kComBinlogDump:
+    case kComConnect:
+      ctx_->stats().unsupported++;
+      write_err(answer_seq, 1235, "42000",
+                "this command is not supported by mysql-dual-proxy "
+                "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
+      return;
+    default: {
+      ctx_->stats().unsupported++;
+      char msg[96];
+      std::snprintf(msg, sizeof(msg),
+                    "unknown command byte 0x%02x is not supported by "
+                    "mysql-dual-proxy",
+                    static_cast<unsigned>(cmd));
+      write_err(answer_seq, 1047, "08S01", msg);
+      return;
+    }
+  }
+}
+
+// --- command pipeline -----------------------------------------------------
+
+void ClientSession::enqueue(QueuedCommand cmd) {
+  queue_.push_back(std::move(cmd));
+  pump();
+}
+
+void ClientSession::pump() {
+  if (closed_ || tore_down_ || socket_closing_ || in_command_) return;
+  if (queue_.empty()) return;
+  start_command();
+}
+
+void ClientSession::start_command() {
+  if (queue_.empty() || in_command_ || closed_) return;
+  cmd_ = queue_.front();
+  queue_.pop_front();
+  if (cmd_.multi) cmd_.seq = multi_seq_;
+  in_command_ = true;
+  cmd_start_ms_ = now_ms();
+  primary_result_ = QueryResult();
+  write_primary_ = QueryResult();
+  primary_read_ms_ = 0;
+  write_primary_ms_ = 0;
+  read_job_.reset();
+  write_job_.reset();
+
+  switch (cmd_.kind) {
+    case QueuedCommand::Kind::kPing:
+      write_ok(cmd_.seq, QueryResult());
+      finish_command();
+      return;
+    case QueuedCommand::Kind::kQuit:
+      quit_requested_ = true;
+      finish_command();
+      close_socket();
+      return;
+    case QueuedCommand::Kind::kInitDb:
+      cmd_class_.kind = StatementKind::kPrimaryOnly;
+      cmd_class_.first_keyword = "USE";
+      cmd_is_read_ = false;
+      start_mysql("USE `" + cmd_.sql + "`");
+      return;
+    case QueuedCommand::Kind::kQuery:
+      break;
+  }
+
+  cmd_class_ = classify_sql(cmd_.sql);
+  cmd_route_ = route_statement(cmd_.sql, current_db_, ctx_->cfg().target_db);
+  cmd_is_read_ = cmd_class_.kind == StatementKind::kRead;
+
+  if (cmd_is_read_) {
+    if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
+      // Only target-database reads are mirrored. SHOW DATABASES, SHOW
+      // VARIABLES, SELECT 1 and other global statements are answered by MySQL.
+      read_job_ = std::make_shared<MirrorJob>();
+      read_job_->kind = MirrorJob::Kind::kRead;
+      read_job_->token = ++token_seq_;
+      read_job_->sql = cmd_.sql;
+      read_job_->has_order_by = sql_has_order_by(cmd_.sql);
+      read_job_->answer_seq = cmd_.seq;
+      read_job_->cancel = std::make_shared<CancelToken>();
+      read_job_->started_ms = now_ms();
+      start_mirror(read_job_);
+    }
+  }
+  start_mysql(cmd_.sql);
+}
+
+void ClientSession::start_mysql(const std::string& sql) {
+  WorkItem* item = new WorkItem();
+  item->op = WorkItem::Op::kQuery;
+  item->mirror = false;
+  if (primary_.conn) item->conn = std::move(primary_.conn);
+  item->backend = primary_.backend;
+  item->config = ctx_->cfg();
+  item->sql = sql;
+  item->db = current_db_;
+  item->session = this;
+  item->alive = alive_;
+  item->token = ++token_seq_;
+  waiting_mysql_ = true;
+  mysql_token_ = item->token;
+  enqueue_work(ctx_->loop(), item);
+}
+
+void ClientSession::finish_command() {
+  if (!in_command_) return;  // already finished; do not run the next command twice
+  in_command_ = false;
+  pump();
+}
+
+// --- MySQL completion -----------------------------------------------------
+
+void ClientSession::on_work_done(WorkItem* item) {
+  if (item->op == WorkItem::Op::kQuery && item->mirror) {
+    on_mirror_done(item);
+    return;
+  }
+  on_mysql_done(item);
+}
+
+void ClientSession::on_mysql_done(WorkItem* item) {
+  std::unique_ptr<UpstreamConnection> conn = std::move(item->conn);
+  QueryResult result = std::move(item->result);
+  const bool connect_failed = item->connect_failed;
+  const uint64_t token = item->token;
+  const bool was_init_db = cmd_.kind == QueuedCommand::Kind::kInitDb;
+  delete item;
+
+  if (conn && conn->connected()) {
+    primary_.conn = std::move(conn);
+  } else {
+    primary_.conn.reset(new UpstreamConnection());
+  }
+  if (token != mysql_token_ || !waiting_mysql_) {
+    // A completion for a command that was already answered (failure latch).
+    return;
+  }
+  waiting_mysql_ = false;
+  const uint64_t elapsed = now_ms() - cmd_start_ms_;
+
+  if (connect_failed && result.ok) {
+    result.set_error(2003, "HY000", "MySQL is not connected");
+  }
+
+  if (was_init_db) {
+    if (!result.ok) {
+      write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
+                result.sqlstate, result.error_message);
+      finish_command();
+      return;
+    }
+    current_db_ = cmd_.sql;
+    write_ok(cmd_.seq, result);
+    finish_command();
+    return;
+  }
+
+  if (cmd_class_.first_keyword == "USE" && result.ok) {
+    std::string use_db;
+    if (sql_use_database(cmd_.sql, &use_db)) current_db_ = use_db;
+  }
+
+  if (cmd_is_read_) {
+    primary_result_ = result;
+    primary_read_ms_ = elapsed;
+    on_read_mysql_done();
+    return;
+  }
+  write_primary_ = result;
+  write_primary_ms_ = elapsed;
+  on_write_mysql_done();
+}
+
+void ClientSession::on_read_mysql_done() {
+  if (!primary_result_.ok) {
+    // MySQL is the authority; its error is the answer and Wodenbase is not
+    // compared. Stop the mirror job that was started in parallel.
+    if (read_job_) {
+      read_job_->abandoned = true;
+      read_job_->aborted = true;
+      if (read_job_->cancel) read_job_->cancel->request();
+      read_job_.reset();
+    }
+    write_err(cmd_.seq, static_cast<uint16_t>(primary_result_.error_code),
+              primary_result_.sqlstate, primary_result_.error_message);
+    finish_command();
+    return;
+  }
+  if (!read_job_) {
+    // Failed mode (or mirror disabled): MySQL is the only backend.
+    send_result(cmd_.seq, primary_result_);
+    finish_command();
+    return;
+  }
+
+  // The authority result is captured into the job *before* any comparison, so
+  // compare_results() can never see a default-constructed empty primary.
+  read_job_->primary = primary_result_;
+  read_job_->primary_ms = primary_read_ms_;
+  read_job_->background_deadline_ms =
+      read_job_->started_ms +
+      static_cast<uint64_t>(ctx_->cfg().read_background_ms);
+
+  if (read_job_->have_result) {
+    // Wodenbase finished while MySQL was still running.
+    evaluate_read(read_job_);
+    // evaluate_read() may have latched; only this path answers here because
+    // answer_pending is still false, but keep the single-send invariant.
+    if (!read_job_->answered) {
+      read_job_->answered = true;
+      send_result(cmd_.seq, primary_result_);
+    }
+    read_job_.reset();
+    finish_command();
+    return;
+  }
+  if (read_job_->aborted) {
+    send_result(cmd_.seq, primary_result_);
+    read_job_.reset();
+    finish_command();
+    return;
+  }
+  // Give Wodenbase up to PROXY_READ_JOIN_MS to finish; then answer from MySQL
+  // and keep waiting in the background.
+  read_job_->answer_pending = true;
+  arm_timer(0, static_cast<uint64_t>(ctx_->cfg().read_join_ms));
+}
+
+void ClientSession::on_write_mysql_done() {
+  if (!write_primary_.ok) {
+    // MySQL failed: Wodenbase must not see the statement.
+    write_err(cmd_.seq, static_cast<uint16_t>(write_primary_.error_code),
+              write_primary_.sqlstate, write_primary_.error_message);
+    finish_command();
+    return;
+  }
+  if (!cmd_route_.dual) {
+    ctx_->stats().primary_only++;
+    log_primary_only(cmd_.sql, cmd_route_.reason);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (ctx_->wodenbase_failed()) {
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->token = ++token_seq_;
+  write_job_->sql = cmd_.sql;
+  write_job_->primary = write_primary_;
+  write_job_->primary_ms = write_primary_ms_;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+}
+
+// --- mirror scheduling ----------------------------------------------------
+
+void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
+  if (ctx_->wodenbase_failed() || job->aborted) {
+    job->aborted = true;
+    if (job->kind == MirrorJob::Kind::kRead && job->answer_pending) {
+      send_result(job->answer_seq, job->primary);
+      job->answer_pending = false;
+      finish_command();
+    } else if (job->kind == MirrorJob::Kind::kWrite) {
+      send_result(job->answer_seq, write_primary_);
+      finish_command();
+    }
+    return;
+  }
+  if (job->kind == MirrorJob::Kind::kWrite) {
+    // Writes use their own connection so a slow background read cannot consume
+    // the write deadline. Commands are serialised, so at most one is in flight.
+    WorkItem* item = new WorkItem();
+    item->op = WorkItem::Op::kQuery;
+    item->mirror = true;
+    item->write_link = true;
+    if (mirror_.conn) item->conn = std::move(mirror_.conn);
+    item->backend = mirror_.backend;
+    item->config = ctx_->cfg();
+    item->sql = job->sql;
+    item->db = current_db_;
+    item->session = this;
+    item->alive = alive_;
+    item->token = job->token;
+    item->cancel = job->cancel;
+    write_job_item_token_ = job->token;
+    enqueue_work(ctx_->loop(), item);
+    return;
+  }
+  mirror_queue_.push_back(job);
+  pump_mirror();
+}
+
+void ClientSession::pump_mirror() {
+  if (ctx_->wodenbase_failed()) return;
+  if (read_link_busy_ || mirror_queue_.empty()) return;
+  std::shared_ptr<MirrorJob> job = mirror_queue_.front();
+  mirror_queue_.pop_front();
+  if (job->aborted) return;
+  read_link_busy_ = true;
+  active_job_ = job;
+  WorkItem* item = new WorkItem();
+  item->op = WorkItem::Op::kQuery;
+  item->mirror = true;
+  item->write_link = false;
+  if (mirror_read_.conn) {
+    item->conn = std::move(mirror_read_.conn);
+  } else {
+    item->conn = std::move(mirror_.conn);
+  }
+  item->backend = mirror_.backend;
+  item->config = ctx_->cfg();
+  item->sql = job->sql;
+  item->db = current_db_;
+  item->session = this;
+  item->alive = alive_;
+  item->token = job->token;
+  item->cancel = job->cancel;
+  enqueue_work(ctx_->loop(), item);
+}
+
+void ClientSession::on_mirror_done(WorkItem* item) {
+  const uint64_t token = item->token;
+  const bool write_link = item->write_link;
+  std::unique_ptr<UpstreamConnection> conn = std::move(item->conn);
+  QueryResult result = std::move(item->result);
+  const bool connect_failed = item->connect_failed;
+  const std::string note = item->cancel && item->cancel->requested()
+                               ? "cancelled"
+                               : (connect_failed ? "connect_failed" : "");
+  delete item;
+
+  if (write_link) {
+    write_link_busy_ = false;
+    if (write_job_ && write_job_->token == token) {
+      write_job_->elapsed_ms = now_ms() - write_job_->started_ms;
+      write_job_->note = note;
+      if (!write_job_->abandoned) {
+        after_write_mirror_result(result, note);
+      }
+      return;
+    }
+    // A write job that timed out earlier: keep the connection for reuse.
+    if (conn && conn->connected()) mirror_.conn = std::move(conn);
+    return;
+  }
+
+  read_link_busy_ = false;
+  std::shared_ptr<MirrorJob> job = active_job_;
+  active_job_.reset();
+
+  // Reclaim the connection for the read link whenever it is still usable.
+  if (job) {
+    // (job is the running read; token identifies it)
+  }
+  if (!job || job->token != token) {
+    // Completion for a job already abandoned; hand the connection back.
+    if (conn && conn->connected()) mirror_read_.conn = std::move(conn);
+    pump_mirror();
+    return;
+  }
+  if (conn && conn->connected()) {
+    mirror_read_.conn = std::move(conn);
+  } else {
+    mirror_read_.conn.reset(new UpstreamConnection());
+  }
+  job->have_result = true;
+  job->result = result;
+  job->note = note;
+  job->elapsed_ms = now_ms() - job->started_ms;
+
+  if (job->aborted) {
+    pump_mirror();
+    return;
+  }
+
+  if (read_job_ == job) {
+    if (!job->answer_pending) {
+      // MySQL has not finished yet; on_read_mysql_done() will evaluate.
+      pump_mirror();
+      return;
+    }
+    // The mirror finished inside the join window: compare, then answer.
+    arm_timer(0, 0);  // disarm join only; a background timer may be pending
+    evaluate_read(job);
+    // evaluate_read() may have latched on a mismatch. begin_failure() ->
+    // abort_mirror() then answers this command and sets `answered`; sending
+    // again here would put a second result set on the wire.
+    if (!job->answered) {
+      job->answered = true;
+      send_result(job->answer_seq, job->primary);
+      job->answer_pending = false;
+      read_job_.reset();
+      finish_command();
+    }
+    pump_mirror();
+    return;
+  }
+
+  // A background read whose client was answered at the join deadline.
+  for (auto it = pending_reads_.begin(); it != pending_reads_.end(); ++it) {
+    if (*it == job) {
+      pending_reads_.erase(it);
+      break;
+    }
+  }
+  if (!job->abandoned) evaluate_read(job);
+  schedule_background_timer();
+  pump_mirror();
+}
+
+void ClientSession::after_write_mirror_result(const QueryResult& result,
+                                              const std::string& note) {
+  arm_timer(2, 0);  // disarm write only
+  const uint64_t elapsed = write_job_->elapsed_ms;
+  if (!note.empty() && note != "cancelled") {
+    QueryResult failed = result;
+    if (failed.ok) {
+      failed.set_error(0, "HY000", note);
+    }
+    report_write_failure(failed, elapsed, note, std::string());
+    latch("write_failed", cmd_.sql);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (!result.ok) {
+    report_write_failure(result, elapsed, note.empty() ? "error" : note,
+                         std::string());
+    latch("write_failed", cmd_.sql);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  const std::string why = compare_write(write_primary_, result);
+  if (why.empty()) {
+    ctx_->stats().writes_equal++;
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  std::string detail = why;
+  if (why == "affected_rows") {
+    detail += " (mysql=" + std::to_string(write_primary_.affected_rows) +
+              ", wodenbase=" + std::to_string(result.affected_rows) + ")";
+  }
+  report_write_failure(result, elapsed, "affected_rows_mismatch", detail);
+  latch("write_failed", cmd_.sql);
+  send_result(cmd_.seq, write_primary_);
+  finish_command();
+}
+
+// --- evaluation and reports ----------------------------------------------
+
+void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
+  if (job->aborted) return;
+  // Defensive: an internal empty primary (never populated) must not be treated
+  // as a legitimate result. It is a proxy bug, not a Wodenbase difference.
+  if (job->primary.columns.empty() && job->primary.rows.empty() &&
+      !job->primary.has_result_set()) {
+    std::fprintf(stderr,
+                 "[proxy] internal: read job %llu has no captured MySQL result; "
+                 "skipping comparison\n",
+                 static_cast<unsigned long long>(job->token));
+    return;
+  }
+  const QueryResult& mirror = job->result;
+  const uint64_t mirror_ms = job->elapsed_ms;
+  if (mirror.ok) {
+    ComparisonResult cmp =
+        compare_results(job->primary, mirror, job->has_order_by);
+    if (cmp.equal) {
+      ctx_->stats().reads_equal++;
+      ctx_->stats().equal_read_mysql_ms += job->primary_ms;
+      ctx_->stats().equal_read_mirror_ms += mirror_ms;
+      return;
+    }
+    CaptureLimits limits;
+    limits.max_bytes = ctx_->cfg().max_result_bytes;
+    log_json(build_diff_record("read_diff", connection_id_, job->sql,
+                               job->primary, job->primary_ms, mirror,
+                               mirror_ms, &cmp, limits, std::string()));
+    if (cmp.reason != "row_order") ctx_->stats().reads_diff++;
+    // A pure row permutation is logged as row_order, but it is not a data
+    // mismatch: SQL does not define the order inside an ORDER BY tie group.
+    // Keep the latch for cell/row_count/column differences only.
+    if (ctx_->stop_on_mismatch() && cmp.reason != "row_order") {
+      latch("read_diff", job->sql);
+    }
+    return;
+  }
+  QueryResult shown = mirror;
+  if ((shown.error_code == 0 && job->note == "cancelled")) {
+    shown.set_error(3024, "HY000", "Wodenbase read did not finish");
+  }
+  CaptureLimits limits;
+  limits.max_bytes = ctx_->cfg().max_result_bytes;
+  log_json(build_diff_record("wodenbase_missing", connection_id_, job->sql,
+                             job->primary, job->primary_ms, shown, mirror_ms,
+                             nullptr, limits,
+                             job->note.empty() ? "error" : job->note));
+  ctx_->stats().reads_missing++;
+}
+
+void ClientSession::report_write_failure(const QueryResult& mirror,
+                                         uint64_t mirror_ms,
+                                         const std::string& note,
+                                         const std::string& detail) {
+  log_json(build_write_failed_record(connection_id_, cmd_.sql, write_primary_,
+                                     write_primary_ms_, mirror, mirror_ms, note,
+                                     detail));
+  ctx_->stats().writes_failed++;
+}
+
+void ClientSession::latch(const std::string& reason, const std::string& sql) {
+  ctx_->begin_failure(reason, connection_id_, sql);
+}
+
+// --- timers ---------------------------------------------------------------
+
+void ClientSession::arm_timer(int which, uint64_t after_ms) {
+  uvcpp::uvcpp_timer** slot = (which == 0)   ? &join_timer_
+                              : (which == 1) ? &background_timer_
+                                             : &write_timer_;
+  const char* tag = (which == 0)   ? "join"
+                    : (which == 1) ? "background"
+                                   : "write";
+  if (*slot != nullptr) {
+    uvcpp::uvcpp_timer* old = *slot;
+    TimerOwner* owner = static_cast<TimerOwner*>(timer_owners_[which]);
+    *slot = nullptr;
+    timer_owners_[which] = nullptr;
+    old->stop();
+    if (owner) release_timer(owner);  // stopped timers have no pending close
+  }
+  if (ctx_->loop() == nullptr || after_ms == 0) return;
+  TimerOwner* owner = new TimerOwner();
+  owner->timer = new uvcpp::uvcpp_timer(ctx_->loop());
+  owner->timer->init();
+  *slot = owner->timer;
+  timer_owners_[which] = owner;
+  ClientSession* self = this;
+  std::string tag_str(tag);
+  uvcpp::uvcpp_timer* t = owner->timer;
+  t->start(
+      [self, which, t, owner, tag_str](uvcpp::uvcpp_timer*) {
+        t->stop();
+        if (self->timer_owners_[which] == owner) {
+          self->timer_owners_[which] = nullptr;
+        }
+        if (which == 0) self->join_timer_ = nullptr;
+        else if (which == 1) self->background_timer_ = nullptr;
+        else self->write_timer_ = nullptr;
+        t->close([owner](uvcpp::uvcpp_handle*) { release_timer(owner); });
+        if (!self->closed_ && !self->tore_down_) self->on_timer(tag_str);
+      },
+      after_ms, 0);
+}
+
+void ClientSession::stop_timers() {
+  uvcpp::uvcpp_timer** slots[3] = {&join_timer_, &background_timer_,
+                                   &write_timer_};
+  for (int i = 0; i < 3; ++i) {
+    uvcpp::uvcpp_timer* t = *slots[i];
+    TimerOwner* owner = static_cast<TimerOwner*>(timer_owners_[i]);
+    *slots[i] = nullptr;
+    timer_owners_[i] = nullptr;
+    if (t != nullptr) {
+      t->stop();
+      if (owner) {
+        t->close([owner](uvcpp::uvcpp_handle*) { release_timer(owner); });
+      }
+    } else if (owner) {
+      release_timer(owner);
+    }
+  }
+}
+
+void ClientSession::schedule_background_timer() {
+  // Re-arm the background deadline for the oldest pending read; each job has
+  // its own deadline so a later query cannot extend an earlier one.
+  if (pending_reads_.empty()) {
+    if (background_timer_ != nullptr) {
+      uvcpp::uvcpp_timer* t = background_timer_;
+      TimerOwner* owner = static_cast<TimerOwner*>(timer_owners_[1]);
+      background_timer_ = nullptr;
+      timer_owners_[1] = nullptr;
+      t->stop();
+      if (owner) t->close([owner](uvcpp::uvcpp_handle*) { release_timer(owner); });
+    }
+    return;
+  }
+  const uint64_t now = now_ms();
+  uint64_t soonest = pending_reads_.front()->background_deadline_ms;
+  for (const auto& j : pending_reads_) {
+    if (j->background_deadline_ms < soonest) soonest = j->background_deadline_ms;
+  }
+  uint64_t delay = soonest > now ? soonest - now : 1;
+  arm_timer(1, delay);
+}
+
+void ClientSession::report_background_timeout(
+    const std::shared_ptr<MirrorJob>& job) {
+  if (job->abandoned) return;
+  job->abandoned = true;
+  if (job->cancel) job->cancel->request();
+  QueryResult missing;
+  missing.set_error(3024, "HY000",
+                    "no Wodenbase result within PROXY_READ_BACKGROUND_MS");
+  CaptureLimits limits;
+  limits.max_bytes = ctx_->cfg().max_result_bytes;
+  log_json(build_diff_record("wodenbase_missing", connection_id_, job->sql,
+                             job->primary, job->primary_ms, missing,
+                             now_ms() - job->started_ms, nullptr, limits,
+                             "background_timeout"));
+  ctx_->stats().reads_missing++;
+  // A timeout is reported but does not latch: the product latches on a proven
+  // mismatch or a write failure, not on a slow mirror.
+}
+
+void ClientSession::on_timer(const std::string& tag) {
+  if (tag == "join") {
+    if (!read_job_ || !read_job_->answer_pending) return;
+    if (read_job_->have_result) {
+      evaluate_read(read_job_);
+    } else {
+      // Answer MySQL now; keep waiting for Wodenbase in the background.
+      const uint64_t deadline =
+          read_job_->started_ms +
+          static_cast<uint64_t>(ctx_->cfg().read_background_ms);
+      if (now_ms() >= deadline) {
+        report_background_timeout(read_job_);
+      } else {
+        read_job_->background_deadline_ms = deadline;
+        pending_reads_.push_back(read_job_);
+        schedule_background_timer();
+      }
+    }
+    // evaluate_read() may have latched. begin_failure() -> abort_mirror() then
+    // answers this command (answered=true), resets read_job_ and finishes it;
+    // sending again here would put a second result set on the wire.
+    if (read_job_) {
+      if (!read_job_->answered) {
+        read_job_->answered = true;
+        const uint8_t seq = read_job_->answer_seq;
+        send_result(seq, primary_result_);
+      }
+      read_job_.reset();
+      finish_command();
+    }
+    return;
+  }
+  if (tag == "background") {
+    const uint64_t now = now_ms();
+    std::deque<std::shared_ptr<MirrorJob>> still;
+    for (auto& job : pending_reads_) {
+      if (job->have_result) continue;  // should have been removed already
+      if (now >= job->background_deadline_ms) {
+        report_background_timeout(job);
+        if (job->cancel) job->cancel->request();
+      } else {
+        still.push_back(job);
+      }
+    }
+    pending_reads_.swap(still);
+    schedule_background_timer();
+    return;
+  }
+  if (tag == "write") {
+    if (!write_job_ || write_job_->abandoned) return;
+    write_job_->abandoned = true;
+    if (write_job_->cancel) write_job_->cancel->request();
+    const uint64_t elapsed = now_ms() - write_job_->started_ms;
+    QueryResult timeout;
+    timeout.set_error(3024, "HY000",
+                      "Wodenbase write did not finish within "
+                      "PROXY_WRITE_TIMEOUT_MS");
+    report_write_failure(timeout, elapsed, "timeout", std::string());
+    latch("write_failed", cmd_.sql);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+}
+
+// --- output ---------------------------------------------------------------
+
+void ClientSession::send_bytes(const std::string& bytes) {
+  if (bytes.empty()) return;
+  output_.append(bytes);
+  write_next();
+}
+
+void ClientSession::write_next() {
+  if (write_in_flight_ || output_.empty() || client_ == nullptr) return;
+  if (closed_ || tore_down_ || socket_closing_) return;
+  write_in_flight_ = true;
+  std::string* buf = new std::string();
+  buf->swap(output_);
+  uvcpp::uvcpp_tcp_client* c = client_;
+  ClientSession* self = this;
+  std::shared_ptr<SessionToken> alive = alive_;
+  const int rc = c->write(buf->data(), buf->size(),
+                          [self, buf, alive](int status) {
+                            delete buf;
+                            if (!alive->alive.load()) return;
+                            self->write_in_flight_ = false;
+                            if (status != 0) {
+                              self->close_socket();
+                              return;
+                            }
+                            self->write_next();
+                          });
+  if (rc != 0) {
+    delete buf;
+    write_in_flight_ = false;
+    close_socket();
+  }
+}
+
+void ClientSession::write_frame(uint8_t seq, PacketOut& pkt) {
+  std::string framed;
+  if (!frame_packet(seq, pkt, &framed, nullptr)) {
+    PacketOut e;
+    build_err(&e, 1153, "08S01",
+              "response exceeds the 16 MiB single-packet limit");
+    std::string ef;
+    frame_packet(seq, e, &ef, nullptr);
+    send_bytes(ef);
+    return;
+  }
+  send_bytes(framed);
+}
+
+void ClientSession::send_result(uint8_t seq, const QueryResult& r) {
+  QueryResult adjusted = r;
+  if (cmd_.multi && cmd_.multi_more) {
+    adjusted.status_flags |= kServerStatusMoreResultsExists;
+  }
+  std::string framed;
+  if (!append_query_response(adjusted, seq, &framed)) {
+    write_err(seq, 1153, "08S01",
+              "response exceeds the 16 MiB single-packet limit");
+    return;
+  }
+  send_bytes(framed);
+  if (cmd_.multi) {
+    multi_seq_ = static_cast<uint8_t>(
+        seq + query_response_packet_count(adjusted));
+  }
+}
+
+void ClientSession::write_ok(uint8_t seq, const QueryResult& source) {
+  PacketOut pkt;
+  build_ok(&pkt, source.affected_rows, source.last_insert_id,
+           source.status_flags);
+  write_frame(seq, pkt);
+}
+
+void ClientSession::write_err(uint8_t seq, uint16_t code,
+                              const std::string& state,
+                              const std::string& message) {
+  PacketOut pkt;
+  build_err(&pkt, code, state, message);
+  write_frame(seq, pkt);
+  // An error ends a multi-statement COM_QUERY; MySQL would not execute the
+  // remaining statements either. Drop the rest of that batch so the client
+  // does not receive orphaned result sets.
+  if (cmd_.multi) {
+    while (!queue_.empty() && queue_.front().multi) queue_.pop_front();
+  }
+}
+
+void ClientSession::log_json(const std::string& body) {
+  if (ctx_->logger() == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_log_mu);
+  ctx_->logger()->write_line(body);
+}
+
+void ClientSession::log_primary_only(const std::string& sql,
+                                     const std::string& why) {
+  for (const auto& seen : noted_primary_only_) {
+    if (seen == sql) return;
+  }
+  noted_primary_only_.push_back(sql);
+  std::fprintf(stderr, "[proxy] MySQL-only statement (%s): %.200s\n",
+               why.empty() ? "primary-only" : why.c_str(), sql.c_str());
+}
+
+}  // namespace mdp
