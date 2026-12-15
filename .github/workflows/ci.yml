@@ -110,6 +110,14 @@ jobs:
             --replica-port 3307 --replica-user uvdb --replica-password uvdb-pass-123 \
             --replica-db uvdbproxy_test
 
+      - name: 预处理协议探针
+        run: |
+          g++ -o /tmp/prepared_probe tests/prepared_probe.c \
+            $(pkg-config --cflags --libs mysqlclient)
+          python3 tests/prepared_ci.py --binary build/uvdbproxy --probe /tmp/prepared_probe \
+            --mysql-port 3306 --mysql-user uvdb --mysql-password uvdb-pass-123 --mysql-db uvdbproxy_test \
+            --replica-port 3307 --replica-user uvdb --replica-password uvdb-pass-123 --replica-db uvdbproxy_test
+
       - name: 失败日志
         if: failure()
         run: |
