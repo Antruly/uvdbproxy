@@ -33,7 +33,10 @@ jobs:
           git clone --depth 1 https://github.com/Antruly/libuvcpp.git /tmp/libuvcpp
           cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp
+            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
+            -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_TESTS=OFF \
+            -DUVCPP_ENABLE_DB=OFF -DUVCPP_ENABLE_REDIS=OFF \
+            -DUVCPP_ENABLE_YYJSON=OFF
           cmake --build /tmp/libuvcpp/build -j"$(nproc)"
           sudo cmake --install /tmp/libuvcpp/build
 
