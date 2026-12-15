@@ -38,6 +38,35 @@ std::string query_value(const std::string& url, const std::string& key,
   return fallback;
 }
 
+std::string url_decode(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  auto hexval = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    const char c = in[i];
+    if (c == '+') {
+      out.push_back(' ');
+    } else if (c == '%' && i + 2 < in.size()) {
+      const int hi = hexval(in[i + 1]);
+      const int lo = hexval(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+      } else {
+        out.push_back(c);
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
 std::string path_of(const std::string& url) {
   const std::size_t q = url.find('?');
   return q == std::string::npos ? url : url.substr(0, q);
@@ -180,6 +209,25 @@ details.raw pre{max-height:300px;margin-top:7px}
 .stat .n{font-size:17px;font-weight:700}.stat .l{font-size:11px;color:var(--muted)}
 .footer{color:var(--muted);font-size:12px;margin-top:10px;line-height:1.7}
 @media(max-width:900px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.wrap{padding:16px}}
+
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}
+.tab{background:#101a2e;border:1px solid var(--line);color:var(--muted);border-radius:10px;padding:8px 14px;font:inherit;cursor:pointer}
+.tab.active{background:#1e4f83;border-color:#2e70b5;color:var(--text)}
+.view{display:none}.view.active{display:block}
+.pager{display:flex;align-items:center;gap:10px;margin-top:10px}
+.bars{display:grid;gap:6px;margin-top:8px}
+.bar-row{display:grid;grid-template-columns:120px 1fr 70px;gap:10px;align-items:center;font-size:12px}
+.bar-track{background:#0d172a;border:1px solid #1c2945;border-radius:6px;height:16px;overflow:hidden}
+.bar-fill{height:100%;background:#2e70b5;min-width:2px}
+.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.tag.st-success{color:#9ce9c0;border-color:#256b4d}
+.tag.st-inconsistent{color:#ffb4c4;border-color:#733247}
+.tag.st-row_order{color:#e7c98a;border-color:#6e5a2d}
+.tag.st-error{color:#ffb4c4;border-color:#733247}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.form-field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)}
+.form-field input,.form-field select{min-width:0;width:100%}
+.form-field .src{font-size:11px;color:#7f92b3}
 </style>
 </head>
 <body>
@@ -194,6 +242,14 @@ details.raw pre{max-height:300px;margin-top:7px}
   <button id="logoutBtn" style="align-self:flex-start">退出登录</button>
 </header>
 
+<nav class="tabs">
+  <button class="tab active" data-tab="overview">概览</button>
+  <button class="tab" data-tab="data">数据列表</button>
+  <button class="tab" data-tab="analysis">数据分析</button>
+  <button class="tab" data-tab="settings">设置</button>
+</nav>
+
+<div id="view-overview" class="view active">
 <div class="grid">
   <div class="card"><div class="k">target_db</div><div id="targetDb" class="v">-</div></div>
   <div class="card"><div class="k">MySQL（权威）</div><div id="primary" class="v small">-</div></div>
@@ -270,6 +326,116 @@ details.raw pre{max-height:300px;margin-top:7px}
   </div>
   <div class="footer">日志文件：<span id="logFile">-</span><br>页面每 2.5 秒自动刷新。SHOW DATABASES / SHOW VARIABLES / SELECT 1 等全局 SQL 不会写入差异日志。</div>
 </section>
+</div>
+
+<div id="view-data" class="view">
+<section>
+  <div class="sec-head">
+    <h2>数据列表</h2>
+    <div class="filters">
+      <select id="fKind">
+        <option value="">全部类型</option>
+        <option value="SELECT">SELECT</option>
+        <option value="UPDATE">UPDATE</option>
+        <option value="INSERT">INSERT</option>
+        <option value="DELETE">DELETE</option>
+        <option value="DDL">DDL</option>
+        <option value="OTHER">OTHER</option>
+      </select>
+      <select id="fStatus">
+        <option value="">全部状态</option>
+        <option value="success">成功</option>
+        <option value="inconsistent">不一致</option>
+        <option value="row_order">排序差异</option>
+        <option value="error">错误</option>
+      </select>
+      <select id="fDuration">
+        <option value="">全部耗时</option>
+        <option value="lt1">&lt;1s</option>
+        <option value="1">&ge;1s</option>
+        <option value="2">&ge;2s</option>
+        <option value="3">&ge;3s</option>
+        <option value="4">&ge;4s</option>
+        <option value="5">&ge;5s</option>
+        <option value="10">&ge;10s</option>
+      </select>
+      <input id="fQ" placeholder="搜索 SQL…">
+      <button id="dataRefresh" class="primary">刷新</button>
+      <a id="exportCsv" class="badge" href="/api/sql/export.csv" style="text-decoration:none">导出 CSV</a>
+    </div>
+  </div>
+  <div class="table">
+    <table>
+      <thead><tr><th style="width:170px">时间</th><th style="width:80px">类型</th><th>SQL</th><th style="width:72px">表</th><th style="width:90px">MySQL ms</th><th style="width:90px">从库 ms</th><th style="width:90px">状态</th><th style="width:80px">影响行数</th></tr></thead>
+      <tbody id="dataBody"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <button id="dataPrev">上一页</button>
+    <button id="dataNext">下一页</button>
+    <span id="dataPageInfo" class="muted"></span>
+  </div>
+</section>
+</div>
+
+<div id="view-analysis" class="view">
+<section>
+  <div class="sec-head">
+    <h2>数据分析</h2>
+    <div class="filters">
+      <select id="aRange">
+        <option value="today">今天</option>
+        <option value="24h">最近 24 小时</option>
+        <option value="all" selected>全部</option>
+      </select>
+      <button id="analysisRefresh">刷新</button>
+    </div>
+  </div>
+  <div class="stat-grid">
+    <div class="card"><div class="k">总语句数</div><div id="aTotal" class="v">0</div></div>
+    <div class="card"><div class="k">成功</div><div id="aSuccess" class="v">0</div></div>
+    <div class="card"><div class="k">不一致</div><div id="aInconsistent" class="v">0</div></div>
+    <div class="card"><div class="k">错误</div><div id="aError" class="v">0</div></div>
+  </div>
+  <div class="grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+    <div class="card"><div class="k">排序差异</div><div id="aRowOrder" class="v">0</div></div>
+    <div class="card"><div class="k">p50 MySQL ms</div><div id="aP50" class="v">0</div></div>
+    <div class="card"><div class="k">p95 MySQL ms</div><div id="aP95" class="v">0</div></div>
+    <div class="card"><div class="k">最大 MySQL ms</div><div id="aMax" class="v">0</div></div>
+    <div class="card"><div class="k">单表语句</div><div id="aSingle" class="v">0</div></div>
+    <div class="card"><div class="k">多表语句</div><div id="aMulti" class="v">0</div></div>
+    <div class="card"><div class="k">队列丢弃</div><div id="aDropped" class="v">0</div></div>
+    <div class="card"><div class="k">分析范围</div><div id="aRangeLabel" class="v small">-</div></div>
+  </div>
+  <h4 class="muted" style="margin:14px 0 4px">耗时分布</h4>
+  <div id="aDurationBars" class="bars"></div>
+  <h4 class="muted" style="margin:14px 0 4px">SQL 类型</h4>
+  <div id="aKindBars" class="bars"></div>
+</section>
+<section>
+  <div class="sec-head"><h2>最慢 SQL（Top 10）</h2></div>
+  <div class="table">
+    <table>
+      <thead><tr><th style="width:170px">时间</th><th style="width:80px">类型</th><th>SQL</th><th style="width:90px">MySQL ms</th><th style="width:90px">从库 ms</th><th style="width:90px">状态</th></tr></thead>
+      <tbody id="aTopBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+</div>
+
+<div id="view-settings" class="view">
+<section>
+  <div class="sec-head"><h2>设置</h2><span class="muted" id="cfgFile"></span></div>
+  <div class="callout">上游密码不会显示，也不能在此修改；编辑后点击保存会写入配置文件，<b>需要重启生效</b>。</div>
+  <div id="cfgForm" class="form-grid"></div>
+  <div class="actions">
+    <button id="cfgSave" class="primary">保存配置</button>
+    <button id="cfgReload">重新读取</button>
+    <span id="cfgMsg" class="muted"></span>
+  </div>
+</section>
+</div>
+
 <div class="footer">uvdbproxy 0.1.0 · 本地控制台仅绑定 127.0.0.1</div>
 </div>
 <script>
@@ -850,6 +1016,211 @@ $('logoutBtn').onclick = async () => {
   try { await fetch('/api/logout', {method:'POST'}); } catch (e) {}
   location.href = '/login';
 };
+
+function statusCn(s) {
+  return ({success:'成功', inconsistent:'不一致', row_order:'排序差异', error:'错误'})[s] || (s || '-');
+}
+function statusTag(s) {
+  return `<span class="tag st-${esc(s || 'error')}">${esc(statusCn(s))}</span>`;
+}
+function kindTag(k) {
+  return `<span class="tag read">${esc(k || '-')}</span>`;
+}
+function shortSql(sql, max = 180) {
+  const s = String(sql || '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+const tabs = document.querySelectorAll('.tab');
+const views = document.querySelectorAll('.view');
+function switchTab(name) {
+  tabs.forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  views.forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
+  if (name === 'data') loadData();
+  else if (name === 'analysis') loadAnalysis();
+  else if (name === 'settings') loadConfig();
+}
+tabs.forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+
+let dataOffset = 0;
+const dataLimit = 50;
+let dataTotal = 0;
+function dataQuery() {
+  const p = new URLSearchParams();
+  p.set('limit', String(dataLimit));
+  p.set('offset', String(dataOffset));
+  if ($('fKind').value) p.set('kind', $('fKind').value);
+  if ($('fStatus').value) p.set('status', $('fStatus').value);
+  if ($('fDuration').value) p.set('duration', $('fDuration').value);
+  if ($('fQ').value.trim()) p.set('q', $('fQ').value.trim());
+  return p.toString();
+}
+async function loadData() {
+  try {
+    const data = await api('/api/sql?' + dataQuery());
+    dataTotal = data.total || 0;
+    const rows = data.records || [];
+    if (data.store_unavailable) {
+      $('dataBody').innerHTML = '<tr><td colspan="8" class="muted">SQLite 存储不可用</td></tr>';
+    } else if (!rows.length) {
+      $('dataBody').innerHTML = '<tr><td colspan="8" class="muted">没有匹配记录</td></tr>';
+    } else {
+      $('dataBody').innerHTML = rows.map(r => `<tr>
+        <td class="muted">${esc(formatTime(r.ts))}</td>
+        <td>${kindTag(r.kind)}</td>
+        <td><div class="sqlcell">${esc(shortSql(r.sql, 300))}${r.error ? '<div class="muted" style="color:#ffb4c4">' + esc(shortSql(r.error, 160)) + '</div>' : ''}</div></td>
+        <td>${r.table_count > 1 ? '多表' : '单表'}</td>
+        <td>${esc(r.mysql_ms)}</td>
+        <td>${esc(r.replica_ms)}</td>
+        <td>${statusTag(r.status)}</td>
+        <td>${esc(r.affected_rows)}</td>
+      </tr>`).join('');
+    }
+    const from = dataTotal === 0 ? 0 : dataOffset + 1;
+    const to = Math.min(dataOffset + rows.length, dataTotal);
+    $('dataPageInfo').textContent = `第 ${from}-${to} 条，共 ${dataTotal} 条`;
+    $('dataPrev').disabled = dataOffset <= 0;
+    $('dataNext').disabled = dataOffset + dataLimit >= dataTotal;
+    $('exportCsv').href = '/api/sql/export.csv?' + dataQuery();
+  } catch (e) {
+    if (String(e.message) === 'HTTP 401') { location.href = '/login'; return; }
+    $('dataBody').innerHTML = '<tr><td colspan="8" class="muted">加载失败：' + esc(e.message) + '</td></tr>';
+  }
+}
+$('dataRefresh').onclick = () => { dataOffset = 0; loadData(); };
+$('dataPrev').onclick = () => { dataOffset = Math.max(0, dataOffset - dataLimit); loadData(); };
+$('dataNext').onclick = () => { dataOffset += dataLimit; loadData(); };
+$('fKind').onchange = () => { dataOffset = 0; loadData(); };
+$('fStatus').onchange = () => { dataOffset = 0; loadData(); };
+$('fDuration').onchange = () => { dataOffset = 0; loadData(); };
+let qTimer = null;
+$('fQ').oninput = () => { clearTimeout(qTimer); qTimer = setTimeout(() => { dataOffset = 0; loadData(); }, 250); };
+
+function renderBars(el, entries, total) {
+  const max = Math.max(1, ...entries.map(e => e[1]));
+  el.innerHTML = entries.map(([label, n]) => {
+    const pct = total > 0 ? Math.round(n * 100 / total) : 0;
+    const width = Math.round(n * 100 / max);
+    return `<div class="bar-row"><span>${esc(label)}</span><div class="bar-track"><div class="bar-fill" style="width:${width}%"></div></div><span>${esc(n)} (${pct}%)</span></div>`;
+  }).join('');
+}
+async function loadAnalysis() {
+  try {
+    const range = $('aRange').value;
+    const a = await api('/api/analysis?range=' + encodeURIComponent(range));
+    const sc = a.status_counts || {};
+    $('aTotal').textContent = a.total ?? 0;
+    $('aSuccess').textContent = sc.success ?? 0;
+    $('aInconsistent').textContent = sc.inconsistent ?? 0;
+    $('aRowOrder').textContent = sc.row_order ?? 0;
+    $('aError').textContent = sc.error ?? 0;
+    $('aP50').textContent = a.p50_ms ?? 0;
+    $('aP95').textContent = a.p95_ms ?? 0;
+    $('aMax').textContent = a.max_ms ?? 0;
+    $('aSingle').textContent = a.single_table ?? 0;
+    $('aMulti').textContent = a.multi_table ?? 0;
+    $('aDropped').textContent = a.dropped_queue ?? 0;
+    $('aRangeLabel').textContent = ({today:'今天', '24h':'最近 24 小时', all:'全部'})[a.range] || a.range;
+    const db = a.duration_buckets || {};
+    renderBars($('aDurationBars'), [
+      ['<100ms', db.lt100ms ?? 0], ['100ms-1s', db.ms100_1s ?? 0],
+      ['1-5s', db.s1_5 ?? 0], ['5-10s', db.s5_10 ?? 0], ['>=10s', db.gte10s ?? 0]
+    ], a.total ?? 0);
+    const kc = a.kind_counts || {};
+    renderBars($('aKindBars'), [
+      ['SELECT', kc.SELECT ?? 0], ['UPDATE', kc.UPDATE ?? 0],
+      ['INSERT', kc.INSERT ?? 0], ['DELETE', kc.DELETE ?? 0],
+      ['DDL', kc.DDL ?? 0], ['OTHER', kc.OTHER ?? 0]
+    ], a.total ?? 0);
+    const top = a.top_slow || [];
+    $('aTopBody').innerHTML = top.length ? top.map(r => `<tr>
+      <td class="muted">${esc(formatTime(r.ts))}</td>
+      <td>${kindTag(r.kind)}</td>
+      <td><div class="sqlcell">${esc(shortSql(r.sql, 300))}</div></td>
+      <td>${esc(r.mysql_ms)}</td>
+      <td>${esc(r.replica_ms)}</td>
+      <td>${statusTag(r.status)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" class="muted">暂无数据</td></tr>';
+  } catch (e) {
+    if (String(e.message) === 'HTTP 401') { location.href = '/login'; return; }
+  }
+}
+$('analysisRefresh').onclick = loadAnalysis;
+$('aRange').onchange = loadAnalysis;
+
+const editableFields = ['mode','listen_host','listen_port','web_host','web_port',
+  'primary_engine','replica_engine','primary_host','primary_port','primary_user',
+  'primary_db','replica_host','replica_port','replica_user','replica_db'];
+let cfgData = null;
+function renderConfig(cfg) {
+  cfgData = cfg;
+  $('cfgFile').textContent = cfg.config_file ? ('配置文件：' + cfg.config_file) : '尚未写入配置文件（保存后会创建 proxy.ini）';
+  const fields = cfg.fields || {};
+  const html = [];
+  for (const name of editableFields) {
+    const f = fields[name];
+    if (!f) continue;
+    const isSelect = name === 'mode' || name === 'primary_engine' || name === 'replica_engine';
+    let input;
+    if (name === 'mode') {
+      input = `<select data-field="${name}">
+        <option value="mirror_test"${f.value==='mirror_test'?' selected':''}>mirror_test</option>
+        <option value="read_write_split"${f.value==='read_write_split'?' selected':''}>read_write_split</option>
+        <option value="failover"${f.value==='failover'?' selected':''}>failover</option>
+      </select>`;
+    } else if (name === 'primary_engine') {
+      input = `<select data-field="${name}"><option value="mysql" selected>mysql</option></select>`;
+    } else if (name === 'replica_engine') {
+      input = `<select data-field="${name}">
+        <option value="mysql"${f.value==='mysql'?' selected':''}>mysql</option>
+        <option value="mariadb"${f.value==='mariadb'?' selected':''}>mariadb</option>
+        <option value="wodenbase"${f.value==='wodenbase'?' selected':''}>wodenbase</option>
+      </select>`;
+    } else {
+      input = `<input data-field="${name}" value="${esc(f.value)}">`;
+    }
+    html.push(`<label class="form-field"><span>${esc(name)} <span class="src">(${esc(f.source || 'default')})</span></span>${input}</label>`);
+  }
+  const ro = ['data_dir','target_db','allow_remote'].map(n => fields[n]
+    ? `<div class="card"><div class="k">${esc(n)}（只读）</div><div class="v small">${esc(fields[n].value)}</div></div>` : '').join('');
+  $('cfgForm').innerHTML = html.join('') + ro;
+  $('cfgMsg').textContent = '';
+}
+async function loadConfig() {
+  try {
+    const cfg = await api('/api/config');
+    renderConfig(cfg);
+  } catch (e) {
+    if (String(e.message) === 'HTTP 401') { location.href = '/login'; return; }
+    $('cfgMsg').textContent = '读取配置失败：' + e.message;
+  }
+}
+$('cfgReload').onclick = loadConfig;
+$('cfgSave').onclick = async () => {
+  if (!cfgData) return;
+  const fields = {};
+  const orig = cfgData.fields || {};
+  document.querySelectorAll('#cfgForm [data-field]').forEach(el => {
+    const name = el.dataset.field;
+    const val = el.value;
+    if (orig[name] && String(orig[name].value) !== String(val)) fields[name] = val;
+  });
+  if (!Object.keys(fields).length) {
+    $('cfgMsg').textContent = '没有修改任何字段';
+    return;
+  }
+  $('cfgMsg').textContent = '保存中…';
+  try {
+    const r = await api('/api/config', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({fields})
+    });
+    $('cfgMsg').textContent = r.ok ? '配置已保存，需要重启生效' : ('保存失败：' + (r.error || ''));
+  } catch (e) {
+    $('cfgMsg').textContent = '保存失败：' + e.message;
+  }
+};
+
 refresh();
 setInterval(refresh, 2500);
 </script>
@@ -1081,6 +1452,27 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     std::string user;
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_logs(req, resp);
+  });
+  server_->get("/api/sql", [this](uvcpp::uvcpp_http_request& req,
+                                      uvcpp::uvcpp_http_response& resp,
+                                      uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_sql(req, resp);
+  });
+  server_->get("/api/analysis", [this](uvcpp::uvcpp_http_request& req,
+                                        uvcpp::uvcpp_http_response& resp,
+                                        uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_analysis(req, resp);
+  });
+  server_->get("/api/sql/export.csv", [this](uvcpp::uvcpp_http_request& req,
+                                               uvcpp::uvcpp_http_response& resp,
+                                               uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_sql_export(req, resp);
   });
   server_->get("/api/failure", [this](uvcpp::uvcpp_http_request& req,
                                      uvcpp::uvcpp_http_response& resp,
@@ -1794,6 +2186,166 @@ void Dashboard::route_mirror_test(uvcpp::uvcpp_http_request&,
     return;
   }
   send_json(resp, 200, "{\"ok\":true,\"message\":\"从库 连接正常\"}", "");
+}
+
+// ---------------------------------------------------------------------------
+// SQL records and analysis
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string record_to_json(const SqlRecordRow& row) {
+  std::ostringstream os;
+  os << "{\"id\":" << row.id
+     << ",\"ts\":" << json_quote(row.record.ts)
+     << ",\"connection_id\":" << row.record.connection_id
+     << ",\"kind\":" << json_quote(row.record.kind)
+     << ",\"sql\":" << json_quote(row.record.sql)
+     << ",\"table_count\":" << row.record.table_count
+     << ",\"status\":" << json_quote(row.record.status)
+     << ",\"mysql_ms\":" << row.record.mysql_ms
+     << ",\"replica_ms\":" << row.record.replica_ms
+     << ",\"affected_rows\":" << row.record.affected_rows
+     << ",\"error\":" << json_quote(row.record.error)
+     << ",\"replica_engine\":" << json_quote(row.record.replica_engine)
+     << "}";
+  return os.str();
+}
+
+std::string csv_field(const std::string& v) {
+  std::string out = "\"";
+  for (char c : v) {
+    if (c == '"') out += "\"\"";
+    else out.push_back(c);
+  }
+  out += "\"";
+  return out;
+}
+
+}  // namespace
+
+void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
+                          uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store == nullptr || !store->is_open()) {
+    send_json(resp, 200,
+              "{\"ok\":true,\"total\":0,\"limit\":50,\"offset\":0,"
+              "\"records\":[],\"store_unavailable\":true}",
+              "");
+    return;
+  }
+  SqlQueryFilter filter;
+  filter.limit = std::atoi(query_value(req.url, "limit", "50").c_str());
+  if (filter.limit <= 0) filter.limit = 50;
+  if (filter.limit > 500) filter.limit = 500;
+  filter.offset = std::atoi(query_value(req.url, "offset", "0").c_str());
+  if (filter.offset < 0) filter.offset = 0;
+  filter.kind = url_decode(query_value(req.url, "kind", ""));
+  filter.status = url_decode(query_value(req.url, "status", ""));
+  filter.duration = url_decode(query_value(req.url, "duration", ""));
+  filter.q = url_decode(query_value(req.url, "q", ""));
+
+  SqlQueryPage page;
+  std::string err;
+  if (!store->query(filter, &page, &err)) {
+    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+              "");
+    return;
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"total\":" << page.total
+     << ",\"limit\":" << page.limit << ",\"offset\":" << page.offset
+     << ",\"records\":[";
+  for (std::size_t i = 0; i < page.records.size(); ++i) {
+    if (i) os << ",";
+    os << record_to_json(page.records[i]);
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
+                               uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string range = url_decode(query_value(req.url, "range", "all"));
+  if (range != "today" && range != "24h" && range != "all") range = "all";
+  SqlAnalysis a;
+  std::string err;
+  if (store != nullptr && store->is_open()) {
+    if (!store->analyze(range, &a, &err)) {
+      send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+                "");
+      return;
+    }
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"range\":" << json_quote(range)
+     << ",\"total\":" << a.total
+     << ",\"status_counts\":{\"success\":" << a.status_counts[0]
+     << ",\"inconsistent\":" << a.status_counts[1]
+     << ",\"row_order\":" << a.status_counts[2]
+     << ",\"error\":" << a.status_counts[3] << "}"
+     << ",\"kind_counts\":{\"SELECT\":" << a.kind_counts[0]
+     << ",\"UPDATE\":" << a.kind_counts[1]
+     << ",\"INSERT\":" << a.kind_counts[2]
+     << ",\"DELETE\":" << a.kind_counts[3]
+     << ",\"DDL\":" << a.kind_counts[4]
+     << ",\"OTHER\":" << a.kind_counts[5] << "}"
+     << ",\"single_table\":" << a.single_table
+     << ",\"multi_table\":" << a.multi_table
+     << ",\"duration_buckets\":{\"lt100ms\":" << a.duration_buckets[0]
+     << ",\"ms100_1s\":" << a.duration_buckets[1]
+     << ",\"s1_5\":" << a.duration_buckets[2]
+     << ",\"s5_10\":" << a.duration_buckets[3]
+     << ",\"gte10s\":" << a.duration_buckets[4] << "}"
+     << ",\"p50_ms\":" << a.p50_ms << ",\"p95_ms\":" << a.p95_ms
+     << ",\"max_ms\":" << a.max_ms
+     << ",\"dropped_queue\":" << a.dropped
+     << ",\"top_slow\":[";
+  for (std::size_t i = 0; i < a.top_slow.size(); ++i) {
+    if (i) os << ",";
+    os << record_to_json(a.top_slow[i]);
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
+                                 uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string body;
+  if (store != nullptr && store->is_open()) {
+    SqlQueryFilter filter;
+    filter.limit = 500;
+    filter.offset = 0;
+    filter.kind = url_decode(query_value(req.url, "kind", ""));
+    filter.status = url_decode(query_value(req.url, "status", ""));
+    filter.duration = url_decode(query_value(req.url, "duration", ""));
+    filter.q = url_decode(query_value(req.url, "q", ""));
+    SqlQueryPage page;
+    std::string err;
+    if (store->query(filter, &page, &err)) {
+      std::ostringstream os;
+      os << "id,ts,connection_id,kind,sql,table_count,status,mysql_ms,"
+            "replica_ms,affected_rows,error,replica_engine\r\n";
+      for (const auto& row : page.records) {
+        const SqlRecord& r = row.record;
+        os << row.id << "," << csv_field(r.ts) << "," << r.connection_id << ","
+           << csv_field(r.kind) << "," << csv_field(r.sql) << ","
+           << r.table_count << "," << csv_field(r.status) << "," << r.mysql_ms
+           << "," << r.replica_ms << "," << r.affected_rows << ","
+           << csv_field(r.error) << "," << csv_field(r.replica_engine) << "\r\n";
+      }
+      body = os.str();
+    }
+  }
+  std::vector<std::pair<std::string, std::string>> headers;
+  headers.emplace_back("content-disposition",
+                       "attachment; filename=\"uvdbproxy-sql.csv\"");
+  resp = make_response(uvcpp::http_status::OK, body,
+                       "text/csv; charset=utf-8", headers);
+  resp.set_header("cache-control", "no-store");
+  resp.set_header("x-content-type-options", "nosniff");
 }
 
 }  // namespace mdp

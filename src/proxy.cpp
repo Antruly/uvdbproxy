@@ -204,6 +204,17 @@ std::string first_diff_json(const ComparisonResult* cmp) {
   return out;
 }
 
+std::string query_error_text(const QueryResult& r, const std::string& note) {
+  if (!r.ok) {
+    std::string out;
+    if (r.error_code != 0) out = std::to_string(r.error_code) + ": ";
+    out += !r.error_message.empty() ? r.error_message : note;
+    if (out.empty()) out = "error";
+    return out;
+  }
+  return note.empty() ? "error" : note;
+}
+
 std::string record_head(const std::string& kind, uint64_t connection_id,
                         const std::string& sql) {
   std::string out = "{\"ts\":";
@@ -290,8 +301,13 @@ std::string build_write_failed_record(uint64_t connection_id,
 // ---------------------------------------------------------------------------
 
 ProxyContext::ProxyContext(const Config& cfg, DiffLogger* logger,
-                           FailureState* state, AuthStore* auth)
-    : cfg_(cfg), logger_(logger), state_(state), auth_(auth) {
+                           FailureState* state, AuthStore* auth,
+                           SqlStore* sql_store)
+    : cfg_(cfg),
+      logger_(logger),
+      state_(state),
+      auth_(auth),
+      sql_store_(sql_store) {
   stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
   // Log records carry the replica engine so an experimental backend is
   // visible in the SQL log too, not just in /api/status.
@@ -527,12 +543,23 @@ void ClientSession::on_closed() {
 }
 
 void ClientSession::abort_mirror() {
-  for (auto& job : mirror_queue_) job->aborted = true;
+  for (auto& job : mirror_queue_) {
+    job->aborted = true;
+    emit_job_record(job, "error", 0, "cancelled");
+  }
   mirror_queue_.clear();
-  for (auto& job : pending_reads_) job->aborted = true;
+  for (auto& job : pending_reads_) {
+    job->aborted = true;
+    emit_job_record(job, "error", job->elapsed_ms, "cancelled");
+  }
   pending_reads_.clear();
   if (active_job_) {
     active_job_->aborted = true;
+    emit_job_record(active_job_, "error",
+                    now_ms() > active_job_->started_ms
+                        ? now_ms() - active_job_->started_ms
+                        : 0,
+                    "cancelled");
     if (active_job_->cancel) active_job_->cancel->request();
   }
   // A foreground read waiting on the join window is answered from MySQL now.
@@ -541,6 +568,11 @@ void ClientSession::abort_mirror() {
   // result itself; mark the job answered so it cannot send a second response.
   if (in_command_ && read_job_ && read_job_->answer_pending) {
     arm_timer(0, 0);
+    emit_job_record(read_job_, "error",
+                    now_ms() > read_job_->started_ms
+                        ? now_ms() - read_job_->started_ms
+                        : 0,
+                    "cancelled");
     read_job_->answer_pending = false;
     read_job_->abandoned = true;
     if (!read_job_->answered) {
@@ -902,6 +934,9 @@ void ClientSession::start_command() {
       read_job_->answer_seq = cmd_.seq;
       read_job_->cancel = std::make_shared<CancelToken>();
       read_job_->started_ms = now_ms();
+      read_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+      read_job_->table_count = SqlStore::count_tables(cmd_.sql);
+      read_job_->replica_engine = ctx_->cfg().mirror.engine;
       start_mirror(read_job_);
     }
   }
@@ -966,12 +1001,17 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   }
 
   if (was_init_db) {
+    const std::string use_sql = "USE `" + cmd_.sql + "`";
     if (!result.ok) {
+      emit_sql_record(use_sql, "error", elapsed, 0, result.affected_rows,
+                      query_error_text(result, "error"));
       write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
                 result.sqlstate, result.error_message);
       finish_command();
       return;
     }
+    emit_sql_record(use_sql, "success", elapsed, 0, result.affected_rows,
+                    std::string());
     current_db_ = cmd_.sql;
     write_ok(cmd_.seq, result);
     finish_command();
@@ -998,11 +1038,16 @@ void ClientSession::on_read_mysql_done() {
   if (!primary_result_.ok) {
     // MySQL is the authority; its error is the answer and 从库 is not
     // compared. Stop the mirror job that was started in parallel.
+    const std::string err = query_error_text(primary_result_, "mysql error");
     if (read_job_) {
+      emit_job_record(read_job_, "error", 0, err);
       read_job_->abandoned = true;
       read_job_->aborted = true;
       if (read_job_->cancel) read_job_->cancel->request();
       read_job_.reset();
+    } else {
+      emit_sql_record(cmd_.sql, "error", primary_read_ms_, 0,
+                      primary_result_.affected_rows, err);
     }
     write_err(cmd_.seq, static_cast<uint16_t>(primary_result_.error_code),
               primary_result_.sqlstate, primary_result_.error_message);
@@ -1011,6 +1056,8 @@ void ClientSession::on_read_mysql_done() {
   }
   if (!read_job_) {
     // Failed mode (or mirror disabled): MySQL is the only backend.
+    emit_sql_record(cmd_.sql, "success", primary_read_ms_, 0,
+                    primary_result_.affected_rows, std::string());
     send_result(cmd_.seq, primary_result_);
     finish_command();
     return;
@@ -1038,6 +1085,7 @@ void ClientSession::on_read_mysql_done() {
     return;
   }
   if (read_job_->aborted) {
+    emit_job_record(read_job_, "error", 0, "aborted");
     send_result(cmd_.seq, primary_result_);
     read_job_.reset();
     finish_command();
@@ -1052,6 +1100,9 @@ void ClientSession::on_read_mysql_done() {
 void ClientSession::on_write_mysql_done() {
   if (!write_primary_.ok) {
     // MySQL failed: 从库 must not see the statement.
+    emit_sql_record(cmd_.sql, "error", write_primary_ms_, 0,
+                    write_primary_.affected_rows,
+                    query_error_text(write_primary_, "mysql error"));
     write_err(cmd_.seq, static_cast<uint16_t>(write_primary_.error_code),
               write_primary_.sqlstate, write_primary_.error_message);
     finish_command();
@@ -1060,11 +1111,15 @@ void ClientSession::on_write_mysql_done() {
   if (!cmd_route_.dual) {
     ctx_->stats().primary_only++;
     log_primary_only(cmd_.sql, cmd_route_.reason);
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, std::string());
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
   }
   if (ctx_->wodenbase_failed()) {
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, std::string());
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -1078,6 +1133,9 @@ void ClientSession::on_write_mysql_done() {
   write_job_->answer_seq = cmd_.seq;
   write_job_->cancel = std::make_shared<CancelToken>();
   write_job_->started_ms = now_ms();
+  write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+  write_job_->table_count = SqlStore::count_tables(cmd_.sql);
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
   arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
   start_mirror(write_job_);
 }
@@ -1087,6 +1145,7 @@ void ClientSession::on_write_mysql_done() {
 void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
   if (ctx_->wodenbase_failed() || job->aborted) {
     job->aborted = true;
+    emit_job_record(job, "error", 0, "aborted");
     if (job->kind == MirrorJob::Kind::kRead && job->answer_pending) {
       send_result(job->answer_seq, job->primary);
       job->answer_pending = false;
@@ -1248,6 +1307,8 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     if (failed.ok) {
       failed.set_error(0, "HY000", note);
     }
+    emit_job_record(write_job_, "error", elapsed,
+                    query_error_text(failed, note));
     report_write_failure(failed, elapsed, note, std::string());
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
@@ -1255,6 +1316,8 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     return;
   }
   if (!result.ok) {
+    emit_job_record(write_job_, "error", elapsed,
+                    query_error_text(result, note.empty() ? "error" : note));
     report_write_failure(result, elapsed, note.empty() ? "error" : note,
                          std::string());
     latch("write_failed", cmd_.sql);
@@ -1264,6 +1327,7 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   }
   const std::string why = compare_write(write_primary_, result);
   if (why.empty()) {
+    emit_job_record(write_job_, "success", elapsed, std::string());
     ctx_->stats().writes_equal++;
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -1274,6 +1338,7 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     detail += " (mysql=" + std::to_string(write_primary_.affected_rows) +
               ", wodenbase=" + std::to_string(result.affected_rows) + ")";
   }
+  emit_job_record(write_job_, "inconsistent", elapsed, detail);
   report_write_failure(result, elapsed, "affected_rows_mismatch", detail);
   latch("write_failed", cmd_.sql);
   send_result(cmd_.seq, write_primary_);
@@ -1283,7 +1348,10 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
 // --- evaluation and reports ----------------------------------------------
 
 void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
-  if (job->aborted) return;
+  if (job->aborted) {
+    emit_job_record(job, "error", job->elapsed_ms, "cancelled");
+    return;
+  }
   // Defensive: an internal empty primary (never populated) must not be treated
   // as a legitimate result. It is a proxy bug, not a 从库 difference.
   if (job->primary.columns.empty() && job->primary.rows.empty() &&
@@ -1292,6 +1360,7 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
                  "[proxy] internal: read job %llu has no captured MySQL result; "
                  "skipping comparison\n",
                  static_cast<unsigned long long>(job->token));
+    emit_job_record(job, "error", job->elapsed_ms, "missing primary result");
     return;
   }
   const QueryResult& mirror = job->result;
@@ -1300,11 +1369,16 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
     ComparisonResult cmp =
         compare_results(job->primary, mirror, job->has_order_by);
     if (cmp.equal) {
+      emit_job_record(job, "success", mirror_ms, std::string());
       ctx_->stats().reads_equal++;
       ctx_->stats().equal_read_mysql_ms += job->primary_ms;
       ctx_->stats().equal_read_mirror_ms += mirror_ms;
       return;
     }
+    emit_job_record(job,
+                    cmp.reason == "row_order" ? "row_order" : "inconsistent",
+                    mirror_ms,
+                    cmp.reason == "row_order" ? std::string() : cmp.reason);
     CaptureLimits limits;
     limits.max_bytes = ctx_->cfg().max_result_bytes;
     log_json(build_diff_record("read_diff", connection_id_, job->sql,
@@ -1323,6 +1397,9 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
   if ((shown.error_code == 0 && job->note == "cancelled")) {
     shown.set_error(3024, "HY000", "从库 read did not finish");
   }
+  emit_job_record(job, "error", mirror_ms,
+                  query_error_text(shown, job->note.empty() ? "error"
+                                                            : job->note));
   CaptureLimits limits;
   limits.max_bytes = ctx_->cfg().max_result_bytes;
   log_json(build_diff_record("wodenbase_missing", connection_id_, job->sql,
@@ -1433,6 +1510,8 @@ void ClientSession::report_background_timeout(
     const std::shared_ptr<MirrorJob>& job) {
   if (job->abandoned) return;
   job->abandoned = true;
+  emit_job_record(job, "error", now_ms() - job->started_ms,
+                  "no replica result within PROXY_READ_BACKGROUND_MS");
   if (job->cancel) job->cancel->request();
   QueryResult missing;
   missing.set_error(3024, "HY000",
@@ -1501,6 +1580,9 @@ void ClientSession::on_timer(const std::string& tag) {
     write_job_->abandoned = true;
     if (write_job_->cancel) write_job_->cancel->request();
     const uint64_t elapsed = now_ms() - write_job_->started_ms;
+    emit_job_record(write_job_, "error", elapsed,
+                    "replica write did not finish within "
+                    "PROXY_WRITE_TIMEOUT_MS");
     QueryResult timeout;
     timeout.set_error(3024, "HY000",
                       "从库 write did not finish within "
@@ -1599,6 +1681,54 @@ void ClientSession::write_err(uint8_t seq, uint16_t code,
   if (cmd_.multi) {
     while (!queue_.empty() && queue_.front().multi) queue_.pop_front();
   }
+}
+
+void ClientSession::emit_sql_record(const std::string& sql,
+                                    const std::string& status,
+                                    uint64_t mysql_ms, uint64_t replica_ms,
+                                    uint64_t affected_rows,
+                                    const std::string& error) {
+  SqlStore* store = ctx_->sql_store();
+  if (store == nullptr || !store->is_open()) return;
+  SqlRecord rec;
+  rec.ts = iso8601_now();
+  rec.connection_id = connection_id_;
+  rec.kind = SqlStore::classify_kind(sql);
+  rec.sql = sql;
+  rec.table_count = SqlStore::count_tables(sql);
+  rec.status = status;
+  rec.mysql_ms = mysql_ms;
+  rec.replica_ms = replica_ms;
+  rec.affected_rows = affected_rows;
+  rec.error = error;
+  rec.replica_engine = ctx_->cfg().mirror.engine;
+  store->enqueue(std::move(rec));
+}
+
+void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
+                                    const std::string& status,
+                                    uint64_t replica_ms,
+                                    const std::string& error) {
+  if (!job || job->record_emitted) return;
+  job->record_emitted = true;
+  SqlStore* store = ctx_->sql_store();
+  if (store == nullptr || !store->is_open()) return;
+  SqlRecord rec;
+  rec.ts = iso8601_now();
+  rec.connection_id = connection_id_;
+  rec.kind = job->sql_kind.empty() ? SqlStore::classify_kind(job->sql)
+                                   : job->sql_kind;
+  rec.sql = job->sql;
+  rec.table_count = job->table_count;
+  rec.status = status;
+  rec.mysql_ms = job->primary_ms;
+  rec.replica_ms = replica_ms;
+  rec.affected_rows = job->primary.affected_rows;
+  rec.error = error;
+  rec.replica_engine = job->replica_engine.empty()
+                           ? ctx_->cfg().mirror.engine
+                           : job->replica_engine;
+  store->enqueue(std::move(rec));
 }
 
 void ClientSession::log_json(const std::string& body) {

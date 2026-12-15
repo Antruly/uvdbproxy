@@ -12,6 +12,7 @@
 #include "compare.h"
 #include "config.h"
 #include "mysql_proto.h"
+#include "sql_store.h"
 #include "state.h"
 #include "upstream.h"
 
@@ -73,13 +74,14 @@ struct FailureCapture {
 class ProxyContext {
  public:
   ProxyContext(const Config& cfg, DiffLogger* logger, FailureState* state,
-               AuthStore* auth);
+               AuthStore* auth, SqlStore* sql_store = nullptr);
   ~ProxyContext();
 
   const Config& cfg() const { return cfg_; }
   DiffLogger* logger() const { return logger_; }
   FailureState* state() const { return state_; }
   AuthStore* auth() const { return auth_; }
+  SqlStore* sql_store() const { return sql_store_; }
   uvcpp::uvcpp_loop* loop() const { return loop_; }
   uvcpp::uvcpp_tcp_server* server() const { return server_; }
   uint64_t next_connection_id() { return ++next_conn_id_; }
@@ -130,6 +132,7 @@ class ProxyContext {
   DiffLogger* logger_;
   FailureState* state_;
   AuthStore* auth_;
+  SqlStore* sql_store_;
   uvcpp::uvcpp_loop* loop_ = nullptr;
   uvcpp::uvcpp_tcp_server* server_ = nullptr;
   uint64_t next_conn_id_ = 0;
@@ -204,6 +207,11 @@ struct MirrorJob {
   bool have_result = false;     // the mirror result arrived
   std::string note;             // connect_failed | cancelled | error
   QueryResult result;           // the mirror's result (never the primary's)
+  // SQL record fields captured when the job is created.
+  std::string sql_kind;
+  int table_count = 0;
+  std::string replica_engine;
+  bool record_emitted = false;
   std::shared_ptr<CancelToken> cancel;
   uint64_t started_ms = 0;
   uint64_t elapsed_ms = 0;
@@ -263,6 +271,12 @@ class ClientSession {
   void latch(const std::string& reason, const std::string& sql);
   void evaluate_read(const std::shared_ptr<MirrorJob>& job);
   void report_background_timeout(const std::shared_ptr<MirrorJob>& job);
+  void emit_sql_record(const std::string& sql, const std::string& status,
+                       uint64_t mysql_ms, uint64_t replica_ms,
+                       uint64_t affected_rows, const std::string& error);
+  void emit_job_record(const std::shared_ptr<MirrorJob>& job,
+                       const std::string& status, uint64_t replica_ms,
+                       const std::string& error);
   void schedule_background_timer();
   void retire_pending(const std::shared_ptr<MirrorJob>& job);
 

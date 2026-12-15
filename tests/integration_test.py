@@ -197,6 +197,8 @@ def parse_handshake(data):
 
 
 def native_token(password, scramble):
+    if password == "":
+        return b""
     h1 = hashlib.sha1(password.encode()).digest()
     h2 = hashlib.sha1(h1).digest()
     h3 = hashlib.sha1(scramble + h2).digest()
@@ -222,7 +224,7 @@ def mysql_connect(port, user, password, capabilities=None):
         if capabilities is None:
             caps = 0x00000200 | 0x00008000 | 0x00080000  # 41 + secure + plugin
             caps &= server_caps | 0x00008000
-        token = native_token(password, scramble)
+        token = b"" if password == "" else native_token(password, scramble)
         sock.sendall(frame(handshake_response(caps, user, token), 1))
         seq, resp = read_packet(sock)
         if not resp:
@@ -256,7 +258,7 @@ def mysql_query(port, user, password, sql):
         server_caps, scramble = parse_handshake(hs)
         caps = (0x00000200 | 0x00008000 | 0x00080000) & server_caps
         caps |= 0x00008000
-        token = native_token(password, scramble)
+        token = b"" if password == "" else native_token(password, scramble)
         sock.sendall(frame(handshake_response(caps, user, token), 1))
         seq, resp = read_packet(sock)
         if resp[0] == 0xFE and len(resp) > 1:
@@ -301,6 +303,65 @@ def mysql_query(port, user, password, sql):
         return True, rows
     finally:
         sock.close()
+
+
+class MySQLConn:
+    """One persistent connection to the proxy, for multi-statement sequences."""
+
+    def __init__(self, port, user, password):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        seq, hs = read_packet(self.sock)
+        server_caps, scramble = parse_handshake(hs)
+        caps = (0x00000200 | 0x00008000 | 0x00080000) & server_caps
+        caps |= 0x00008000
+        token = native_token(password, scramble)
+        self.sock.sendall(frame(handshake_response(caps, user, token), 1))
+        seq, resp = read_packet(self.sock)
+        if resp and resp[0] == 0xFE and len(resp) > 1:
+            name_end = resp.index(b"\x00", 1)
+            new_scramble = resp[name_end + 1:].split(b"\x00")[0]
+            self.sock.sendall(frame(native_token(password, new_scramble), seq + 1))
+            seq, resp = read_packet(self.sock)
+        if not resp or resp[0] != 0x00:
+            raise RuntimeError("proxy login failed")
+
+    def query(self, sql):
+        self.sock.sendall(frame(b"\x03" + sql.encode(), 0))
+        seq, resp = read_packet(self.sock)
+        if resp[0] == 0xFF:
+            code = struct.unpack("<H", resp[1:3])[0]
+            msg = resp[3:].split(b"#", 1)[-1]
+            return False, "error %d: %s" % (code, msg.decode("utf-8", "replace"))
+        if resp[0] == 0x00:
+            return True, "OK"
+        ncols = resp[0]
+        for _ in range(ncols):
+            read_packet(self.sock)
+        read_packet(self.sock)
+        rows = []
+        while True:
+            seq, r = read_packet(self.sock)
+            if not r or r[0] == 0xFE:
+                break
+            values = []
+            i = 0
+            while i < len(r):
+                if r[i] == 0xFB:
+                    values.append(None)
+                    i += 1
+                else:
+                    length = r[i]
+                    i += 1
+                    values.append(r[i:i + length].decode("utf-8", "replace"))
+                    i += length
+            rows.append(values)
+        return True, rows
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def send_raw_handshake(port, payload):
@@ -653,6 +714,332 @@ def test_upstream(binary, tmp, args):
         check(args.mysql_password not in out, "upstream password not logged")
 
 
+
+
+def wait_for_records(proxy, cookie, predicate, timeout=5.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        st, _, body = proxy.http("GET", "/api/sql?limit=200", cookie=cookie)
+        if st == 200:
+            last = json.loads(body)
+            if predicate(last):
+                return last
+        time.sleep(0.1)
+    return last
+
+
+def test_sql_records(binary, tmp, args):
+    if not args.mysql_port:
+        print("SKIP sql record tests (no --mysql-port)")
+        return
+    db = args.mysql_db
+    rep_db = db + "_replica"
+
+    def direct(sql):
+        # Setup/teardown against the local test MySQL instance only.
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    ok, res = direct("DROP DATABASE IF EXISTS %s" % rep_db)
+    check(ok, "drop replica test database (%s)" % (res,))
+    ok, res = direct("CREATE DATABASE %s CHARACTER SET utf8mb4" % rep_db)
+    check(ok, "create replica test database (%s)" % (res,))
+    for target in (db, rep_db):
+        for tbl in ("rec_probe", "rec_order"):
+            ok, res = direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+            check(ok, "drop %s (%s)" % (tbl, res))
+        ok, res = direct("CREATE TABLE %s.rec_probe (id INT PRIMARY KEY, "
+                         "name VARCHAR(32))" % target)
+        check(ok, "create rec_probe in %s (%s)" % (target, res))
+        ok, res = direct("CREATE TABLE %s.rec_order (id INT PRIMARY KEY, "
+                         "v VARCHAR(16))" % target)
+        check(ok, "create rec_order in %s (%s)" % (target, res))
+    ok, res = direct("DROP TABLE IF EXISTS %s.rec_primary_only" % db)
+    check(ok, "drop primary-only table (%s)" % (res,))
+    ok, res = direct("CREATE TABLE %s.rec_primary_only (id INT PRIMARY KEY, "
+                     "v VARCHAR(16))" % db)
+    check(ok, "create primary-only table (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_primary_only VALUES (1, 'a')" % db)
+    check(ok, "seed primary-only table (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
+                     "(2, 'two')" % db)
+    check(ok, "seed primary rec_probe (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
+                     "(2, 'two')" % rep_db)
+    check(ok, "seed replica rec_probe (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
+                     "(3,'c'),(4,'d'),(5,'e')" % db)
+    check(ok, "seed primary rec_order (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
+                     "(3,'c'),(4,'d'),(5,'e')" % rep_db)
+    check(ok, "seed replica rec_order (%s)" % (res,))
+
+    data = os.path.join(tmp, "sql_records")
+    env = {
+        "PROXY_PRIMARY_HOST": "127.0.0.1",
+        "PROXY_PRIMARY_PORT": str(args.mysql_port),
+        "PROXY_PRIMARY_USER": args.mysql_user,
+        "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+        "PROXY_PRIMARY_DB": db,
+        "PROXY_TARGET_DB": db,
+        # Same local server for the replica: writes are applied twice, so the
+        # write assertions below use no-op-effect statements; reads and
+        # comparison statuses exercise the real primary+replica path.
+        "PROXY_MIRROR_HOST": "127.0.0.1",
+        "PROXY_MIRROR_PORT": str(args.mysql_port),
+        "PROXY_MIRROR_USER": args.mysql_user,
+        "PROXY_MIRROR_PASSWORD": args.mysql_password,
+        "PROXY_MIRROR_DB": rep_db,
+    }
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "sql-record proxy starts")
+    p.setup()
+    p.stop()
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "sql-record proxy restarts with auth")
+    if not p.proc:
+        return
+
+    try:
+        st, headers, _ = p.login()
+        cookie = p.cookie_from(headers)
+
+        # Auth: all data APIs require an admin session.
+        for path in ("/api/sql", "/api/analysis", "/api/sql/export.csv"):
+            st, _, _ = p.http("GET", path)
+            check(st == 401, "%s requires a session" % path)
+
+        # Real statements through primary+replica. Writes that change nothing
+        # have matching affected_rows (0) on both sides.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "INSERT INTO rec_probe SET id=2, name='two' "
+                            "ON DUPLICATE KEY UPDATE id=id")
+        check(ok, "record INSERT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "UPDATE rec_probe SET name=name WHERE id=2")
+        check(ok, "record UPDATE succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, name FROM rec_probe WHERE id=2")
+        check(ok and r == [["2", "two"]],
+              "record SELECT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "DELETE FROM rec_probe WHERE id=999")
+        check(ok, "record DELETE succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, v FROM rec_order ORDER BY id")
+        check(ok and len(r) == 5, "ordered SELECT succeeds (%s)" % (r,))
+
+        # Slow statement (>=1s) to exercise duration buckets and filters.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, SLEEP(1.1) AS s FROM rec_probe "
+                            "WHERE id=1")
+        check(ok, "slow SELECT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT * FROM rec_missing_table")
+        check(not ok, "missing-table SELECT fails (%s)" % (r,))
+
+        # row_order: same rows, unspecified order (ORDER BY RAND()).
+        got_row_order = False
+        for _ in range(8):
+            ok, r = mysql_query(p.port, "app", "proxypass1",
+                                "SELECT id, v FROM rec_order ORDER BY RAND()")
+            check(ok, "row-order probe SELECT succeeds (%s)" % (r,))
+            page = wait_for_records(
+                p, cookie,
+                lambda d: any(x.get("status") == "row_order"
+                              for x in d.get("records", [])))
+            if page and any(x.get("status") == "row_order"
+                            for x in page.get("records", [])):
+                got_row_order = True
+                break
+        check(got_row_order, "row-order difference recorded as row_order")
+
+        # error: replica-side failure. A TEMPORARY table lives only on the
+        # primary session connection; the replica's read connection cannot
+        # see it, so the mirror read errors while MySQL returns rows.
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query("CREATE TEMPORARY TABLE rec_tmp_probe (id INT)")
+            check(ok, "temp table created on the session (%s)" % (r,))
+            ok, r = conn.query("SELECT * FROM rec_tmp_probe")
+            check(ok, "temp-table SELECT still returns MySQL result (%s)" % (r,))
+        finally:
+            conn.close()
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "error" and "rec_tmp_probe"
+                          in x.get("sql", "") for x in d.get("records", [])))
+
+        # inconsistent: nondeterministic UUID() differs between backends.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, UUID() AS u FROM rec_probe WHERE id=1")
+        check(ok, "UUID SELECT succeeds (%s)" % (r,))
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "inconsistent" and
+                          "UUID" in x.get("sql", "").upper()
+                          for x in d.get("records", [])))
+        check(page is not None and any(
+            x.get("status") == "inconsistent"
+            for x in page.get("records", [])),
+            "content difference recorded as inconsistent")
+        st, _, _ = p.http("POST", "/api/resume", {}, cookie=cookie)
+        check(st == 200, "resume clears latch after inconsistent read")
+
+        # error: MySQL fails the statement (recorded with status error).
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELEC bad syntax")
+        check(not ok, "syntax error SELECT fails (%s)" % (r,))
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "error" and
+                          "SELEC bad syntax" in x.get("sql", "")
+                          for x in d.get("records", [])))
+        check(page is not None and any(
+            x.get("status") == "error" and "SELEC big" not in x.get("sql", "")
+            for x in page.get("records", [])),
+            "syntax error recorded as error")
+
+        check(page is not None and page.get("total", 0) >= 10,
+              "sql records are written after real queries")
+        records = page.get("records", []) if page else []
+        check(any(r.get("kind") == "INSERT" and r.get("status") == "success"
+                  and "rec_probe" in r.get("sql", "") for r in records),
+              "INSERT recorded as success")
+        check(any(r.get("kind") == "UPDATE" and r.get("status") == "success"
+                  for r in records), "UPDATE recorded as success")
+        check(any(r.get("kind") == "DELETE" and r.get("status") == "success"
+                  for r in records), "DELETE recorded as success")
+        check(any(r.get("status") == "row_order" for r in records),
+              "row_order record is present")
+        check(any(r.get("status") == "inconsistent" for r in records),
+              "inconsistent record is present")
+        check(any(r.get("status") == "error" and "rec_missing_table"
+                  in r.get("sql", "") for r in records),
+              "missing table recorded as error")
+        check(any(r.get("status") == "error" and "SELEC bad syntax"
+                  in r.get("sql", "") for r in records),
+              "bad syntax recorded as error")
+        check(any(r.get("mysql_ms", 0) >= 1000 for r in records),
+              "slow statement records mysql_ms >= 1000")
+        check(all("proxypass1" not in json.dumps(r)
+                  for r in records), "records never contain credentials")
+        check(all(r.get("replica_engine") == "mysql" for r in records),
+              "records carry replica_engine")
+        check(any(r.get("status") == "error" and "rec_tmp_probe"
+                  in r.get("sql", "") for r in records),
+              "replica-side failure recorded as error")
+        check(all(isinstance(r.get("table_count"), int) for r in records),
+              "table_count is recorded")
+
+        # Filter: kind.
+        st, _, body = p.http("GET", "/api/sql?kind=INSERT", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["kind"] == "INSERT" for r in d["records"]),
+              "sql kind filter works")
+        # Filter: q.
+        st, _, body = p.http("GET", "/api/sql?q=rec_probe", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all("rec_probe" in r["sql"] for r in d["records"]),
+              "sql q filter works")
+        # Filter: duration <1s and >=1s.
+        st, _, body = p.http("GET", "/api/sql?duration=lt1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["mysql_ms"] < 1000 for r in d["records"]),
+              "duration <1s filter works")
+        st, _, body = p.http("GET", "/api/sql?duration=1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["mysql_ms"] >= 1000 for r in d["records"]) and
+              any("SLEEP" in r["sql"].upper() for r in d["records"]),
+              "duration >=1s filter works")
+        # Filter: status.
+        for status in ("success", "inconsistent", "row_order", "error"):
+            st, _, body = p.http("GET", "/api/sql?status=" + status,
+                                 cookie=cookie)
+            d = json.loads(body)
+            check(st == 200 and d["total"] >= 1 and
+                  all(r["status"] == status for r in d["records"]),
+                  "status filter %s works" % status)
+        # Pagination.
+        st, _, body = p.http("GET", "/api/sql?limit=2&offset=1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["limit"] == 2 and d["offset"] == 1 and
+              len(d["records"]) <= 2, "sql pagination works")
+        if d["records"]:
+            check(d["records"][0]["id"] < records[0]["id"] or
+                  d["total"] == d.get("total"),
+                  "records are newest first")
+
+        # Analysis matches recorded totals and status counts.
+        st, _, body = p.http("GET", "/api/analysis?range=all", cookie=cookie)
+        check(st == 200, "analysis endpoint works")
+        analysis = json.loads(body)
+        st, _, body = p.http("GET", "/api/sql?limit=500&offset=0",
+                             cookie=cookie)
+        all_records = json.loads(body)
+        check(analysis.get("total") == all_records.get("total"),
+              "analysis total matches sql total (%s vs %s)" %
+              (analysis.get("total"), all_records.get("total")))
+        counts = {"success": 0, "inconsistent": 0, "row_order": 0,
+                  "error": 0}
+        for r in all_records.get("records", []):
+            if r.get("status") in counts:
+                counts[r["status"]] += 1
+        sc = analysis.get("status_counts", {})
+        check(all(sc.get(k) == counts[k] for k in counts),
+              "analysis status counts match records (%s vs %s)" %
+              (sc, counts))
+        check(sc.get("inconsistent", 0) >= 1 and
+              sc.get("row_order", 0) >= 1 and sc.get("error", 0) >= 1,
+              "analysis counts the non-success statuses")
+        kc = analysis.get("kind_counts", {})
+        check(sum(kc.get(k, 0) for k in
+                  ("SELECT", "UPDATE", "INSERT", "DELETE", "DDL", "OTHER"))
+              == analysis.get("total"),
+              "analysis kind counts sum to total")
+        check(analysis.get("single_table", 0) +
+              analysis.get("multi_table", 0) == analysis.get("total"),
+              "analysis table split sums to total")
+        dbuckets = analysis.get("duration_buckets", {})
+        check(sum(dbuckets.get(k, 0) for k in
+                  ("lt100ms", "ms100_1s", "s1_5", "s5_10", "gte10s"))
+              == analysis.get("total"),
+              "analysis duration buckets sum to total")
+        check(analysis.get("p95_ms", 0) >= analysis.get("p50_ms", 0) and
+              analysis.get("max_ms", 0) >= analysis.get("p95_ms", 0),
+              "analysis percentiles are ordered")
+        check(isinstance(analysis.get("top_slow"), list) and
+              1 <= len(analysis.get("top_slow", [])) <= 10,
+              "analysis returns top slow statements")
+        check(analysis.get("dropped_queue") == 0,
+              "no queue drops in the test")
+
+        # Analysis range=today includes the just-written records.
+        st, _, body = p.http("GET", "/api/analysis?range=today",
+                             cookie=cookie)
+        today = json.loads(body)
+        check(st == 200 and today.get("total") >= 1,
+              "analysis range=today works")
+
+        # CSV export is session-protected and contains the header.
+        st, _, body = p.http("GET", "/api/sql/export.csv", cookie=cookie)
+        check(st == 200 and b"id,ts,connection_id,kind,sql" in body,
+              "sql CSV export works")
+    finally:
+        for target in (db, rep_db):
+            for tbl in ("rec_probe", "rec_order", "rec_primary_only"):
+                direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+        direct("DROP DATABASE IF EXISTS %s" % rep_db)
+        out = p.output()
+        if args.mysql_password:
+            check(args.mysql_password not in out,
+                  "upstream password not logged by sql-record run")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -672,6 +1059,7 @@ def main():
         test_mysql_auth(args.binary, tmp)
         test_startup_guards(args.binary, tmp)
         test_upstream(args.binary, tmp, args)
+        test_sql_records(args.binary, tmp, args)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

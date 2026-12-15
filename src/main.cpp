@@ -20,6 +20,7 @@
 #include "dashboard.h"
 #include "fsutil.h"
 #include "proxy.h"
+#include "sql_store.h"
 #include "state.h"
 #include "upstream.h"
 
@@ -287,6 +288,19 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  // SQLite statement store: non-fatal when unavailable, the proxy keeps
+  // forwarding without timing records.
+  mdp::SqlStore sql_store;
+  {
+    const std::string sql_path = cfg.data_dir + "/sql-timing.sqlite3";
+    std::string store_err;
+    if (!sql_store.open(sql_path, &store_err)) {
+      std::fprintf(stderr,
+                   "[proxy] SQLite store disabled (%s): %s\n",
+                   sql_path.c_str(), store_err.c_str());
+    }
+  }
+
   std::cout << "uvdbproxy 0.1.0\n" << mdp::describe_config(cfg);
   if (mdp::has_remote_listen(cfg)) {
     std::cout << mdp::remote_warning(cfg);
@@ -320,7 +334,7 @@ int main(int argc, char** argv) {
   uvcpp::uvcpp_loop loop;
   loop.init();
 
-  mdp::ProxyContext ctx(cfg, &logger, &state, &auth);
+  mdp::ProxyContext ctx(cfg, &logger, &state, &auth, &sql_store);
   ctx.set_loop(&loop);
 
   uvcpp::uvcpp_tcp_server server(&loop);
@@ -402,6 +416,7 @@ int main(int argc, char** argv) {
             << std::flush;
 
   loop.run();
+  sql_store.close();
   std::cout << "shutting down\n" << std::flush;
   return 0;
 }

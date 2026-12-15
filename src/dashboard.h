@@ -86,6 +86,12 @@ class Dashboard {
                            uvcpp::uvcpp_http_response& resp);
   void route_mirror_test(uvcpp::uvcpp_http_request& req,
                          uvcpp::uvcpp_http_response& resp);
+  void route_sql(uvcpp::uvcpp_http_request& req,
+                 uvcpp::uvcpp_http_response& resp);
+  void route_analysis(uvcpp::uvcpp_http_request& req,
+                      uvcpp::uvcpp_http_response& resp);
+  void route_sql_export(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
 
   // --- session store ----------------------------------------------------
   AuthStore* auth_;
