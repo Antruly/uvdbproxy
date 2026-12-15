@@ -57,6 +57,11 @@ class UpstreamConnection {
   QueryResult run_query_isolated(const std::string& sql,
                                  const std::string& db);
 
+  // Escapes a string for use inside a single-quoted MySQL string literal on
+  // this connection (uses the connection's character set). Only valid while
+  // connected; returns the input unchanged otherwise.
+  std::string escape_string(const std::string& in);
+
   // Executes a bare command (e.g. "SHOW MASTER STATUS") on a short-lived
   // side connection so binlog capture never disturbs the session connection.
   QueryResult probe(const std::string& sql, const std::string& db);

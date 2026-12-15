@@ -15,6 +15,7 @@
 #include "json.h"
 #include "mysql_proto.h"
 #include "session.h"
+#include "sql_store.h"
 
 using namespace mdp;
 
@@ -540,6 +541,92 @@ void test_paths() {
   CHECK(!mdp::is_wildcard_host("127.0.0.1"));
 }
 
+void test_sql_store_helpers() {
+  CHECK_EQ(SqlStore::classify_kind("  /* c */ SELECT 1"), std::string("SELECT"));
+  CHECK_EQ(SqlStore::classify_kind("update t set a=1"), std::string("UPDATE"));
+  CHECK_EQ(SqlStore::classify_kind("INSERT INTO t VALUES (1)"),
+           std::string("INSERT"));
+  CHECK_EQ(SqlStore::classify_kind("delete from t"), std::string("DELETE"));
+  CHECK_EQ(SqlStore::classify_kind("CREATE TABLE t (id INT)"),
+           std::string("DDL"));
+  CHECK_EQ(SqlStore::classify_kind("SHOW TABLES"), std::string("SELECT"));
+  CHECK_EQ(SqlStore::classify_kind("USE test"), std::string("OTHER"));
+  CHECK_EQ(SqlStore::count_tables("SELECT * FROM t"), 1);
+  CHECK_EQ(SqlStore::count_tables("SELECT * FROM t1 JOIN t2 ON t1.id=t2.id"),
+           2);
+  CHECK_EQ(SqlStore::count_tables(
+               "SELECT * FROM a, b, (SELECT * FROM c) x WHERE a.id=b.id"),
+           3);
+  CHECK_EQ(SqlStore::count_tables("SELECT * FROM db.t1 WHERE id IN "
+                                  "(SELECT id FROM t2)"),
+           2);
+  CHECK_EQ(SqlStore::count_tables("UPDATE t SET a=1 WHERE id=2"), 1);
+  CHECK_EQ(SqlStore::count_tables("CREATE TABLE t (id INT)"), 1);
+  CHECK(SqlStore::sanitize_sql(
+            "ALTER USER 'u' IDENTIFIED BY 'secret123'").find("secret123") ==
+        std::string::npos);
+  CHECK(SqlStore::sanitize_sql("SELECT 'keep me'").find("keep me") !=
+        std::string::npos);
+  const std::string long_sql(10000, 'a');
+  CHECK_EQ(SqlStore::truncate_utf8(long_sql, 8192).size(),
+           static_cast<std::size_t>(8192));
+
+  // In-memory-ish store through a temp file: enqueue/query/analyze.
+  const std::string dir = temp_dir();
+  SqlStore store;
+  std::string err;
+  CHECK(store.open(dir + "/sql-timing.sqlite3", &err));
+  SqlRecord r;
+  r.ts = "2026-12-15T00:00:00.000Z";
+  r.connection_id = 1;
+  r.kind = "SELECT";
+  r.sql = "SELECT * FROM t";
+  r.table_count = 1;
+  r.status = "success";
+  r.mysql_ms = 123;
+  store.enqueue(r);
+  SqlRecord slow = r;
+  slow.ts = "2026-12-15T00:00:01.000Z";
+  slow.status = "error";
+  slow.sql = "SELECT SLEEP(2)";
+  slow.mysql_ms = 2000;
+  slow.error = "timeout";
+  store.enqueue(slow);
+  store.close();
+  SqlStore reopened;
+  CHECK(reopened.open(dir + "/sql-timing.sqlite3", &err));
+  SqlQueryFilter filter;
+  SqlQueryPage page;
+  CHECK(reopened.query(filter, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(2));
+  CHECK(page.records.size() == 2 &&
+        page.records[0].record.sql == "SELECT SLEEP(2)");
+  filter.duration = "lt1";
+  CHECK(reopened.query(filter, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+  filter = SqlQueryFilter();
+  filter.q = "SLEEP";
+  CHECK(reopened.query(filter, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+  filter = SqlQueryFilter();
+  filter.status = "error";
+  CHECK(reopened.query(filter, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+  SqlAnalysis a;
+  CHECK(reopened.analyze("all", &a, &err));
+  CHECK_EQ(a.total, static_cast<uint64_t>(2));
+  CHECK_EQ(a.status_counts[3], static_cast<uint64_t>(1));
+  CHECK_EQ(a.duration_buckets[1], static_cast<uint64_t>(1));
+  CHECK_EQ(a.duration_buckets[2], static_cast<uint64_t>(1));
+  CHECK_EQ(a.max_ms, static_cast<uint64_t>(2000));
+  CHECK_EQ(a.top_slow.size(), static_cast<std::size_t>(2));
+  reopened.close();
+  std::remove((dir + "/sql-timing.sqlite3").c_str());
+  std::remove((dir + "/sql-timing.sqlite3-wal").c_str());
+  std::remove((dir + "/sql-timing.sqlite3-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -552,6 +639,7 @@ int main() {
   test_json();
   test_password_rules();
   test_paths();
+  test_sql_store_helpers();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

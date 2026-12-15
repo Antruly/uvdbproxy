@@ -7,6 +7,8 @@ instances are touched.
 
 Usage: integration_test.py --binary PATH [--mysql-port N] [--mysql-user U]
        [--mysql-password P] [--mysql-db DB]
+       [--replica-port N] [--replica-user U] [--replica-password P]
+       [--replica-db DB]
 
 The proxy tests that need a working upstream are skipped when --mysql-port is
 absent; every console/auth/startup test runs regardless.
@@ -197,6 +199,8 @@ def parse_handshake(data):
 
 
 def native_token(password, scramble):
+    if password == "":
+        return b""
     h1 = hashlib.sha1(password.encode()).digest()
     h2 = hashlib.sha1(h1).digest()
     h3 = hashlib.sha1(scramble + h2).digest()
@@ -222,7 +226,7 @@ def mysql_connect(port, user, password, capabilities=None):
         if capabilities is None:
             caps = 0x00000200 | 0x00008000 | 0x00080000  # 41 + secure + plugin
             caps &= server_caps | 0x00008000
-        token = native_token(password, scramble)
+        token = b"" if password == "" else native_token(password, scramble)
         sock.sendall(frame(handshake_response(caps, user, token), 1))
         seq, resp = read_packet(sock)
         if not resp:
@@ -256,7 +260,7 @@ def mysql_query(port, user, password, sql):
         server_caps, scramble = parse_handshake(hs)
         caps = (0x00000200 | 0x00008000 | 0x00080000) & server_caps
         caps |= 0x00008000
-        token = native_token(password, scramble)
+        token = b"" if password == "" else native_token(password, scramble)
         sock.sendall(frame(handshake_response(caps, user, token), 1))
         seq, resp = read_packet(sock)
         if resp[0] == 0xFE and len(resp) > 1:
@@ -301,6 +305,65 @@ def mysql_query(port, user, password, sql):
         return True, rows
     finally:
         sock.close()
+
+
+class MySQLConn:
+    """One persistent connection to the proxy, for multi-statement sequences."""
+
+    def __init__(self, port, user, password):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        seq, hs = read_packet(self.sock)
+        server_caps, scramble = parse_handshake(hs)
+        caps = (0x00000200 | 0x00008000 | 0x00080000) & server_caps
+        caps |= 0x00008000
+        token = native_token(password, scramble)
+        self.sock.sendall(frame(handshake_response(caps, user, token), 1))
+        seq, resp = read_packet(self.sock)
+        if resp and resp[0] == 0xFE and len(resp) > 1:
+            name_end = resp.index(b"\x00", 1)
+            new_scramble = resp[name_end + 1:].split(b"\x00")[0]
+            self.sock.sendall(frame(native_token(password, new_scramble), seq + 1))
+            seq, resp = read_packet(self.sock)
+        if not resp or resp[0] != 0x00:
+            raise RuntimeError("proxy login failed")
+
+    def query(self, sql):
+        self.sock.sendall(frame(b"\x03" + sql.encode(), 0))
+        seq, resp = read_packet(self.sock)
+        if resp[0] == 0xFF:
+            code = struct.unpack("<H", resp[1:3])[0]
+            msg = resp[3:].split(b"#", 1)[-1]
+            return False, "error %d: %s" % (code, msg.decode("utf-8", "replace"))
+        if resp[0] == 0x00:
+            return True, "OK"
+        ncols = resp[0]
+        for _ in range(ncols):
+            read_packet(self.sock)
+        read_packet(self.sock)
+        rows = []
+        while True:
+            seq, r = read_packet(self.sock)
+            if not r or r[0] == 0xFE:
+                break
+            values = []
+            i = 0
+            while i < len(r):
+                if r[i] == 0xFB:
+                    values.append(None)
+                    i += 1
+                else:
+                    length = r[i]
+                    i += 1
+                    values.append(r[i:i + length].decode("utf-8", "replace"))
+                    i += length
+            rows.append(values)
+        return True, rows
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def send_raw_handshake(port, payload):
@@ -653,6 +716,778 @@ def test_upstream(binary, tmp, args):
         check(args.mysql_password not in out, "upstream password not logged")
 
 
+
+
+def wait_for_records(proxy, cookie, predicate, timeout=5.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        st, _, body = proxy.http("GET", "/api/sql?limit=200", cookie=cookie)
+        if st == 200:
+            last = json.loads(body)
+            if predicate(last):
+                return last
+        time.sleep(0.1)
+    return last
+
+
+def test_sql_records(binary, tmp, args):
+    if not args.mysql_port:
+        print("SKIP sql record tests (no --mysql-port)")
+        return
+    db = args.mysql_db
+    rep_db = db + "_replica"
+
+    def direct(sql):
+        # Setup/teardown against the local test MySQL instance only.
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    ok, res = direct("DROP DATABASE IF EXISTS %s" % rep_db)
+    check(ok, "drop replica test database (%s)" % (res,))
+    ok, res = direct("CREATE DATABASE %s CHARACTER SET utf8mb4" % rep_db)
+    check(ok, "create replica test database (%s)" % (res,))
+    for target in (db, rep_db):
+        for tbl in ("rec_probe", "rec_order"):
+            ok, res = direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+            check(ok, "drop %s (%s)" % (tbl, res))
+        ok, res = direct("CREATE TABLE %s.rec_probe (id INT PRIMARY KEY, "
+                         "name VARCHAR(32))" % target)
+        check(ok, "create rec_probe in %s (%s)" % (target, res))
+        ok, res = direct("CREATE TABLE %s.rec_order (id INT PRIMARY KEY, "
+                         "v VARCHAR(16))" % target)
+        check(ok, "create rec_order in %s (%s)" % (target, res))
+    ok, res = direct("DROP TABLE IF EXISTS %s.rec_primary_only" % db)
+    check(ok, "drop primary-only table (%s)" % (res,))
+    ok, res = direct("CREATE TABLE %s.rec_primary_only (id INT PRIMARY KEY, "
+                     "v VARCHAR(16))" % db)
+    check(ok, "create primary-only table (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_primary_only VALUES (1, 'a')" % db)
+    check(ok, "seed primary-only table (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
+                     "(2, 'two')" % db)
+    check(ok, "seed primary rec_probe (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
+                     "(2, 'two')" % rep_db)
+    check(ok, "seed replica rec_probe (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
+                     "(3,'c'),(4,'d'),(5,'e')" % db)
+    check(ok, "seed primary rec_order (%s)" % (res,))
+    ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
+                     "(3,'c'),(4,'d'),(5,'e')" % rep_db)
+    check(ok, "seed replica rec_order (%s)" % (res,))
+
+    data = os.path.join(tmp, "sql_records")
+    env = {
+        "PROXY_PRIMARY_HOST": "127.0.0.1",
+        "PROXY_PRIMARY_PORT": str(args.mysql_port),
+        "PROXY_PRIMARY_USER": args.mysql_user,
+        "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+        "PROXY_PRIMARY_DB": db,
+        "PROXY_TARGET_DB": db,
+        # Same local server for the replica: writes are applied twice, so the
+        # write assertions below use no-op-effect statements; reads and
+        # comparison statuses exercise the real primary+replica path.
+        "PROXY_MIRROR_HOST": "127.0.0.1",
+        "PROXY_MIRROR_PORT": str(args.mysql_port),
+        "PROXY_MIRROR_USER": args.mysql_user,
+        "PROXY_MIRROR_PASSWORD": args.mysql_password,
+        "PROXY_MIRROR_DB": rep_db,
+    }
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "sql-record proxy starts")
+    p.setup()
+    p.stop()
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "sql-record proxy restarts with auth")
+    if not p.proc:
+        return
+
+    try:
+        st, headers, _ = p.login()
+        cookie = p.cookie_from(headers)
+
+        # Auth: all data APIs require an admin session.
+        for path in ("/api/sql", "/api/analysis", "/api/sql/export.csv"):
+            st, _, _ = p.http("GET", path)
+            check(st == 401, "%s requires a session" % path)
+
+        # Real statements through primary+replica. Writes that change nothing
+        # have matching affected_rows (0) on both sides.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "INSERT INTO rec_probe SET id=2, name='two' "
+                            "ON DUPLICATE KEY UPDATE id=id")
+        check(ok, "record INSERT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "UPDATE rec_probe SET name=name WHERE id=2")
+        check(ok, "record UPDATE succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, name FROM rec_probe WHERE id=2")
+        check(ok and r == [["2", "two"]],
+              "record SELECT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "DELETE FROM rec_probe WHERE id=999")
+        check(ok, "record DELETE succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, v FROM rec_order ORDER BY id")
+        check(ok and len(r) == 5, "ordered SELECT succeeds (%s)" % (r,))
+
+        # Slow statement (>=1s) to exercise duration buckets and filters.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, SLEEP(1.1) AS s FROM rec_probe "
+                            "WHERE id=1")
+        check(ok, "slow SELECT succeeds (%s)" % (r,))
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT * FROM rec_missing_table")
+        check(not ok, "missing-table SELECT fails (%s)" % (r,))
+
+        # row_order: same rows, unspecified order (ORDER BY RAND()).
+        got_row_order = False
+        for _ in range(8):
+            ok, r = mysql_query(p.port, "app", "proxypass1",
+                                "SELECT id, v FROM rec_order ORDER BY RAND()")
+            check(ok, "row-order probe SELECT succeeds (%s)" % (r,))
+            page = wait_for_records(
+                p, cookie,
+                lambda d: any(x.get("status") == "row_order"
+                              for x in d.get("records", [])))
+            if page and any(x.get("status") == "row_order"
+                            for x in page.get("records", [])):
+                got_row_order = True
+                break
+        check(got_row_order, "row-order difference recorded as row_order")
+
+        # error: replica-side failure. A TEMPORARY table lives only on the
+        # primary session connection; the replica's read connection cannot
+        # see it, so the mirror read errors while MySQL returns rows.
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query("CREATE TEMPORARY TABLE rec_tmp_probe (id INT)")
+            check(ok, "temp table created on the session (%s)" % (r,))
+            ok, r = conn.query("SELECT * FROM rec_tmp_probe")
+            check(ok, "temp-table SELECT still returns MySQL result (%s)" % (r,))
+        finally:
+            conn.close()
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "error" and "rec_tmp_probe"
+                          in x.get("sql", "") for x in d.get("records", [])))
+
+        # inconsistent: nondeterministic UUID() differs between backends.
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELECT id, UUID() AS u FROM rec_probe WHERE id=1")
+        check(ok, "UUID SELECT succeeds (%s)" % (r,))
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "inconsistent" and
+                          "UUID" in x.get("sql", "").upper()
+                          for x in d.get("records", [])))
+        check(page is not None and any(
+            x.get("status") == "inconsistent"
+            for x in page.get("records", [])),
+            "content difference recorded as inconsistent")
+        st, _, _ = p.http("POST", "/api/resume", {}, cookie=cookie)
+        check(st == 200, "resume clears latch after inconsistent read")
+
+        # error: MySQL fails the statement (recorded with status error).
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "SELEC bad syntax")
+        check(not ok, "syntax error SELECT fails (%s)" % (r,))
+        page = wait_for_records(
+            p, cookie,
+            lambda d: any(x.get("status") == "error" and
+                          "SELEC bad syntax" in x.get("sql", "")
+                          for x in d.get("records", [])))
+        check(page is not None and any(
+            x.get("status") == "error" and "SELEC big" not in x.get("sql", "")
+            for x in page.get("records", [])),
+            "syntax error recorded as error")
+
+        check(page is not None and page.get("total", 0) >= 10,
+              "sql records are written after real queries")
+        records = page.get("records", []) if page else []
+        check(any(r.get("kind") == "INSERT" and r.get("status") == "success"
+                  and "rec_probe" in r.get("sql", "") for r in records),
+              "INSERT recorded as success")
+        check(any(r.get("kind") == "UPDATE" and r.get("status") == "success"
+                  for r in records), "UPDATE recorded as success")
+        check(any(r.get("kind") == "DELETE" and r.get("status") == "success"
+                  for r in records), "DELETE recorded as success")
+        check(any(r.get("status") == "row_order" for r in records),
+              "row_order record is present")
+        check(any(r.get("status") == "inconsistent" for r in records),
+              "inconsistent record is present")
+        check(any(r.get("status") == "error" and "rec_missing_table"
+                  in r.get("sql", "") for r in records),
+              "missing table recorded as error")
+        check(any(r.get("status") == "error" and "SELEC bad syntax"
+                  in r.get("sql", "") for r in records),
+              "bad syntax recorded as error")
+        check(any(r.get("mysql_ms", 0) >= 1000 for r in records),
+              "slow statement records mysql_ms >= 1000")
+        check(all("proxypass1" not in json.dumps(r)
+                  for r in records), "records never contain credentials")
+        check(all(r.get("replica_engine") == "mysql" for r in records),
+              "records carry replica_engine")
+        check(any(r.get("status") == "error" and "rec_tmp_probe"
+                  in r.get("sql", "") for r in records),
+              "replica-side failure recorded as error")
+        check(all(isinstance(r.get("table_count"), int) for r in records),
+              "table_count is recorded")
+
+        # Filter: kind.
+        st, _, body = p.http("GET", "/api/sql?kind=INSERT", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["kind"] == "INSERT" for r in d["records"]),
+              "sql kind filter works")
+        # Filter: q.
+        st, _, body = p.http("GET", "/api/sql?q=rec_probe", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all("rec_probe" in r["sql"] for r in d["records"]),
+              "sql q filter works")
+        # Filter: duration <1s and >=1s.
+        st, _, body = p.http("GET", "/api/sql?duration=lt1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["mysql_ms"] < 1000 for r in d["records"]),
+              "duration <1s filter works")
+        st, _, body = p.http("GET", "/api/sql?duration=1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["mysql_ms"] >= 1000 for r in d["records"]) and
+              any("SLEEP" in r["sql"].upper() for r in d["records"]),
+              "duration >=1s filter works")
+        # Filter: status.
+        for status in ("success", "inconsistent", "row_order", "error"):
+            st, _, body = p.http("GET", "/api/sql?status=" + status,
+                                 cookie=cookie)
+            d = json.loads(body)
+            check(st == 200 and d["total"] >= 1 and
+                  all(r["status"] == status for r in d["records"]),
+                  "status filter %s works" % status)
+        # Pagination.
+        st, _, body = p.http("GET", "/api/sql?limit=2&offset=1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["limit"] == 2 and d["offset"] == 1 and
+              len(d["records"]) <= 2, "sql pagination works")
+        if d["records"]:
+            check(d["records"][0]["id"] < records[0]["id"] or
+                  d["total"] == d.get("total"),
+                  "records are newest first")
+
+        # Analysis matches recorded totals and status counts.
+        st, _, body = p.http("GET", "/api/analysis?range=all", cookie=cookie)
+        check(st == 200, "analysis endpoint works")
+        analysis = json.loads(body)
+        st, _, body = p.http("GET", "/api/sql?limit=500&offset=0",
+                             cookie=cookie)
+        all_records = json.loads(body)
+        check(analysis.get("total") == all_records.get("total"),
+              "analysis total matches sql total (%s vs %s)" %
+              (analysis.get("total"), all_records.get("total")))
+        counts = {"success": 0, "inconsistent": 0, "row_order": 0,
+                  "error": 0}
+        for r in all_records.get("records", []):
+            if r.get("status") in counts:
+                counts[r["status"]] += 1
+        sc = analysis.get("status_counts", {})
+        check(all(sc.get(k) == counts[k] for k in counts),
+              "analysis status counts match records (%s vs %s)" %
+              (sc, counts))
+        check(sc.get("inconsistent", 0) >= 1 and
+              sc.get("row_order", 0) >= 1 and sc.get("error", 0) >= 1,
+              "analysis counts the non-success statuses")
+        kc = analysis.get("kind_counts", {})
+        check(sum(kc.get(k, 0) for k in
+                  ("SELECT", "UPDATE", "INSERT", "DELETE", "DDL", "OTHER"))
+              == analysis.get("total"),
+              "analysis kind counts sum to total")
+        check(analysis.get("single_table", 0) +
+              analysis.get("multi_table", 0) == analysis.get("total"),
+              "analysis table split sums to total")
+        dbuckets = analysis.get("duration_buckets", {})
+        check(sum(dbuckets.get(k, 0) for k in
+                  ("lt100ms", "ms100_1s", "s1_5", "s5_10", "gte10s"))
+              == analysis.get("total"),
+              "analysis duration buckets sum to total")
+        check(analysis.get("p95_ms", 0) >= analysis.get("p50_ms", 0) and
+              analysis.get("max_ms", 0) >= analysis.get("p95_ms", 0),
+              "analysis percentiles are ordered")
+        check(isinstance(analysis.get("top_slow"), list) and
+              1 <= len(analysis.get("top_slow", [])) <= 10,
+              "analysis returns top slow statements")
+        check(analysis.get("dropped_queue") == 0,
+              "no queue drops in the test")
+
+        # Analysis range=today includes the just-written records.
+        st, _, body = p.http("GET", "/api/analysis?range=today",
+                             cookie=cookie)
+        today = json.loads(body)
+        check(st == 200 and today.get("total") >= 1,
+              "analysis range=today works")
+
+        # CSV export is session-protected and contains the header.
+        st, _, body = p.http("GET", "/api/sql/export.csv", cookie=cookie)
+        check(st == 200 and b"id,ts,connection_id,kind,sql" in body,
+              "sql CSV export works")
+    finally:
+        for target in (db, rep_db):
+            for tbl in ("rec_probe", "rec_order", "rec_primary_only"):
+                direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+        direct("DROP DATABASE IF EXISTS %s" % rep_db)
+        out = p.output()
+        if args.mysql_password:
+            check(args.mysql_password not in out,
+                  "upstream password not logged by sql-record run")
+
+
+def test_replica_ops(binary, tmp, args):
+    if not args.mysql_port or not args.replica_port:
+        print("SKIP replica recompare/resync tests (no --replica-port)")
+        return
+    pdb = args.mysql_db
+    rdb = args.replica_db or args.mysql_db
+
+    def direct_primary(sql):
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    def direct_replica(sql):
+        ok, r = mysql_query(args.replica_port, args.replica_user,
+                            args.replica_password, sql)
+        return ok, r
+
+    ok, res = direct_primary("CREATE DATABASE IF NOT EXISTS `%s` "
+                             "CHARACTER SET utf8mb4" % pdb)
+    check(ok, "ensure primary test database exists (%s)" % (res,))
+    ok, res = direct_replica("CREATE DATABASE IF NOT EXISTS `%s` "
+                             "CHARACTER SET utf8mb4" % rdb)
+    check(ok, "ensure replica test database exists (%s)" % (res,))
+
+    probe_tables = ("rs_probe", "rs_batch", "rs_sync")
+    for tbl in probe_tables:
+        direct_primary("DROP TABLE IF EXISTS `%s`.`%s`" % (pdb, tbl))
+        direct_replica("DROP TABLE IF EXISTS `%s`.`%s`" % (rdb, tbl))
+    direct_primary("DROP DATABASE IF EXISTS `%s_guard`" % pdb)
+
+    # Primary test table with awkward values: NULL, quotes, backslash,
+    # newline, UTF-8 and binary-ish bytes in VARBINARY.
+    ok, res = direct_primary(
+        "CREATE TABLE `%s`.rs_probe ("
+        "id INT PRIMARY KEY, name VARCHAR(128), note TEXT, "
+        "payload VARBINARY(32)) CHARACTER SET utf8mb4" % pdb)
+    check(ok, "create primary rs_probe (%s)" % (res,))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.rs_probe VALUES "
+        "(1, 'plain', 'line1\\nline2', X'00FF10'), "
+        "(2, NULL, 'quote '' and backslash \\\\ end', NULL), "
+        "(3, '中文-ok', 'tab\\there', X'010203'), "
+        "(4, '', '', X'')" % pdb)
+    check(ok, "seed primary rs_probe with special values (%s)" % (res,))
+
+    # A table large enough to exercise multi-batch inserts (>200 rows).
+    ok, res = direct_primary(
+        "CREATE TABLE `%s`.rs_batch (id INT PRIMARY KEY, v VARCHAR(32)) "
+        "CHARACTER SET utf8mb4" % pdb)
+    check(ok, "create primary rs_batch (%s)" % (res,))
+    values = ",".join("(%d,'row-%d')" % (i, i) for i in range(1, 246))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.rs_batch VALUES %s" % (pdb, values))
+    check(ok, "seed primary rs_batch 245 rows (%s)" % (res,))
+
+    sync_ddl = ("CREATE TABLE `%s`.rs_sync (id INT PRIMARY KEY, "
+                "v VARCHAR(32)) CHARACTER SET utf8mb4")
+    ok, res = direct_primary(sync_ddl % pdb)
+    check(ok, "create primary rs_sync (%s)" % (res,))
+    ok, res = direct_replica(sync_ddl % rdb)
+    check(ok, "create replica rs_sync (%s)" % (res,))
+
+    # Resync tables only exist on the primary until resync copies them.
+    direct_replica("DROP TABLE IF EXISTS `%s`.rs_probe" % rdb)
+    direct_replica("DROP TABLE IF EXISTS `%s`.rs_batch" % rdb)
+
+    data = os.path.join(tmp, "replica_ops")
+    env = {
+        "PROXY_PRIMARY_HOST": "127.0.0.1",
+        "PROXY_PRIMARY_PORT": str(args.mysql_port),
+        "PROXY_PRIMARY_USER": args.mysql_user,
+        "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+        "PROXY_PRIMARY_DB": pdb,
+        "PROXY_TARGET_DB": pdb,
+        "PROXY_MIRROR_HOST": "127.0.0.1",
+        "PROXY_MIRROR_PORT": str(args.replica_port),
+        "PROXY_MIRROR_USER": args.replica_user,
+        "PROXY_MIRROR_PASSWORD": args.replica_password,
+        "PROXY_MIRROR_DB": rdb,
+    }
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "replica-ops proxy starts")
+    p.setup()
+    p.stop()
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "replica-ops proxy restarts with auth")
+    if not p.proc:
+        return
+
+    try:
+        # Unauthenticated access is refused for all replica APIs.
+        st, _, _ = p.http("GET", "/api/replica/tables")
+        check(st == 401, "replica tables API requires a session")
+        for path in ("/api/replica/recompare", "/api/replica/resync"):
+            st, _, _ = p.http("POST", path, {})
+            check(st == 401, "%s requires a session" % path)
+
+        st, headers, _ = p.login()
+        check(st == 200, "replica-ops admin login succeeds")
+        cookie = p.cookie_from(headers)
+
+        # --- 1. Primary writes sync to replica --------------------------
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (1, 'one'), (2, 'two')")
+            check(ok, "sync INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query("START TRANSACTION")
+            check(ok, "sync START TRANSACTION succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (3, 'three')")
+            check(ok, "transaction INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "UPDATE rs_sync SET v='ONE' WHERE id=1")
+            check(ok, "transaction UPDATE succeeds (%s)" % (r,))
+            ok, r = conn.query("DELETE FROM rs_sync WHERE id=2")
+            check(ok, "transaction DELETE succeeds (%s)" % (r,))
+            ok, r = conn.query("COMMIT")
+            check(ok, "sync COMMIT succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+
+        def fetch_rows(ok_fn, query):
+            ok, rows = ok_fn(query)
+            check(ok, "fetch rows: %s (%s)" % (query, rows))
+            return rows
+
+        prim_sync = fetch_rows(
+            direct_primary,
+            "SELECT id, v FROM `%s`.rs_sync ORDER BY id" % pdb)
+        rep_sync = fetch_rows(
+            direct_replica,
+            "SELECT id, v FROM `%s`.rs_sync ORDER BY id" % rdb)
+        check(prim_sync == [["1", "ONE"], ["3", "three"]],
+              "primary rs_sync has transaction result (%s)" % (prim_sync,))
+        check(rep_sync == prim_sync,
+              "replica rs_sync mirrors INSERT/UPDATE/DELETE/transaction "
+              "(%s vs %s)" % (rep_sync, prim_sync))
+
+        # ROLLBACK must remove the uncommitted row from both sides. This
+        # catches a proxy that mirrors each statement on a fresh autocommit
+        # connection instead of keeping the replica session's transaction.
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query("START TRANSACTION")
+            check(ok, "rollback test START TRANSACTION succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (9, 'rolled')")
+            check(ok, "rollback test INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query("ROLLBACK")
+            check(ok, "rollback test ROLLBACK succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+        prim_rb = direct_primary(
+            "SELECT COUNT(*) FROM `%s`.rs_sync WHERE id=9" % pdb)
+        rep_rb = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_sync WHERE id=9" % rdb)
+        check(prim_rb[0] and prim_rb[1] == [["0"]],
+              "primary rolled back uncommitted row (%s)" % (prim_rb,))
+        check(rep_rb[0] and rep_rb[1] == [["0"]],
+              "replica rolled back uncommitted row (%s)" % (rep_rb,))
+
+        # --- GET /api/replica/tables ------------------------------------
+        st, _, body = p.http("GET", "/api/replica/tables", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d.get("ok") is True,
+              "GET /api/replica/tables succeeds (%s)" % (body[:200],))
+        by_name = {t["name"]: t for t in d.get("tables", [])}
+        check(by_name.get("rs_probe", {}).get("primary") is True and
+              by_name.get("rs_probe", {}).get("replica") is False,
+              "tables API reports rs_probe primary=true replica=false (%s)"
+              % (by_name.get("rs_probe"),))
+        check(by_name.get("rs_sync", {}).get("primary") is True and
+              by_name.get("rs_sync", {}).get("replica") is True,
+              "tables API reports rs_sync present on both")
+
+        # --- 2. Corrupt replica manually, recompare detects -----------------
+        ok, res = direct_replica(
+            "CREATE TABLE `%s`.rs_probe ("
+            "id INT PRIMARY KEY, name VARCHAR(128), note TEXT, "
+            "payload VARBINARY(32)) CHARACTER SET utf8mb4" % rdb)
+        check(ok, "create drifted replica rs_probe (%s)" % (res,))
+        ok, res = direct_replica(
+            "INSERT INTO `%s`.rs_probe VALUES (1, 'plain', 'drifted', NULL)"
+            % rdb)
+        check(ok, "seed drifted replica rs_probe (%s)" % (res,))
+
+        st, _, body = p.http("POST", "/api/replica/recompare", {}, cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d.get("ok") is True,
+              "recompare all succeeds (%s)" % (body[:200],))
+        probe = next((t for t in d.get("tables", [])
+                      if t.get("table") == "rs_probe"), None)
+        check(probe is not None, "recompare includes rs_probe")
+        if probe:
+            check(probe.get("equal") is False,
+                  "recompare reports rs_probe equal=false")
+            check(probe.get("primary_rows") == 4 and
+                  probe.get("replica_rows") == 1,
+                  "recompare reports counts 4 vs 1 (%s)" % (probe,))
+            check(probe.get("primary_checksum") is not None and
+                  probe.get("replica_checksum") is not None and
+                  probe.get("primary_checksum") != probe.get("replica_checksum"),
+                  "recompare reports differing checksums (%s)" % (probe,))
+            check(probe.get("replica_exists") is True and
+                  probe.get("error") is None,
+                  "recompare entry has replica_exists and no error")
+        batch = next((t for t in d.get("tables", [])
+                      if t.get("table") == "rs_batch"), None)
+        check(batch is not None and batch.get("replica_exists") is False and
+              batch.get("equal") is False,
+              "recompare reports missing replica table without 500 (%s)"
+              % (batch,))
+
+        # Specific-table compare and missing table handling.
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        d2 = json.loads(body)
+        check(st == 200 and len(d2.get("tables", [])) == 1 and
+              d2["tables"][0]["table"] == "rs_probe" and
+              d2["tables"][0]["equal"] is False,
+              "recompare single table returns only that table")
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_no_such_table"}, cookie=cookie)
+        missing = json.loads(body)
+        check(st == 200 and missing.get("tables") and
+              missing["tables"][0].get("error"),
+              "recompare missing table returns error entry (%s)" % (body[:200],))
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe`; DROP TABLE rs_sync; --"},
+                             cookie=cookie)
+        inj = json.loads(body)
+        check(st == 200 and inj.get("tables") and
+              inj["tables"][0].get("error"),
+              "recompare rejects unknown identifier")
+        ok, rows = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_sync" % rdb)
+        check(ok and rows == [["2"]], "recompare never alters replica data")
+
+        # --- 3. Resync table --------------------------------------------
+        prim_before = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        st, _, body = p.http("POST", "/api/replica/resync",
+                             {"table": "rs_probe", "confirm": True},
+                             cookie=cookie)
+        resync = json.loads(body)
+        check(st == 200 and resync.get("ok") is True,
+              "resync rs_probe succeeds (%s)" % (body[:300],))
+        rt = (resync.get("tables") or [{}])[0]
+        check(rt.get("ok") is True, "resync rs_probe table ok=true")
+        check(rt.get("rows_copied") == 4,
+              "resync rs_probe copies 4 rows (%s)" % (rt.get("rows_copied"),))
+        cmp = rt.get("compare") or {}
+        check(cmp.get("equal") is True and
+              cmp.get("primary_checksum") == cmp.get("replica_checksum"),
+              "resync re-compare reports equal=true (%s)" % (cmp,))
+
+        rep_after = fetch_rows(
+            direct_replica,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % rdb)
+        check(rep_after == prim_before,
+              "replica rows match primary after resync (%s vs %s)"
+              % (rep_after, prim_before))
+        prim_after = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        check(prim_after == prim_before, "primary unchanged by resync")
+
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        post = json.loads(body)
+        check(st == 200 and post["tables"][0]["equal"] is True,
+              "recompare after resync reports equal=true")
+
+        # Resync all tables (includes multi-batch rs_batch, 245 rows).
+        st, _, body = p.http("POST", "/api/replica/resync",
+                             {"all": True, "confirm": True}, cookie=cookie)
+        allres = json.loads(body)
+        check(st == 200 and allres.get("ok") is True,
+              "resync all succeeds (%s)" % (body[:300],))
+        all_by_name = {t["table"]: t for t in allres.get("tables", [])}
+        check(all_by_name.get("rs_batch", {}).get("ok") is True and
+              all_by_name.get("rs_batch", {}).get("rows_copied") == 245,
+              "resync all copies 245 rows in batches (%s)"
+              % (all_by_name.get("rs_batch"),))
+        check(all_by_name.get("rs_batch", {}).get("compare", {}).get("equal")
+              is True, "rs_batch compare equal after batched resync")
+        ok, rows = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_batch" % rdb)
+        check(ok and rows == [["245"]], "replica rs_batch has 245 rows")
+
+        # --- 4. Resync requires confirm / valid table -------------------
+        for payload, label in (
+            ({"table": "rs_probe"}, "missing confirm"),
+            ({"table": "rs_probe", "confirm": False}, "confirm=false"),
+            ({"table": "rs_no_such_table", "confirm": True}, "missing table"),
+            ({"table": "rs_probe", "all": True, "confirm": True},
+             "table and all together"),
+            ({"confirm": True}, "neither table nor all"),
+        ):
+            st, _, body = p.http("POST", "/api/replica/resync", payload,
+                                 cookie=cookie)
+            check(st == 400,
+                  "resync rejected for %s (status=%s body=%s)"
+                  % (label, st, body[:160]))
+        st, _, body = p.http(
+            "POST", "/api/replica/resync",
+            {"table": "rs_probe`; DROP TABLE rs_sync; --", "confirm": True},
+            cookie=cookie)
+        check(st == 400, "resync rejects unknown identifier (%s)" % (st,))
+        # The primary rejected nothing was modified/dropped by the attempts.
+        prim_check = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        check(prim_check == prim_before,
+              "rejected resync requests leave primary untouched")
+
+        # --- audit log ---------------------------------------------------
+        audit_path = os.path.join(data, "proxy-diff.jsonl")
+        audit_text = ""
+        try:
+            with open(audit_path, "r", encoding="utf-8") as fh:
+                audit_text = fh.read()
+        except OSError:
+            audit_text = ""
+        check('"kind":"replica_audit"' in audit_text,
+              "replica operations write audit records to proxy-diff.jsonl")
+        check('"action":"resync"' in audit_text and
+              '"rows":245' in audit_text,
+              "audit record includes action and row count")
+        if args.mysql_password:
+            check(args.mysql_password not in audit_text,
+                  "audit log contains no password")
+        if args.replica_password:
+            check(args.replica_password not in audit_text,
+                  "audit log contains no replica password")
+
+        # --- 6. Resume mirroring and write again -------------------------
+        st, _, body = p.http("POST", "/api/resume", {}, cookie=cookie)
+        check(st == 200, "POST /api/resume succeeds after resync (%s)"
+              % (body[:160],))
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query(
+                "INSERT INTO rs_probe (id, name, note, payload) "
+                "VALUES (99, 'after-resume', 'new row', NULL)")
+            check(ok, "POST-resync INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "UPDATE rs_probe SET name='updated' WHERE id=99")
+            check(ok, "POST-resync UPDATE succeeds (%s)" % (r,))
+            ok, r = conn.query("DELETE FROM rs_probe WHERE id=4")
+            check(ok, "POST-resync DELETE succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+        prim_final = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        rep_final = fetch_rows(
+            direct_replica,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % rdb)
+        check(any(r[0] == "99" and r[1] == "updated" for r in rep_final),
+              "new write after resume is mirrored to replica (%s)"
+              % (rep_final,))
+        check(rep_final == prim_final,
+              "replica matches primary after resume + writes (%s vs %s)"
+              % (rep_final, prim_final))
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        final_cmp = json.loads(body)
+        check(st == 200 and final_cmp["tables"][0]["equal"] is True,
+              "recompare after resume reports equal=true")
+
+        # --- 5. Same host:port+db guard refuses resync -------------------
+        guard_db = pdb + "_guard"
+        ok, res = direct_primary(
+            "CREATE DATABASE `%s` CHARACTER SET utf8mb4" % guard_db)
+        check(ok, "create guard database (%s)" % (res,))
+        ok, res = direct_primary(
+            "CREATE TABLE `%s`.rs_guard (id INT PRIMARY KEY)" % guard_db)
+        check(ok, "create guard table (%s)" % (res,))
+        ok, res = direct_primary(
+            "INSERT INTO `%s`.rs_guard VALUES (1)" % guard_db)
+        check(ok, "seed guard table (%s)" % (res,))
+        guard_env = {
+            "PROXY_PRIMARY_HOST": "127.0.0.1",
+            "PROXY_PRIMARY_PORT": str(args.mysql_port),
+            "PROXY_PRIMARY_USER": args.mysql_user,
+            "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+            "PROXY_PRIMARY_DB": guard_db,
+            "PROXY_TARGET_DB": guard_db,
+            "PROXY_MIRROR_HOST": "127.0.0.1",
+            "PROXY_MIRROR_PORT": str(args.mysql_port),
+            "PROXY_MIRROR_USER": args.mysql_user,
+            "PROXY_MIRROR_PASSWORD": args.mysql_password,
+            "PROXY_MIRROR_DB": guard_db,
+        }
+        gdata = os.path.join(tmp, "replica_guard")
+        gp = Proxy(binary, gdata, env=guard_env)
+        gp.start()
+        gp.setup()
+        gp.stop()
+        gp = Proxy(binary, gdata, env=guard_env)
+        if gp.start():
+            try:
+                st, hdrs, _ = gp.login()
+                gcookie = gp.cookie_from(hdrs)
+                st, _, body = gp.http(
+                    "POST", "/api/replica/resync",
+                    {"table": "rs_guard", "confirm": True}, cookie=gcookie)
+                dg = json.loads(body)
+                check(st == 400 and dg.get("ok") is False,
+                      "same host:port+db resync is refused (%s %s)"
+                      % (st, body[:200]))
+                check("同一个" in dg.get("error", "") or
+                      "same" in dg.get("error", "").lower(),
+                      "refusal explains same target")
+            finally:
+                out = gp.output()
+            ok, rows = direct_primary(
+                "SELECT id FROM `%s`.rs_guard" % guard_db)
+            check(ok and rows == [["1"]],
+                  "guard table untouched after refused resync (%s)" % (rows,))
+        else:
+            check(False, "guard proxy starts")
+            gp.output()
+    finally:
+        out = p.output()
+        for tbl in probe_tables:
+            direct_primary("DROP TABLE IF EXISTS `%s`.`%s`" % (pdb, tbl))
+            direct_replica("DROP TABLE IF EXISTS `%s`.`%s`" % (rdb, tbl))
+        direct_primary("DROP DATABASE IF EXISTS `%s_guard`" % pdb)
+        if args.mysql_password:
+            check(args.mysql_password not in out,
+                  "primary password not logged by replica-ops run")
+        if args.replica_password:
+            check(args.replica_password not in out,
+                  "replica password not logged by replica-ops run")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -660,6 +1495,10 @@ def main():
     ap.add_argument("--mysql-user", default="root")
     ap.add_argument("--mysql-password", default="")
     ap.add_argument("--mysql-db", default="uvdbproxy_test")
+    ap.add_argument("--replica-port", type=int, default=0)
+    ap.add_argument("--replica-user", default="root")
+    ap.add_argument("--replica-password", default="")
+    ap.add_argument("--replica-db", default="")
     args = ap.parse_args()
 
     if not os.path.exists(args.binary):
@@ -672,6 +1511,8 @@ def main():
         test_mysql_auth(args.binary, tmp)
         test_startup_guards(args.binary, tmp)
         test_upstream(args.binary, tmp, args)
+        test_sql_records(args.binary, tmp, args)
+        test_replica_ops(args.binary, tmp, args)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

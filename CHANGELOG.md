@@ -13,13 +13,19 @@
 - 主库读写、从库写同步；从库不一致/失败时停止从库支路，主库继续
 - 非敏感配置查询和 `proxy.ini` 配置写入（需重启）
 - JSONL 差异日志和基础控制台（旧界面）
+- SQLite 语句记录（`<data_dir>/sql-timing.sqlite3`，有界队列 + 后台批量写入）
+- 控制台数据接口 `/api/sql`、`/api/analysis`、`/api/sql/export.csv`（需管理员会话）
+- 控制台标签页：概览、数据列表、数据分析、设置（配置编辑，需重启生效）
+- 从库重新比对与表重同步接口：`/api/replica/tables`、`/api/replica/recompare`、`/api/replica/resync`
+  （只读主库、只写从库、需确认；主从同 host:port+db 时拒绝）
+- 显式事务按顺序镜像到从库（BEGIN/writes/COMMIT/ROLLBACK）；事务内读只走主库
+- 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接
 
 尚未实现，计划在 0.1.x 后续完成：
 
-- SQLite SQL 计时、明细列表和分析页面
-- 新前端（概览/代理控制/数据列表/数据分析/设置、亮暗自动主题）
+- 新前端（视觉重设计、亮暗自动主题）
 - 从库同步独立 worker/有界队列（目前主库响应可能等待从库）
 - 上游 TLS 选项
 - 模式 B 读写分离、模式 C 容灾
 - 从库引擎兼容性矩阵（MariaDB/Wodenbase）
-- 持久化 outbox 和全表重同步
+- 持久化 outbox；SAVEPOINT/ROLLBACK TO、SET autocommit=0 的事务镜像

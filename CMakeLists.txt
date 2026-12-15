@@ -97,6 +97,8 @@ else()
 endif()
 
 find_package(Threads REQUIRED)
+find_package(SQLite3 REQUIRED)
+message(STATUS "SQLite3: ${SQLite3_LIBRARIES}")
 message(STATUS "libmysqlclient: ${MYSQLCLIENT_LIBRARY}")
 message(STATUS "libmysqlclient headers: ${MYSQLCLIENT_INCLUDE_DIR}")
 
@@ -111,6 +113,7 @@ add_library(uvdbproxy_core STATIC
   src/json.cpp
   src/mysql_proto.cpp
   src/session.cpp
+  src/sql_store.cpp
 )
 
 add_executable(uvdbproxy
@@ -118,6 +121,7 @@ add_executable(uvdbproxy
   src/auth_pages.cpp
   src/compare.cpp
   src/dashboard.cpp
+  src/replica_ops.cpp
   src/upstream.cpp
   src/state.cpp
   src/proxy.cpp
@@ -129,6 +133,7 @@ target_include_directories(uvdbproxy PRIVATE
 target_include_directories(uvdbproxy_core PUBLIC
   "${MYSQLCLIENT_INCLUDE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(uvdbproxy_core PUBLIC SQLite::SQLite3)
 if(MINGW)
   target_link_libraries(uvdbproxy_core PUBLIC ws2_32)
 else()
