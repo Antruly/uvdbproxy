@@ -29,9 +29,16 @@ void apply_connection_options(MYSQL* m, const Config& cfg,
   bool get_server_public_key = true;
   mysql_options(m, MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &get_server_public_key);
 #if defined(MYSQL_OPT_SSL_MODE)
-  unsigned int ssl_mode =
-      b.tls_required ? SSL_MODE_REQUIRED : SSL_MODE_DISABLED;
+  unsigned int ssl_mode = SSL_MODE_DISABLED;
+  if (b.tls_mode == "required") ssl_mode = SSL_MODE_REQUIRED;
+  else if (b.tls_mode == "verify_ca") ssl_mode = SSL_MODE_VERIFY_CA;
+  else if (b.tls_mode == "verify_identity") ssl_mode = SSL_MODE_VERIFY_IDENTITY;
   mysql_options(m, MYSQL_OPT_SSL_MODE, &ssl_mode);
+#if defined(MYSQL_OPT_SSL_CA)
+  if (!b.tls_ca.empty()) {
+    mysql_options(m, MYSQL_OPT_SSL_CA, b.tls_ca.c_str());
+  }
+#endif
 #endif
 }
 

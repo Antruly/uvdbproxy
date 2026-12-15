@@ -13,7 +13,7 @@
 - 许可证：**MIT**
 - 状态：**0.1.x（开发中）**，仅实现主从测试模式
 - 首个版本：**0.1.0**
-- 当前数据库：**MySQL 8**；从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase` 等 MySQL 协议兼容库（0.1.0 只验收 `mysql`）
+- 当前数据库：**MySQL 8.0 / 8.4**（不做 5.7 兼容与测试）；从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase` 等 MySQL 协议兼容库（0.1.0 只验收 `mysql`）
 - 仓库：<https://github.com/Antruly/uvdbproxy>
 - 设计 issue：<https://github.com/Antruly/uvdbproxy/issues/1>
 
@@ -114,8 +114,9 @@ MySQL 代理：127.0.0.1:3307
 - 首次启动必须设置管理员账号密码。
 - MySQL 客户端连接代理必须使用代理访问账号，不能接受任意用户名/密码。
 - 默认仅回环监听。
-- 上游连接可选 TLS：`PROXY_PRIMARY_TLS=required` / `PROXY_MIRROR_TLS=required`（默认 `disabled`）。
-  当前只做传输加密（`SSL_MODE_REQUIRED`），不校验证书链；证书校验（CA/主机名）仍待后续。
+- 上游连接可选 TLS：`PROXY_PRIMARY_TLS` / `PROXY_MIRROR_TLS` 支持 `disabled`（默认）、`required`、
+  `verify_ca`、`verify_identity`；`verify_*` 需配合 `PROXY_PRIMARY_TLS_CA` /
+  `PROXY_MIRROR_TLS_CA` 指定 CA 文件。`verify_ca` 已用 MySQL 自签 CA 实测通过。
 - 凭据只保存在服务端 `0600` 文件中，日志和控制台不回显明文。
 - 详细边界见 [`SECURITY.md`](SECURITY.md)。
 

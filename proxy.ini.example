@@ -26,7 +26,8 @@ password = change-me
 db = appdb
 # Optional: disabled (default) or required. "required" encrypts the
 # connection but does not verify the server certificate in 0.1.0.
-# tls = disabled
+# tls = disabled   # disabled | required | verify_ca | verify_identity
+# tls_ca = /path/to/ca.pem
 
 [mirror]
 engine = mysql
@@ -35,4 +36,5 @@ port = 3307
 user = root
 password = change-me
 db = appdb
-# tls = disabled
+# tls = disabled   # disabled | required | verify_ca | verify_identity
+# tls_ca = /path/to/ca.pem

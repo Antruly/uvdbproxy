@@ -21,9 +21,9 @@ struct BackendConfig {
   // defaults to MySQL 8's ONLY_FULL_GROUP_BY, while the application's MySQL may
   // run with it disabled; [mirror] sql_mode can match the authority.
   std::string session_sql_mode;
-  // Require TLS for this upstream connection (SSL_MODE_REQUIRED). Default
-  // remains disabled for compatibility with local test engines.
-  bool tls_required = false;
+  // Upstream TLS mode: disabled (default), required, verify_ca, verify_identity.
+  std::string tls_mode = "disabled";
+  std::string tls_ca;  // optional CA bundle for verify modes
 };
 
 struct Config {

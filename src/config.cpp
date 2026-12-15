@@ -275,17 +275,25 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
   b->session_sql_mode = env_or_sourced(mode_key.str().c_str(), "").value;
   std::ostringstream tls_key;
   tls_key << prefix << "_TLS";
-  const std::string tls = lower(env_or_sourced(tls_key.str().c_str(), "disabled").value);
+  const std::string tls =
+      lower(env_or_sourced(tls_key.str().c_str(), "disabled").value);
   if (tls == "required" || tls == "1" || tls == "true" || tls == "on") {
-    b->tls_required = true;
+    b->tls_mode = "required";
+  } else if (tls == "verify_ca") {
+    b->tls_mode = "verify_ca";
+  } else if (tls == "verify_identity") {
+    b->tls_mode = "verify_identity";
   } else if (tls == "disabled" || tls == "0" || tls == "false" ||
              tls == "off" || tls.empty()) {
-    b->tls_required = false;
+    b->tls_mode = "disabled";
   } else {
     *err = "invalid value for " + tls_key.str() +
-           ": expected disabled or required";
+           ": expected disabled, required, verify_ca or verify_identity";
     return false;
   }
+  std::ostringstream ca_key;
+  ca_key << prefix << "_TLS_CA";
+  b->tls_ca = env_or_sourced(ca_key.str().c_str(), "").value;
 
   if (b->host.empty()) {
     *err = host_key.str() + " must not be empty";
