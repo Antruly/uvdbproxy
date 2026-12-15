@@ -27,6 +27,7 @@
   `SAVEPOINT` / `ROLLBACK TO` 通过缓存截断实现，不依赖从库支持 savepoint；ROLLBACK 丢弃缓存
   （修复 Wodenbase 不支持 savepoint 与 autocommit=0 回滚导致的从库差异锁定）
 - 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接（旧路径；缓冲事务不逐条写入从库）
+- 事务缓冲加固：批量重放包在从库 BEGIN/COMMIT 中，失败自动 ROLLBACK 避免半截事务；缓冲上限 16 MiB/10000 条；事务内 DDL 会按隐式提交语义先重放缓冲再重放 DDL
 
 尚未实现，计划在 0.1.x 后续完成：
 

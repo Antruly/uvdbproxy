@@ -351,6 +351,7 @@ class ClientSession {
   bool tx_buffer_mode_ = false;
   bool autocommit_off_ = false;
   std::vector<std::string> tx_buffer_;
+  std::size_t tx_buffer_bytes_ = 0;
   std::vector<std::pair<std::string, std::size_t>> tx_savepoints_;
   void start_tx_buffer_replay(const std::string& label);
   UpstreamLink primary_;

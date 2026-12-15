@@ -51,6 +51,14 @@ bool is_dml_keyword(const std::string& kw) {
          kw == "REPLACE";
 }
 
+bool is_ddl_keyword(const std::string& kw) {
+  return kw == "CREATE" || kw == "ALTER" || kw == "DROP" ||
+         kw == "TRUNCATE" || kw == "RENAME";
+}
+
+constexpr std::size_t kTxBufferMaxBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kTxBufferMaxStatements = 10000u;
+
 // Extracts the last bare identifier (savepoint name), stripping quotes.
 std::string last_sql_identifier(const std::string& sql) {
   std::string t = sql;
@@ -143,12 +151,25 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           return;
         }
         if (!it->batch_sql.empty()) {
-          QueryResult last;
-          for (const std::string& statement : it->batch_sql) {
+          QueryResult last = it->conn->run_query(
+              "BEGIN", it->db, it->cancel ? it->cancel.get() : nullptr);
+          if (last.ok) {
+            for (const std::string& statement : it->batch_sql) {
+              last = it->conn->run_query(
+                  statement, it->db,
+                  it->cancel ? it->cancel.get() : nullptr);
+              if (!last.ok) break;
+            }
+          }
+          if (last.ok) {
             last = it->conn->run_query(
-                statement, it->db,
-                it->cancel ? it->cancel.get() : nullptr);
-            if (!last.ok) break;
+                "COMMIT", it->db, it->cancel ? it->cancel.get() : nullptr);
+          } else {
+            QueryResult rb = it->conn->run_query(
+                "ROLLBACK", it->db, it->cancel ? it->cancel.get() : nullptr);
+            if (!rb.ok) {
+              last.error_message += " (rollback failed: " + rb.error_message + ")";
+            }
           }
           it->result = last;
         } else {
@@ -1021,6 +1042,17 @@ void ClientSession::start_command() {
     cmd_route_.reason = "inside transaction";
   }
 
+  if (tx_buffer_mode_ && !cmd_is_read_ && is_dml_keyword(first_kw) &&
+      (tx_buffer_.size() >= kTxBufferMaxStatements ||
+       tx_buffer_bytes_ + cmd_.sql.size() > kTxBufferMaxBytes)) {
+    const std::string msg =
+        "uvdbproxy transaction buffer limit exceeded (16 MiB / 10000 statements); "
+        "issue ROLLBACK or COMMIT and retry";
+    emit_sql_record(cmd_.sql, "error", 0, 0, 0, msg);
+    write_err(cmd_.seq, 1105, "HY000", msg);
+    finish_command();
+    return;
+  }
   if (cmd_is_read_) {
     if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
       // Only target-database reads are mirrored. SHOW DATABASES, SHOW
@@ -1247,6 +1279,7 @@ void ClientSession::on_write_mysql_done() {
       autocommit_off_ = true;
       tx_buffer_mode_ = true;
       tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
       tx_savepoints_.clear();
     }
     send_result(cmd_.seq, write_primary_);
@@ -1265,6 +1298,7 @@ void ClientSession::on_write_mysql_done() {
         start_tx_buffer_replay("SET autocommit=1 flush");
       } else {
         tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
         send_result(cmd_.seq, write_primary_);
         finish_command();
       }
@@ -1297,6 +1331,10 @@ void ClientSession::on_write_mysql_done() {
            it != tx_savepoints_.rend(); ++it) {
         if (it->first == name) {
           tx_buffer_.resize(it->second);
+          tx_buffer_bytes_ = 0;
+          for (const std::string& buffered_sql : tx_buffer_) {
+            tx_buffer_bytes_ += buffered_sql.size();
+          }
           const std::size_t keep = it->second;
           tx_savepoints_.erase(
               std::remove_if(tx_savepoints_.begin(), tx_savepoints_.end(),
@@ -1331,6 +1369,7 @@ void ClientSession::on_write_mysql_done() {
       emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
                       write_primary_.affected_rows, std::string());
       tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
       tx_savepoints_.clear();
       in_transaction_ = true;
       send_result(cmd_.seq, write_primary_);
@@ -1350,6 +1389,7 @@ void ClientSession::on_write_mysql_done() {
         start_tx_buffer_replay("COMMIT flush");
       } else {
         tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
         send_result(cmd_.seq, write_primary_);
         finish_command();
       }
@@ -1359,6 +1399,7 @@ void ClientSession::on_write_mysql_done() {
       emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
                       write_primary_.affected_rows, std::string());
       tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
       tx_savepoints_.clear();
       if (!autocommit_off_) {
         tx_buffer_mode_ = false;
@@ -1368,11 +1409,36 @@ void ClientSession::on_write_mysql_done() {
       finish_command();
       return;
     }
+    if (is_ddl_keyword(out_kw) &&
+        out_lower.find("temporary") == std::string::npos) {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      if (cmd_route_.dual && !ctx_->wodenbase_failed()) {
+        pending_mirror_sql_.clear();
+        tx_buffer_bytes_ += cmd_.sql.size();
+        tx_buffer_.push_back(cmd_.sql);
+      }
+      tx_savepoints_.clear();
+      if (!autocommit_off_) {
+        tx_buffer_mode_ = false;
+        in_transaction_ = false;
+      }
+      if (!tx_buffer_.empty() && !ctx_->wodenbase_failed()) {
+        start_tx_buffer_replay("DDL flush");
+      } else {
+        tx_buffer_.clear();
+        tx_buffer_bytes_ = 0;
+        send_result(cmd_.seq, write_primary_);
+        finish_command();
+      }
+      return;
+    }
     if (is_dml_keyword(out_kw) && cmd_route_.dual &&
         !ctx_->wodenbase_failed()) {
       std::string buffered =
           pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
       pending_mirror_sql_.clear();
+      tx_buffer_bytes_ += buffered.size();
       tx_buffer_.push_back(std::move(buffered));
       emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
                       write_primary_.affected_rows, std::string());
@@ -1385,6 +1451,7 @@ void ClientSession::on_write_mysql_done() {
                     write_primary_.affected_rows, std::string());
     tx_buffer_mode_ = true;
     tx_buffer_.clear();
+      tx_buffer_bytes_ = 0;
     tx_savepoints_.clear();
     in_transaction_ = true;
     send_result(cmd_.seq, write_primary_);
@@ -1429,6 +1496,7 @@ void ClientSession::on_write_mysql_done() {
 void ClientSession::start_tx_buffer_replay(const std::string& label) {
   std::vector<std::string> batch;
   batch.swap(tx_buffer_);
+  tx_buffer_bytes_ = 0;
   if (batch.empty()) {
     send_result(cmd_.seq, write_primary_);
     finish_command();
