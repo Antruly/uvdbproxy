@@ -1,19 +1,23 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
 #include <web/uvcpp_http_server.h>
 
+#include "auth.h"
 #include "config.h"
+#include "json.h"
 #include "proxy.h"
+#include "session.h"
 
 namespace mdp {
 
-// A tiny local dashboard served from the proxy process. It reads the JSONL
-// log and may open a short-lived Wodenbase connection for the explicit
-// connection test; it never receives a password from the browser.
+// A tiny local dashboard served from the proxy process. All state-changing
+// routes require an admin session; the only unauthenticated endpoints are
+// /healthz, /setup + /api/setup (first run only), and /login + /api/login.
 class Dashboard {
  public:
   explicit Dashboard(ProxyContext* ctx);
@@ -24,9 +28,50 @@ class Dashboard {
 
   bool start(const Config& cfg, std::string* err);
 
+  // Number of live admin sessions. Exposed for tests and status.
+  std::size_t session_count();
+
  private:
+  // --- response helpers ------------------------------------------------
+  void send_json(uvcpp::uvcpp_http_response& resp, int status,
+                 const std::string& body, const std::string& extra_headers);
+  void send_html(uvcpp::uvcpp_http_response& resp, int status,
+                 const std::string& body);
+  void redirect(uvcpp::uvcpp_http_response& resp, const std::string& location);
+  void unauthorized(uvcpp::uvcpp_http_response& resp, bool api);
+
+  // --- auth helpers ----------------------------------------------------
+  std::string cookie_token(uvcpp::uvcpp_http_request& req) const;
+  bool session_ok(uvcpp::uvcpp_http_request& req, std::string* user);
+  // Origin / Host check for state-changing requests. Returns "" when allowed,
+  // otherwise the rejection reason for logging.
+  std::string origin_rejection(uvcpp::uvcpp_http_request& req) const;
+  // Reads and parses the JSON body. Fills *out and returns true, or answers
+  // 400 and returns false.
+  bool parse_body(uvcpp::uvcpp_http_request& req,
+                  uvcpp::uvcpp_http_response& resp, JsonValue* out);
+
+  // --- routes ----------------------------------------------------------
+  void route_index(uvcpp::uvcpp_http_request& req,
+                   uvcpp::uvcpp_http_response& resp);
+  void route_setup_page(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
+  void route_setup(uvcpp::uvcpp_http_request& req,
+                   uvcpp::uvcpp_http_response& resp);
+  void route_login_page(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
+  void route_login(uvcpp::uvcpp_http_request& req,
+                   uvcpp::uvcpp_http_response& resp);
+  void route_logout(uvcpp::uvcpp_http_request& req,
+                    uvcpp::uvcpp_http_response& resp);
+  void route_healthz(uvcpp::uvcpp_http_request& req,
+                     uvcpp::uvcpp_http_response& resp);
   void route_status(uvcpp::uvcpp_http_request& req,
                     uvcpp::uvcpp_http_response& resp);
+  void route_config_get(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
+  void route_config_put(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
   void route_logs(uvcpp::uvcpp_http_request& req,
                   uvcpp::uvcpp_http_response& resp);
   void route_failure(uvcpp::uvcpp_http_request& req,
@@ -41,13 +86,19 @@ class Dashboard {
                            uvcpp::uvcpp_http_response& resp);
   void route_mirror_test(uvcpp::uvcpp_http_request& req,
                          uvcpp::uvcpp_http_response& resp);
-  void route_index(uvcpp::uvcpp_http_request& req,
-                   uvcpp::uvcpp_http_response& resp);
 
+  // --- session store ----------------------------------------------------
+  AuthStore* auth_;
+  Config cfg_;
   ProxyContext* ctx_;
+  SessionStore sessions_;
   uvcpp::uvcpp_http_server* server_ = nullptr;
   std::thread thread_;
   bool started_ = false;
+  // The host the console was reached on, and the configured bind host. Used
+  // by the Host-header check to reject cross-site requests.
+  std::string bound_web_host_;
+  int bound_web_port_ = 0;
 };
 
 }  // namespace mdp

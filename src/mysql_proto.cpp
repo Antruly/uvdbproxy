@@ -196,6 +196,104 @@ int take_packet(const std::string& input, std::size_t* offset,
   return 1;
 }
 
+// --- HandshakeResponse41 --------------------------------------------------
+
+bool parse_handshake_response(const std::string& payload,
+                              HandshakeResponse* out, std::string* err) {
+  *out = HandshakeResponse();
+  Reader r(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  uint32_t caps = 0, max_packet = 0;
+  uint8_t charset = 0;
+  if (!r.u32le(&caps) || !r.u32le(&max_packet) || !r.u8(&charset)) {
+    *err = "short handshake response header";
+    return false;
+  }
+  out->capabilities = caps;
+  out->max_packet_size = max_packet;
+  out->charset = charset;
+  out->ssl_requested = (caps & kClientSsl) != 0;
+
+  // The 23 reserved bytes are part of HandshakeResponse41 whether or not the
+  // client filled them. A client that stopped after the charset (or is
+  // sending the 32-byte SSLRequest header, which is the same 4+4+1+23
+  // layout) leaves nothing after them.
+  if (!r.skip(23)) {
+    *err = "short handshake response reserved block";
+    return false;
+  }
+  if (out->ssl_requested) {
+    // This proxy advertises no SSL capability. An SSLRequest is therefore a
+    // protocol violation from our side; report it without reading further
+    // (the 23-byte reserved block is all an SSLRequest contains).
+    return true;
+  }
+
+  if (!r.nul_string(&out->username)) {
+    *err = "missing username in handshake response";
+    return false;
+  }
+  out->plugin_auth = (caps & kClientPluginAuth) != 0;
+  if (out->plugin_auth) {
+    if (caps & kClientPluginAuthLenencClientData) {
+      out->lenenc_auth = true;
+      uint64_t authlen = 0;
+      if (!r.lenenc_int(&authlen)) {
+        *err = "invalid auth response length";
+        return false;
+      }
+      const uint8_t* p = nullptr;
+      if (authlen > r.remaining() || !r.bytes(&p, authlen)) {
+        *err = "auth response exceeds the packet";
+        return false;
+      }
+      out->auth_response.assign(reinterpret_cast<const char*>(p),
+                                static_cast<std::size_t>(authlen));
+    } else {
+      uint8_t authlen = 0;
+      if (!r.u8(&authlen)) {
+        *err = "missing auth response length";
+        return false;
+      }
+      const uint8_t* p = nullptr;
+      if (!r.bytes(&p, authlen)) {
+        *err = "auth response exceeds the packet";
+        return false;
+      }
+      out->auth_response.assign(reinterpret_cast<const char*>(p),
+                                static_cast<std::size_t>(authlen));
+    }
+  } else if ((caps & kClientSecureConnection) && !r.eof()) {
+    // Old clients: 8-byte NUL-terminated scramble buffer.
+    uint8_t authlen = 0;
+    if (!r.u8(&authlen)) {
+      *err = "missing legacy auth length";
+      return false;
+    }
+    const uint8_t* p = nullptr;
+    if (!r.bytes(&p, authlen)) {
+      *err = "legacy auth response exceeds the packet";
+      return false;
+    }
+    out->auth_response.assign(reinterpret_cast<const char*>(p),
+                              static_cast<std::size_t>(authlen));
+  }
+
+  if ((caps & kClientConnectWithDb) && !r.eof()) {
+    if (!r.nul_string(&out->database)) {
+      *err = "missing database terminator";
+      return false;
+    }
+  }
+  if (out->plugin_auth && !r.eof()) {
+    // Trailing plugin name. Absent fields are fine; a truncated one is not.
+    if (!r.nul_string(&out->plugin_name)) {
+      *err = "missing plugin name terminator";
+      return false;
+    }
+  }
+  return true;
+}
+
 // --- server-side builders -------------------------------------------------
 
 void build_handshake_v10(PacketOut* out, uint32_t connection_id,
@@ -214,7 +312,10 @@ void build_handshake_v10(PacketOut* out, uint32_t connection_id,
   out->u8(charset);
   out->u16le(kServerStatusAutocommit);
   out->u16le(static_cast<uint16_t>((capabilities >> 16) & 0xffff));
-  out->u8(21);  // auth plugin data length: 8 + 12 + NUL
+  // auth-plugin-data length counts the 20 scramble bytes plus the NUL
+  // terminator. MySQL clients size the scramble from this byte; 21 is what a
+  // real server sends and what makes the client hash all 20 bytes.
+  out->u8(21);
   out->bytes(std::string(10, '\0').data(), 10);  // reserved
   std::string s2 = scramble.substr(8);
   s2.resize(12, '\0');

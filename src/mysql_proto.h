@@ -210,6 +210,32 @@ bool frame_packet(uint8_t seq, const PacketOut& out, std::string* dst,
 int take_packet(const std::string& input, std::size_t* offset,
                 std::string* payload, uint8_t* seq);
 
+// --- client handshake response (HandshakeResponse41) ----------------------
+
+// The parts of a client handshake response this proxy uses. `auth_response`
+// is the raw bytes for the advertised mysql_native_password plugin (20 bytes
+// for a real password, 0 for an empty one). SSL-requested responses are
+// recognized so the connection can be refused cleanly instead of being parsed
+// as if it carried credentials.
+struct HandshakeResponse {
+  uint32_t capabilities = 0;
+  uint32_t max_packet_size = 0;
+  uint8_t charset = 0;
+  std::string username;
+  std::string auth_response;
+  std::string database;  // present only with CONNECT_WITH_DB
+  std::string plugin_name;
+  bool ssl_requested = false;
+  bool plugin_auth = false;
+  bool lenenc_auth = false;
+};
+
+// Parses a HandshakeResponse41 payload. Returns false with *err describing the
+// malformed field (never echoing payload bytes). Bounds-checked throughout:
+// a truncated or hostile packet cannot read past the buffer.
+bool parse_handshake_response(const std::string& payload,
+                              HandshakeResponse* out, std::string* err);
+
 // --- server-side packet builders (payload only) ---------------------------
 
 void build_handshake_v10(PacketOut* out, uint32_t connection_id,

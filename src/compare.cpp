@@ -1,5 +1,7 @@
 #include "compare.h"
 
+#include "crypto.h"  // base64_encode (also used by auth)
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -465,7 +467,7 @@ ClassifiedStatement classify_sql(const std::string& sql) {
       kw == "SET" || kw == "USE") {
     // SET/USE change session state; they follow the write rule when they are
     // routed through COM_QUERY (the proxy intercepts USE/COM_INIT_DB). BEGIN
-    // and START TRANSACTION are not mirrored: Wodenbase has no durable
+    // and START TRANSACTION are not mirrored: 从库 has no durable
     // transaction state to compare, and mirroring them would split the
     // authority's transaction across two servers.
     out.kind = StatementKind::kPrimaryOnly;
@@ -500,7 +502,7 @@ ClassifiedStatement classify_sql(const std::string& sql) {
     out.kind = StatementKind::kWrite;
     return out;
   }
-  // Unknown leading keyword: MySQL gets it, Wodenbase does not. Commands such
+  // Unknown leading keyword: MySQL gets it, 从库 does not. Commands such
   // as PREPARE/EXECUTE/DEALLOCATE and KILL land here by design.
   out.kind = StatementKind::kPrimaryOnly;
   out.note = "unrecognized statement kind";
@@ -549,11 +551,11 @@ StatementRoute route_statement(const std::string& sql,
         what_index < tokens.size() && tokens[what_index].keyword == "TABLES";
     const std::string& what =
         what_index < tokens.size() ? tokens[what_index].keyword : std::string();
-    // Wodenbase extends SHOW FULL ... result sets with extra metadata columns
+    // 从库 extends SHOW FULL ... result sets with extra metadata columns
     // (TABLE_ROWS/DATA_LENGTH/...); comparing that shape against MySQL would
     // latch on a column_count mismatch even when every table name is equal.
     // SHOW COLUMNS/FIELDS also report result-column metadata types that differ
-    // between MySQL and Wodenbase even when every displayed row is identical.
+    // between MySQL and 从库 even when every displayed row is identical.
     // These metadata views stay on MySQL.
     if ((full && what == "TABLES") || what == "COLUMNS" || what == "FIELDS" ||
         (what == "TABLE" && what_index + 1 < tokens.size() &&
@@ -897,7 +899,7 @@ ComparisonResult compare_results(const QueryResult& primary,
     const ColumnDef& a = primary.columns[i];
     const ColumnDef& b = mirror.columns[i];
     // Column flags (NOT_NULL / UNSIGNED / AUTO_INCREMENT ...) are schema
-    // metadata. Wodenbase can report different flags while returning exactly
+    // metadata. 从库 can report different flags while returning exactly
     // the same values; that is not a data mismatch and must not latch the
     // proxy. Names and wire types remain hard metadata checks.
     if (a.name != b.name || a.type != b.type) {
@@ -974,7 +976,7 @@ ComparisonResult compare_results(const QueryResult& primary,
     // A pure permutation means every row is present with the same values;
     // only the sequence differs. That happens when an ORDER BY key has ties
     // (for example ORDER BY sort with several equal/empty sort values): SQL
-    // leaves the order inside a tie group unspecified, and MySQL/Wodenbase
+    // leaves the order inside a tie group unspecified, and MySQL/从库
     // may legitimately choose different tie orders. Do not report this as a
     // cell/data mismatch. It is still logged as row_order so a real ordering
     // regression can be inspected.
@@ -1051,39 +1053,6 @@ std::string type_name(uint8_t type) {
 }
 
 // --- JSON -----------------------------------------------------------------
-
-std::string base64_encode(const std::string& in) {
-  static const char* tbl =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((in.size() + 2) / 3) * 4);
-  std::size_t i = 0;
-  while (i + 3 <= in.size()) {
-    uint32_t v = (static_cast<unsigned char>(in[i]) << 16) |
-                 (static_cast<unsigned char>(in[i + 1]) << 8) |
-                 (static_cast<unsigned char>(in[i + 2]));
-    out.push_back(tbl[(v >> 18) & 0x3F]);
-    out.push_back(tbl[(v >> 12) & 0x3F]);
-    out.push_back(tbl[(v >> 6) & 0x3F]);
-    out.push_back(tbl[v & 0x3F]);
-    i += 3;
-  }
-  const std::size_t rem = in.size() - i;
-  if (rem == 1) {
-    uint32_t v = static_cast<unsigned char>(in[i]) << 16;
-    out.push_back(tbl[(v >> 18) & 0x3F]);
-    out.push_back(tbl[(v >> 12) & 0x3F]);
-    out.append("==");
-  } else if (rem == 2) {
-    uint32_t v = (static_cast<unsigned char>(in[i]) << 16) |
-                 (static_cast<unsigned char>(in[i + 1]) << 8);
-    out.push_back(tbl[(v >> 18) & 0x3F]);
-    out.push_back(tbl[(v >> 12) & 0x3F]);
-    out.push_back(tbl[(v >> 6) & 0x3F]);
-    out.push_back('=');
-  }
-  return out;
-}
 
 std::string json_quote(const std::string& s) {
   std::string out;

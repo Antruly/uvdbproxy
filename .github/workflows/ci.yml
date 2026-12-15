@@ -57,9 +57,16 @@ jobs:
           docker exec uvdbproxy-mysql mysql -uroot -proot -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test"
 
-      - name: 测试
+      - name: 单元与本地集成测试
         run: |
           ctest --test-dir build --output-on-failure
+
+      - name: 代理链路测试（主库 + 同实例从库）
+        run: |
+          TMPDIR=/tmp python3 tests/integration_test.py \
+            --binary build/uvdbproxy \
+            --mysql-port 3306 --mysql-user root --mysql-password root \
+            --mysql-db uvdbproxy_test
 
       - name: 失败日志
         if: failure()

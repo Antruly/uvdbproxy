@@ -10,7 +10,7 @@
 namespace mdp {
 
 // The persistent FAILED latch. It lives in PROXY_STATE_FILE so a restart does
-// not silently re-enable a Wodenbase that is known to be out of sync. Only an
+// not silently re-enable a 从库 that is known to be out of sync. Only an
 // explicit PROXY_RESET_FAILURE=1 at startup (or deleting the file) clears it;
 // nothing at runtime un-fails it.
 class FailureState {
