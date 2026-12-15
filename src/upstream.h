@@ -58,6 +58,9 @@ class UpstreamConnection {
   // the body (connection must have been opened with multi_statements=true).
   QueryResult run_batch(const std::vector<std::string>& statements,
                         const std::string& db, CancelToken* cancel);
+  // Prepares sql on the current connection only to obtain result-set column
+  // metadata; the statement is closed immediately and never executed.
+  QueryResult prepare_metadata(const std::string& sql, const std::string& db);
   // Runs `sql` on a separate connection with autocommit off and rolls back.
   // Used only to test that a cancellation path works; not used by the proxy.
   QueryResult run_query_isolated(const std::string& sql,

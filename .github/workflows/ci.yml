@@ -15,6 +15,14 @@ jobs:
     name: build + tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mysql: "8.0"
+            server_args: ""
+          - mysql: "8.4"
+            server_args: "--mysql-native-password=ON"
     env:
       MARIADB_PLUGIN_DIR: /usr/lib/x86_64-linux-gnu/libmariadb3/plugin
       UVCPP_ROOT: /opt/uvcpp
@@ -48,33 +56,33 @@ jobs:
 
       - name: 起 MySQL 测试库
         run: |
-          docker run -d --name uvdbproxy-mysql \
+          docker run -d --name uvdbproxy-mysql-${{ strategy.job-index }} \
             -e MYSQL_ROOT_PASSWORD=uvdb-test-pass-123 \
             -e MYSQL_ROOT_HOST=% \
             -e MYSQL_DATABASE=uvdbproxy_test \
             -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
-            -p 3306:3306 mysql:8.0 --character-set-server=utf8mb4
+            -p 3306:3306 mysql:${{ matrix.mysql }} --character-set-server=utf8mb4 ${{ matrix.server_args }}
           for i in $(seq 1 60); do
-            docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
+            docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
           done
-          docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e \
+          docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -uroot -puvdb-test-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
              CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"
 
       - name: 起 MySQL 从库测试实例
         run: |
-          docker run -d --name uvdbproxy-replica \
+          docker run -d --name uvdbproxy-replica-${{ strategy.job-index }} \
             -e MYSQL_ROOT_PASSWORD=uvdb-replica-pass-123 \
             -e MYSQL_ROOT_HOST=% \
             -e MYSQL_DATABASE=uvdbproxy_test \
-            -p 3307:3306 mysql:8.0 --character-set-server=utf8mb4
+            -p 3307:3306 mysql:${{ matrix.mysql }} --character-set-server=utf8mb4 ${{ matrix.server_args }}
           for i in $(seq 1 60); do
-            docker exec uvdbproxy-replica mysql -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
+            docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
           done
-          docker exec uvdbproxy-replica mysql -uroot -puvdb-replica-pass-123 -e \
+          docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -uroot -puvdb-replica-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
              CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"
@@ -95,6 +103,6 @@ jobs:
       - name: 失败日志
         if: failure()
         run: |
-          docker logs uvdbproxy-mysql 2>&1 | tail -80 || true
-          docker logs uvdbproxy-replica 2>&1 | tail -80 || true
+          docker logs uvdbproxy-mysql-${{ strategy.job-index }} 2>&1 | tail -80 || true
+          docker logs uvdbproxy-replica-${{ strategy.job-index }} 2>&1 | tail -80 || true
           find . -maxdepth 2 -name '*.log' -print -exec tail -80 {} \;

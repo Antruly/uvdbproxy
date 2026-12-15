@@ -273,6 +273,48 @@ QueryResult UpstreamConnection::run_query(const std::string& sql,
   return out;
 }
 
+QueryResult UpstreamConnection::prepare_metadata(const std::string& sql,
+                                                  const std::string& db) {
+  QueryResult out;
+  if (mysql_ == nullptr) {
+    out.set_error(2006, "HY000", "not connected");
+    return out;
+  }
+  if (db != current_db_) {
+    std::string err;
+    if (!select_db(db, &err)) {
+      out.set_error(1049, "42000", err);
+      return out;
+    }
+  }
+  MYSQL_STMT* st = mysql_stmt_init(mysql_);
+  if (st == nullptr) {
+    out.set_error(2008, "HY000", "mysql_stmt_init failed");
+    return out;
+  }
+  if (mysql_stmt_prepare(st, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    const int code = mysql_stmt_errno(st);
+    out.set_error(static_cast<uint16_t>(code),
+                  mysql_stmt_sqlstate(st) ? mysql_stmt_sqlstate(st) : "HY000",
+                  mysql_stmt_error(st) ? mysql_stmt_error(st) : "prepare failed");
+    mysql_stmt_close(st);
+    return out;
+  }
+  MYSQL_RES* meta = mysql_stmt_result_metadata(st);
+  if (meta != nullptr) {
+    const unsigned int nf = mysql_num_fields(meta);
+    MYSQL_FIELD* fields = mysql_fetch_fields(meta);
+    out.columns.reserve(nf);
+    for (unsigned int i = 0; i < nf; ++i) {
+      out.columns.push_back(field_to_column(fields[i]));
+    }
+    mysql_free_result(meta);
+  }
+  mysql_stmt_close(st);
+  out.ok = true;
+  return out;
+}
+
 QueryResult UpstreamConnection::run_batch(
     const std::vector<std::string>& statements, const std::string& db,
     CancelToken* cancel) {

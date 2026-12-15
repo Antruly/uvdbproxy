@@ -158,6 +158,10 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           it->result.set_error(2003, "HY000", it->connect_error);
           return;
         }
+        if (it->prepare_only) {
+          it->result = it->conn->prepare_metadata(it->sql, it->db);
+          return;
+        }
         if (it->outbox != nullptr && !it->outbox_sqls.empty() &&
             !it->outbox_tx_id.empty()) {
           std::string oerr;
@@ -948,7 +952,13 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
       st.long_set.assign(params, false);
       const uint32_t id = next_stmt_id_++;
       prepared_[id] = st;
-      send_prepare_ok(answer_seq, id, params);
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kPrepare;
+      q.sql = payload;
+      q.seq = answer_seq;
+      q.stmt_id = id;
+      q.num_params = params;
+      enqueue(q);
       return;
     }
     case kComStmtExecute: {
@@ -1127,6 +1137,12 @@ void ClientSession::start_command() {
       cmd_is_read_ = false;
       start_mysql("USE `" + cmd_.sql + "`");
       return;
+    case QueuedCommand::Kind::kPrepare:
+      cmd_class_.kind = StatementKind::kPrimaryOnly;
+      cmd_class_.first_keyword = "PREPARE";
+      cmd_is_read_ = false;
+      start_mysql_prepare(cmd_.sql, cmd_.stmt_id, cmd_.num_params);
+      return;
     case QueuedCommand::Kind::kQuery:
       break;
   }
@@ -1237,6 +1253,28 @@ void ClientSession::start_mysql(const std::string& sql) {
   enqueue_work(ctx_->loop(), item);
 }
 
+void ClientSession::start_mysql_prepare(const std::string& sql,
+                                        uint32_t stmt_id,
+                                        uint16_t num_params) {
+  WorkItem* item = new WorkItem();
+  item->op = WorkItem::Op::kQuery;
+  item->mirror = false;
+  item->prepare_only = true;
+  item->prepare_stmt_id = stmt_id;
+  item->prepare_params = num_params;
+  if (primary_.conn) item->conn = std::move(primary_.conn);
+  item->backend = primary_.backend;
+  item->config = ctx_->cfg();
+  item->sql = sql;
+  item->db = current_db_;
+  item->session = this;
+  item->alive = alive_;
+  item->token = ++token_seq_;
+  waiting_mysql_ = true;
+  mysql_token_ = item->token;
+  enqueue_work(ctx_->loop(), item);
+}
+
 void ClientSession::finish_command() {
   if (!in_command_) return;  // already finished; do not run the next command twice
   in_command_ = false;
@@ -1259,6 +1297,7 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   const bool connect_failed = item->connect_failed;
   const uint64_t token = item->token;
   const bool was_init_db = cmd_.kind == QueuedCommand::Kind::kInitDb;
+  const bool was_prepare = item->prepare_only;
   pending_mirror_sql_ = item->mirror_sql;
   completed_outbox_tx_id_ = item->outbox_tx_id;
   delete item;
@@ -1277,6 +1316,20 @@ void ClientSession::on_mysql_done(WorkItem* item) {
 
   if (connect_failed && result.ok) {
     result.set_error(2003, "HY000", "MySQL is not connected");
+  }
+
+  if (was_prepare) {
+    if (!result.ok) {
+      prepared_.erase(cmd_.stmt_id);
+      emit_sql_record(cmd_.sql, "error", elapsed, 0, 0,
+                      query_error_text(result, "error"));
+      write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
+                result.sqlstate, result.error_message);
+    } else {
+      send_prepare_ok(cmd_.seq, cmd_.stmt_id, cmd_.num_params, result.columns);
+    }
+    finish_command();
+    return;
   }
 
   if (was_init_db) {
@@ -2182,13 +2235,14 @@ void ClientSession::write_next() {
 }
 
 void ClientSession::send_prepare_ok(uint8_t seq, uint32_t stmt_id,
-                                    uint16_t num_params) {
+                                    uint16_t num_params,
+                                    const std::vector<ColumnDef>& columns) {
   std::string out;
   uint8_t s = seq;
   PacketOut pkt;
   pkt.u8(0x00);
   pkt.u32le(stmt_id);
-  pkt.u16le(0);  // num_columns: emulated execute sends metadata with rows
+  pkt.u16le(static_cast<uint16_t>(columns.size()));
   pkt.u16le(num_params);
   pkt.u8(0);
   pkt.u16le(0);
@@ -2202,6 +2256,14 @@ void ClientSession::send_prepare_ok(uint8_t seq, uint32_t stmt_id,
       c.charset = 63;  // binary
       c.length = 0;
       build_column_def(&pkt, c);
+      frame_packet(s++, pkt, &out, nullptr);
+    }
+    build_eof(&pkt, 0, kServerStatusAutocommit);
+    frame_packet(s++, pkt, &out, nullptr);
+  }
+  if (!columns.empty()) {
+    for (const ColumnDef& col : columns) {
+      build_column_def(&pkt, col);
       frame_packet(s++, pkt, &out, nullptr);
     }
     build_eof(&pkt, 0, kServerStatusAutocommit);

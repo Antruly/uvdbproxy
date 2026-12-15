@@ -186,6 +186,9 @@ class WorkItem {
   std::vector<std::string> outbox_sqls;
   bool outbox_ddl = false;
   bool multi_statements = false;
+  bool prepare_only = false;
+  uint32_t prepare_stmt_id = 0;
+  uint16_t prepare_params = 0;
 
   // Session dispatch.
   ClientSession* session = nullptr;
@@ -200,12 +203,14 @@ class WorkItem {
 };
 
 struct QueuedCommand {
-  enum class Kind { kQuery, kInitDb, kPing, kQuit } kind = Kind::kQuery;
+  enum class Kind { kQuery, kPrepare, kInitDb, kPing, kQuit } kind = Kind::kQuery;
   std::string sql;
   uint8_t seq = 1;  // first response sequence byte (request seq + 1)
   bool multi = false;       // part of a COM_QUERY batch
   bool multi_more = false;  // another result set follows this one
   bool binary_result = false;  // COM_STMT_EXECUTE response uses binary rows
+  uint32_t stmt_id = 0;
+  uint16_t num_params = 0;
 };
 
 struct PreparedStmt {
@@ -313,7 +318,10 @@ class ClientSession {
   void send_bytes(const std::string& bytes);
   void write_next();
   void write_frame(uint8_t seq, PacketOut& pkt);
-  void send_prepare_ok(uint8_t seq, uint32_t stmt_id, uint16_t num_params);
+  void send_prepare_ok(uint8_t seq, uint32_t stmt_id, uint16_t num_params,
+                       const std::vector<ColumnDef>& columns);
+  void start_mysql_prepare(const std::string& sql, uint32_t stmt_id,
+                           uint16_t num_params);
   void write_ok(uint8_t seq, const QueryResult& source);
   void write_err(uint8_t seq, uint16_t code, const std::string& state,
                  const std::string& message);

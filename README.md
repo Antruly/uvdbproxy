@@ -131,7 +131,8 @@ MySQL 代理：127.0.0.1:3307
 - 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
 - 显式事务、`SAVEPOINT`/`ROLLBACK TO`、`SET autocommit=0` 均已支持（代理内存缓冲，COMMIT 时按顺序重放；事务内读只走主库）。
 - 预处理语句（COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA）提供兼容模式支持：
-  代理把参数代入 SQL 走主库，并以二进制结果协议返回；PREPARE 阶段暂不返回结果集列元数据（部分客户端可能要求）。
+  代理把参数代入 SQL 走主库，并以二进制结果协议返回；SELECT 的 PREPARE 响应通过主库
+  `mysql_stmt_prepare` 取得列元数据。
 - 已弃用/拒绝/与代理无关的命令（COM_FIELD_LIST、COM_PROCESS_INFO/KILL、COM_REFRESH、
   COM_CREATE_DB/DROP_DB、COM_DEBUG、COM_SHUTDOWN、COM_SLEEP、COM_CONNECT/TIME/DELAYED_INSERT 等）统一返回 ERR。
 - 失败恢复：`POST /api/replica/recompare` 重新比对表、`POST /api/replica/resync` 从主库重建从库表（只写从库，需 `confirm=true`，主库只读），完成后 `POST /api/resume` 恢复镜像。

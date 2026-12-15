@@ -17,6 +17,8 @@
   - 临时表（单连接内）
 - 预处理语句（libmysqlclient C 客户端实测）：
   - `COM_STMT_PREPARE` / `EXECUTE` / `CLOSE`
+  - SELECT 预处理响应返回列元数据（libmysqlclient `mysql_stmt_result_metadata` 读到 2 列）；
+    DML 语句没有结果集，`meta=null` 属正常
   - 整型、字符串、NULL、DOUBLE、DECIMAL、DATETIME、DATE、VARBINARY 参数的二进制结果读取
   - 参数化 INSERT / SELECT 正确同步到 Wodenbase
 - 上游 TLS：`PROXY_PRIMARY_TLS=required` 连接 MySQL 8 实测 `Ssl_cipher=TLS_AES_256_GCM_SHA384`。
@@ -26,12 +28,12 @@
 
 ## 已知边界（尚未覆盖）
 
-- COM_STMT_PREPARE 的响应 `num_columns=0`（不返回结果集列元数据）；部分 JDBC/ORM 驱动可能要求；
-  `COM_STMT_FETCH`/服务端游标不支持，预处理语句的 `COM_STMT_EXECUTE` 走文本 SQL 代入而非主库
-  原生 prepared statement，非幂等表达式在从库重放时可能与主库不同。
+- `COM_STMT_FETCH`/服务端游标不支持，预处理语句的 `COM_STMT_EXECUTE` 走文本 SQL 代入而非主库
+  原生 prepared statement，非幂等表达式在从库重放时可能与主库不同；PREPARE 元数据依赖主库
+  `mysql_stmt_prepare`，会额外占用一次主库往返。
 - `LOAD DATA`、`SELECT ... INTO OUTFILE`、存储过程多结果集/游标、XA、LOCK/UNLOCK 等未完整验证。
 - 事务内 DDL 失败路径、outbox prepared 崩溃窗口、从库重放成功后/标记 applied 前崩溃需人工恢复。
-- MySQL 8.4、MySQL 5.7、MariaDB 未验证；Wodenbase 仍为实验性。
+- MySQL 兼容范围明确为 **8.0 / 8.4**（不做 5.7 兼容与测试）；MariaDB 未验证；Wodenbase 仍为实验性。
 - 上游 TLS 只加密，不校验证书链/主机名。
 - 大表 recompare/resync 仍整表读入内存；没有长稳/压测。
 - Wodenbase 矩阵脚本仍是本机验证，不在 GitHub Actions 中自动运行。
