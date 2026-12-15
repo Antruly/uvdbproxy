@@ -52,7 +52,7 @@ jobs:
             -e MYSQL_ROOT_PASSWORD=uvdb-test-pass-123 \
             -e MYSQL_DATABASE=uvdbproxy_test \
             -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
-            -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
+            -p 3306:3306 mysql:8.0 --character-set-server=utf8mb4
           for i in $(seq 1 60); do
             docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
@@ -65,7 +65,7 @@ jobs:
           docker run -d --name uvdbproxy-replica \
             -e MYSQL_ROOT_PASSWORD=uvdb-replica-pass-123 \
             -e MYSQL_DATABASE=uvdbproxy_test \
-            -p 3307:3306 mysql:8.4 --character-set-server=utf8mb4
+            -p 3307:3306 mysql:8.0 --character-set-server=utf8mb4
           for i in $(seq 1 60); do
             docker exec uvdbproxy-replica mysql -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
