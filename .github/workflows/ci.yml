@@ -22,7 +22,7 @@ jobs:
           - mysql: "8.0"
             server_args: ""
           - mysql: "8.4"
-            server_args: "--mysql-native-password=ON"
+            server_args: ""
     env:
       MARIADB_PLUGIN_DIR: /usr/lib/x86_64-linux-gnu/libmariadb3/plugin
       UVCPP_ROOT: /opt/uvcpp
@@ -68,7 +68,7 @@ jobs:
           done
           docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -uroot -puvdb-test-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
-             CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
+             CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"
 
       - name: 起 MySQL 从库测试实例
@@ -84,7 +84,7 @@ jobs:
           done
           docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -uroot -puvdb-replica-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
-             CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
+             CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"
 
       - name: 单元与本地集成测试

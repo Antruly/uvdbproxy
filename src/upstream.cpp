@@ -23,6 +23,11 @@ void apply_connection_options(MYSQL* m, const Config& cfg,
   mysql_options(m, MYSQL_OPT_READ_TIMEOUT, &rt);
   mysql_options(m, MYSQL_OPT_WRITE_TIMEOUT, &wt);
   mysql_options(m, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+  // MySQL 8 defaults to caching_sha2_password. Allow libmysqlclient to fetch
+  // the server RSA key for the full-auth exchange when downstream TLS is not
+  // negotiated (covers MySQL 8.4 where mysql_native_password is disabled).
+  bool get_server_public_key = true;
+  mysql_options(m, MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &get_server_public_key);
 #if defined(MYSQL_OPT_SSL_MODE)
   unsigned int ssl_mode =
       b.tls_required ? SSL_MODE_REQUIRED : SSL_MODE_DISABLED;

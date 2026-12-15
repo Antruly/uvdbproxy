@@ -34,7 +34,7 @@
 - `LOAD DATA`、`SELECT ... INTO OUTFILE`、存储过程多结果集/游标、XA、LOCK/UNLOCK 等未完整验证。
 - 事务内 DDL 失败路径、outbox prepared 崩溃窗口、从库重放成功后/标记 applied 前崩溃需人工恢复。
 - MySQL 兼容范围明确为 **8.0 / 8.4**（不做 5.7 兼容与测试）；MariaDB 未验证；Wodenbase 仍为实验性。
-- 上游 TLS 只加密，不校验证书链/主机名。
+- 上游 TLS 只加密，不校验证书链/主机名；未启用 TLS 时允许 libmysqlclient 获取服务端 RSA 公钥以兼容 caching_sha2_password（MySQL 8/8.4 默认认证）。
 - 大表 recompare/resync 仍整表读入内存；没有长稳/压测。
 - Wodenbase 矩阵脚本仍是本机验证，不在 GitHub Actions 中自动运行。
 
