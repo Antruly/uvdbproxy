@@ -11,6 +11,7 @@
 #include "compare.h"
 #include "crypto.h"
 #include "fsutil.h"
+#include "replica_ops.h"
 #include "upstream.h"
 
 namespace mdp {
@@ -433,6 +434,18 @@ details.raw pre{max-height:300px;margin-top:7px}
     <button id="cfgReload">重新读取</button>
     <span id="cfgMsg" class="muted"></span>
   </div>
+</section>
+<section>
+  <div class="sec-head"><h2>从库数据比对与重新同步</h2><span class="muted" id="replicaMsg"></span></div>
+  <div class="callout">主库始终只读。重新同步会用主库的表结构和数据覆盖从库选中的表（从库侧 DROP + CREATE + INSERT），需要确认。</div>
+  <div class="filters">
+    <select id="replicaTable"><option value="">加载表中…</option></select>
+    <button id="replicaRefreshTables">刷新表</button>
+    <button id="replicaCompare" class="primary">比对从库</button>
+    <button id="replicaResync" class="danger">重新同步从库</button>
+    <button id="replicaResyncAll" class="danger">重新同步全部表</button>
+  </div>
+  <pre id="replicaResult" class="muted" style="margin-top:10px"></pre>
 </section>
 </div>
 
@@ -1037,7 +1050,7 @@ function switchTab(name) {
   views.forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   if (name === 'data') loadData();
   else if (name === 'analysis') loadAnalysis();
-  else if (name === 'settings') loadConfig();
+  else if (name === 'settings') { loadConfig(); loadReplicaTables(); }
 }
 tabs.forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
 
@@ -1195,6 +1208,107 @@ async function loadConfig() {
   }
 }
 $('cfgReload').onclick = loadConfig;
+
+let replicaBusy = false;
+function setReplicaBusy(busy) {
+  replicaBusy = busy;
+  for (const id of ['replicaRefreshTables', 'replicaCompare', 'replicaResync', 'replicaResyncAll']) {
+    if ($(id)) $(id).disabled = busy;
+  }
+}
+async function replicaRequest(path, opts) {
+  const r = await fetch(path, Object.assign({cache:'no-store'}, opts || {}));
+  if (r.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = {ok:false, error:'HTTP ' + r.status}; }
+  return {status: r.status, data};
+}
+function renderCompareResult(data) {
+  const tables = (data && data.tables) || [];
+  if (!tables.length) return '没有可比对的表';
+  return tables.map(t => {
+    const flag = t.error ? ('错误: ' + t.error) : (t.equal ? '一致' : '不一致');
+    const rows = `主库 ${t.primary_rows} 行 / 从库 ${t.replica_rows} 行`;
+    const cs = t.checksum_available
+      ? `checksum ${t.primary_checksum} / ${t.replica_checksum}`
+      : (t.checksum_note || 'checksum 不可用');
+    return `${t.table}: ${flag} · ${rows} · ${cs}${t.replica_exists === false ? ' · 从库表不存在' : ''}`;
+  }).join('\n');
+}
+function renderResyncResult(data) {
+  const tables = (data && data.tables) || [];
+  if (!tables.length) return data && data.error ? String(data.error) : '没有可重新同步的表';
+  return tables.map(t => {
+    let line = `${t.table}: ${t.ok ? '成功' : '失败'} · 已复制 ${t.rows_copied} 行`;
+    if (t.error) line += ' · ' + t.error;
+    if (t.compare) line += '\n  ' + renderCompareResult({tables: [t.compare]});
+    return line;
+  }).join('\n');
+}
+async function loadReplicaTables() {
+  try {
+    const r = await replicaRequest('/api/replica/tables', {method:'GET'});
+    const sel = $('replicaTable');
+    const prev = sel.value;
+    if (!r.data || !r.data.ok) {
+      sel.innerHTML = '<option value="">无法读取表列表</option>';
+      $('replicaMsg').textContent = (r.data && r.data.error) || ('HTTP ' + r.status);
+      return;
+    }
+    const tables = r.data.tables || [];
+    sel.innerHTML = tables.length
+      ? tables.map(t => `<option value="${esc(t.name)}">${esc(t.name)}${t.replica ? '' : '（从库缺失）'}</option>`).join('')
+      : '<option value="">（target_db 没有表）</option>';
+    if (prev && tables.some(t => t.name === prev)) sel.value = prev;
+    $('replicaMsg').textContent = `共 ${tables.length} 个表`;
+  } catch (e) {
+    if (String(e.message) === 'unauthorized') return;
+    $('replicaMsg').textContent = '加载表失败：' + e.message;
+  }
+}
+$('replicaRefreshTables').onclick = loadReplicaTables;
+$('replicaCompare').onclick = async () => {
+  if (replicaBusy) return;
+  setReplicaBusy(true);
+  $('replicaMsg').textContent = '正在比对从库…';
+  $('replicaResult').textContent = '';
+  try {
+    const r = await replicaRequest('/api/replica/recompare', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({})
+    });
+    $('replicaMsg').textContent = r.data.ok ? '比对完成' : ('比对失败：' + (r.data.error || ''));
+    $('replicaResult').textContent = r.data.ok ? renderCompareResult(r.data) : JSON.stringify(r.data, null, 2);
+  } catch (e) {
+    if (String(e.message) === 'unauthorized') return;
+    $('replicaMsg').textContent = '比对请求失败：' + e.message;
+  } finally { setReplicaBusy(false); }
+};
+async function resyncReplica(body, label) {
+  if (replicaBusy) return;
+  if (!confirm(`确认${label}？\n将从主库读取表结构并覆盖从库数据，从库上的对应表会被 DROP 后重建。`)) return;
+  setReplicaBusy(true);
+  $('replicaMsg').textContent = '正在重新同步从库…';
+  $('replicaResult').textContent = '';
+  try {
+    const r = await replicaRequest('/api/replica/resync', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
+    });
+    $('replicaMsg').textContent = r.data.ok ? '重新同步完成' : ('重新同步失败：' + (r.data.error || ''));
+    $('replicaResult').textContent = r.data.tables ? renderResyncResult(r.data) : JSON.stringify(r.data, null, 2);
+    loadReplicaTables();
+  } catch (e) {
+    if (String(e.message) === 'unauthorized') return;
+    $('replicaMsg').textContent = '重新同步请求失败：' + e.message;
+  } finally { setReplicaBusy(false); }
+}
+$('replicaResync').onclick = () => {
+  const table = $('replicaTable').value;
+  if (!table) { $('replicaMsg').textContent = '请先选择表'; return; }
+  resyncReplica({table: table, confirm: true}, `重新同步表 ${table}`);
+};
+$('replicaResyncAll').onclick = () => {
+  resyncReplica({all: true, confirm: true}, '重新同步全部表');
+};
 $('cfgSave').onclick = async () => {
   if (!cfgData) return;
   const fields = {};
@@ -1533,6 +1647,28 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
                                        uvcpp::uvcpp_tcp_client*) {
     if (!post_guard(req, resp)) return;
     route_mirror_test(req, resp);
+  });
+  server_->get("/api/replica/tables", [this](
+                                         uvcpp::uvcpp_http_request& req,
+                                         uvcpp::uvcpp_http_response& resp,
+                                         uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_replica_tables(req, resp);
+  });
+  server_->post("/api/replica/recompare", [this, post_guard](
+                                             uvcpp::uvcpp_http_request& req,
+                                             uvcpp::uvcpp_http_response& resp,
+                                             uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_recompare(req, resp);
+  });
+  server_->post("/api/replica/resync", [this, post_guard](
+                                          uvcpp::uvcpp_http_request& req,
+                                          uvcpp::uvcpp_http_response& resp,
+                                          uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_resync(req, resp);
   });
 
   // Unknown routes: API callers get 401 when unauthenticated (so the console
@@ -2186,6 +2322,99 @@ void Dashboard::route_mirror_test(uvcpp::uvcpp_http_request&,
     return;
   }
   send_json(resp, 200, "{\"ok\":true,\"message\":\"从库 连接正常\"}", "");
+}
+
+void Dashboard::route_replica_tables(uvcpp::uvcpp_http_request&,
+                                     uvcpp::uvcpp_http_response& resp) {
+  std::string body;
+  const int status = replica_handle_tables(ctx_->cfg(), &body);
+  send_json(resp, status, body, "");
+}
+
+void Dashboard::route_replica_recompare(uvcpp::uvcpp_http_request& req,
+                                        uvcpp::uvcpp_http_response& resp) {
+  // The body is optional: an empty body compares every table in target_db.
+  std::string table;
+  const std::string raw = req.body.to_string();
+  if (!raw.empty()) {
+    JsonValue body;
+    std::string err;
+    if (!json_parse(raw, &body, &err) || !body.is_object()) {
+      send_json(resp, 400, "{\"ok\":false,\"error\":\"请求格式无效\"}", "");
+      return;
+    }
+    const JsonValue* t = body.find("table");
+    if (t != nullptr) {
+      if (!t->is_string()) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"table 必须是字符串\"}", "");
+        return;
+      }
+      table = t->text;
+      if (table.empty()) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"table 不能为空\"}", "");
+        return;
+      }
+    }
+  }
+  std::string out;
+  const int status = replica_handle_recompare(ctx_->cfg(), ctx_->logger(),
+                                               table, &out);
+  send_json(resp, status, out, "");
+}
+
+void Dashboard::route_replica_resync(uvcpp::uvcpp_http_request& req,
+                                     uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const JsonValue* confirm = body.find("confirm");
+  if (confirm == nullptr || !confirm->is_bool() || !confirm->boolean) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"重新同步需要 confirm=true\"}", "");
+    return;
+  }
+  const JsonValue* table_v = body.find("table");
+  const JsonValue* all_v = body.find("all");
+  const bool has_table = table_v != nullptr;
+  const bool has_all = all_v != nullptr;
+  if (has_table && has_all) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"table 和 all 不能同时指定\"}", "");
+    return;
+  }
+  if (!has_table && !has_all) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"需要 table 或 all:true\"}", "");
+    return;
+  }
+  std::string table;
+  bool all = false;
+  if (has_table) {
+    if (!table_v->is_string() || table_v->text.empty()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"table 必须是非空字符串\"}", "");
+      return;
+    }
+    table = table_v->text;
+  }
+  if (has_all) {
+    if (!all_v->is_bool()) {
+      send_json(resp, 400, "{\"ok\":false,\"error\":\"all 必须是布尔值\"}",
+                "");
+      return;
+    }
+    all = all_v->boolean;
+    if (!all && !has_table) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"需要 table 或 all:true\"}", "");
+      return;
+    }
+  }
+  std::string out;
+  const int status = replica_handle_resync(ctx_->cfg(), ctx_->logger(), table,
+                                            all, &out);
+  send_json(resp, status, out, "");
 }
 
 // ---------------------------------------------------------------------------

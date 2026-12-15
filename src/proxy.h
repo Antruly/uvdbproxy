@@ -333,6 +333,9 @@ class ClientSession {
   std::string current_db_;
   uint32_t connection_key_ = 0;
 
+  // Explicit BEGIN/START TRANSACTION toggles this; while set, statements
+  // are primary-only so an uncommitted write is never mirrored to the replica.
+  bool in_transaction_ = false;
   UpstreamLink primary_;
   UpstreamLink mirror_;
 

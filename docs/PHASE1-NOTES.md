@@ -1,5 +1,8 @@
 # 0.1.0 Phase 1 notes — identity, setup, authentication, safe defaults
 
+> 后续 Phase 2/3 已补上 SQLite 计时、数据列表/分析、重新比对和表重同步，见
+> `docs/PHASE2-NOTES.md` 与 `docs/VERIFICATION-0.1.0.md`。本文件保留 Phase 1 时的范围记录。
+
 日期：2026-12-15。范围：首个可运行基础；不包含 SQLite 计时、完整前端重设计、
 模式 B/C、故障切换、持久化 outbox 和全表重同步。
 

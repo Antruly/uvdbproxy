@@ -121,6 +121,7 @@ add_executable(uvdbproxy
   src/auth_pages.cpp
   src/compare.cpp
   src/dashboard.cpp
+  src/replica_ops.cpp
   src/upstream.cpp
   src/state.cpp
   src/proxy.cpp

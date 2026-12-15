@@ -922,6 +922,31 @@ void ClientSession::start_command() {
   cmd_route_ = route_statement(cmd_.sql, current_db_, ctx_->cfg().target_db);
   cmd_is_read_ = cmd_class_.kind == StatementKind::kRead;
 
+  const std::string& first_kw = cmd_class_.first_keyword;
+  const bool tx_start = first_kw == "BEGIN" ||
+                        (first_kw == "START" &&
+                         cmd_.sql.find("TRANSACTION") != std::string::npos);
+  // ROLLBACK TO SAVEPOINT is not a transaction end; treat savepoints as
+  // primary-only and keep the flag until the real COMMIT/ROLLBACK.
+  std::string lower_sql = cmd_.sql;
+  for (char& c : lower_sql) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const bool rollback_to = lower_sql.find("rollback to") != std::string::npos;
+  const bool tx_end = (first_kw == "COMMIT" && !rollback_to) ||
+                      (first_kw == "ROLLBACK" && !rollback_to);
+  // Mirror transaction control with the same write order as the data so an
+  // explicit ROLLBACK also rolls back the replica. Reads inside the
+  // transaction are answered from the primary only: the replica's read link
+  // is a separate connection and cannot see the write link's uncommitted rows.
+  if ((tx_start || tx_end) && !ctx_->cfg().target_db.empty() &&
+      !ctx_->wodenbase_failed()) {
+    cmd_route_.dual = true;
+    cmd_route_.reason = "transaction control mirrored";
+  }
+  if (in_transaction_ && cmd_is_read_ && cmd_route_.dual) {
+    cmd_route_.dual = false;
+    cmd_route_.reason = "inside explicit transaction";
+  }
+
   if (cmd_is_read_) {
     if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
       // Only target-database reads are mirrored. SHOW DATABASES, SHOW
@@ -1021,6 +1046,23 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   if (cmd_class_.first_keyword == "USE" && result.ok) {
     std::string use_db;
     if (sql_use_database(cmd_.sql, &use_db)) current_db_ = use_db;
+  }
+  // Track explicit transaction boundaries after the primary has answered.
+  // A failed BEGIN/START does not open a transaction; COMMIT/ROLLBACK always
+  // end it (even if primary returns an error such as "no transaction").
+  const std::string& done_kw = cmd_class_.first_keyword;
+  std::string done_lower = cmd_.sql;
+  for (char& c : done_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const bool done_rollback_to = done_lower.find("rollback to") != std::string::npos;
+  const bool done_tx_start = done_kw == "BEGIN" ||
+                             (done_kw == "START" &&
+                              done_lower.find("transaction") != std::string::npos);
+  const bool done_tx_end = (done_kw == "COMMIT" && !done_rollback_to) ||
+                           (done_kw == "ROLLBACK" && !done_rollback_to);
+  if (done_tx_start) {
+    if (result.ok) in_transaction_ = true;
+  } else if (done_tx_end) {
+    in_transaction_ = false;
   }
 
   if (cmd_is_read_) {
@@ -1195,7 +1237,10 @@ void ClientSession::pump_mirror() {
   if (mirror_read_.conn) {
     item->conn = std::move(mirror_read_.conn);
   } else {
-    item->conn = std::move(mirror_.conn);
+    // Never borrow the write connection for a read: it may be inside an
+    // explicit transaction and must keep its session state (temporary tables,
+    // user variables) stable for the mirror write stream.
+    item->conn.reset(new UpstreamConnection());
   }
   item->backend = mirror_.backend;
   item->config = ctx_->cfg();
@@ -1221,6 +1266,10 @@ void ClientSession::on_mirror_done(WorkItem* item) {
 
   if (write_link) {
     write_link_busy_ = false;
+    // Keep the replica write connection between statements. Transaction
+    // mirroring (BEGIN/writes/COMMIT or ROLLBACK) requires the same session;
+    // dropping it here would autocommit every statement.
+    if (conn && conn->connected()) mirror_.conn = std::move(conn);
     if (write_job_ && write_job_->token == token) {
       write_job_->elapsed_ms = now_ms() - write_job_->started_ms;
       write_job_->note = note;
@@ -1229,8 +1278,7 @@ void ClientSession::on_mirror_done(WorkItem* item) {
       }
       return;
     }
-    // A write job that timed out earlier: keep the connection for reuse.
-    if (conn && conn->connected()) mirror_.conn = std::move(conn);
+    // A write job that timed out earlier: the connection is kept above.
     return;
   }
 

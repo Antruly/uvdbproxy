@@ -281,6 +281,15 @@ QueryResult UpstreamConnection::run_query_isolated(const std::string& sql,
   return out;
 }
 
+std::string UpstreamConnection::escape_string(const std::string& in) {
+  if (mysql_ == nullptr) return in;
+  std::string out(in.size() * 2 + 1, '\0');
+  const unsigned long n = mysql_real_escape_string(
+      mysql_, &out[0], in.data(), static_cast<unsigned long>(in.size()));
+  out.resize(n);
+  return out;
+}
+
 QueryResult UpstreamConnection::probe(const std::string& sql,
                                       const std::string& db) {
   std::string err;

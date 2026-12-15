@@ -7,6 +7,8 @@ instances are touched.
 
 Usage: integration_test.py --binary PATH [--mysql-port N] [--mysql-user U]
        [--mysql-password P] [--mysql-db DB]
+       [--replica-port N] [--replica-user U] [--replica-password P]
+       [--replica-db DB]
 
 The proxy tests that need a working upstream are skipped when --mysql-port is
 absent; every console/auth/startup test runs regardless.
@@ -1040,6 +1042,452 @@ def test_sql_records(binary, tmp, args):
             check(args.mysql_password not in out,
                   "upstream password not logged by sql-record run")
 
+
+def test_replica_ops(binary, tmp, args):
+    if not args.mysql_port or not args.replica_port:
+        print("SKIP replica recompare/resync tests (no --replica-port)")
+        return
+    pdb = args.mysql_db
+    rdb = args.replica_db or args.mysql_db
+
+    def direct_primary(sql):
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    def direct_replica(sql):
+        ok, r = mysql_query(args.replica_port, args.replica_user,
+                            args.replica_password, sql)
+        return ok, r
+
+    ok, res = direct_primary("CREATE DATABASE IF NOT EXISTS `%s` "
+                             "CHARACTER SET utf8mb4" % pdb)
+    check(ok, "ensure primary test database exists (%s)" % (res,))
+    ok, res = direct_replica("CREATE DATABASE IF NOT EXISTS `%s` "
+                             "CHARACTER SET utf8mb4" % rdb)
+    check(ok, "ensure replica test database exists (%s)" % (res,))
+
+    probe_tables = ("rs_probe", "rs_batch", "rs_sync")
+    for tbl in probe_tables:
+        direct_primary("DROP TABLE IF EXISTS `%s`.`%s`" % (pdb, tbl))
+        direct_replica("DROP TABLE IF EXISTS `%s`.`%s`" % (rdb, tbl))
+    direct_primary("DROP DATABASE IF EXISTS `%s_guard`" % pdb)
+
+    # Primary test table with awkward values: NULL, quotes, backslash,
+    # newline, UTF-8 and binary-ish bytes in VARBINARY.
+    ok, res = direct_primary(
+        "CREATE TABLE `%s`.rs_probe ("
+        "id INT PRIMARY KEY, name VARCHAR(128), note TEXT, "
+        "payload VARBINARY(32)) CHARACTER SET utf8mb4" % pdb)
+    check(ok, "create primary rs_probe (%s)" % (res,))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.rs_probe VALUES "
+        "(1, 'plain', 'line1\\nline2', X'00FF10'), "
+        "(2, NULL, 'quote '' and backslash \\\\ end', NULL), "
+        "(3, '中文-ok', 'tab\\there', X'010203'), "
+        "(4, '', '', X'')" % pdb)
+    check(ok, "seed primary rs_probe with special values (%s)" % (res,))
+
+    # A table large enough to exercise multi-batch inserts (>200 rows).
+    ok, res = direct_primary(
+        "CREATE TABLE `%s`.rs_batch (id INT PRIMARY KEY, v VARCHAR(32)) "
+        "CHARACTER SET utf8mb4" % pdb)
+    check(ok, "create primary rs_batch (%s)" % (res,))
+    values = ",".join("(%d,'row-%d')" % (i, i) for i in range(1, 246))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.rs_batch VALUES %s" % (pdb, values))
+    check(ok, "seed primary rs_batch 245 rows (%s)" % (res,))
+
+    sync_ddl = ("CREATE TABLE `%s`.rs_sync (id INT PRIMARY KEY, "
+                "v VARCHAR(32)) CHARACTER SET utf8mb4")
+    ok, res = direct_primary(sync_ddl % pdb)
+    check(ok, "create primary rs_sync (%s)" % (res,))
+    ok, res = direct_replica(sync_ddl % rdb)
+    check(ok, "create replica rs_sync (%s)" % (res,))
+
+    # Resync tables only exist on the primary until resync copies them.
+    direct_replica("DROP TABLE IF EXISTS `%s`.rs_probe" % rdb)
+    direct_replica("DROP TABLE IF EXISTS `%s`.rs_batch" % rdb)
+
+    data = os.path.join(tmp, "replica_ops")
+    env = {
+        "PROXY_PRIMARY_HOST": "127.0.0.1",
+        "PROXY_PRIMARY_PORT": str(args.mysql_port),
+        "PROXY_PRIMARY_USER": args.mysql_user,
+        "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+        "PROXY_PRIMARY_DB": pdb,
+        "PROXY_TARGET_DB": pdb,
+        "PROXY_MIRROR_HOST": "127.0.0.1",
+        "PROXY_MIRROR_PORT": str(args.replica_port),
+        "PROXY_MIRROR_USER": args.replica_user,
+        "PROXY_MIRROR_PASSWORD": args.replica_password,
+        "PROXY_MIRROR_DB": rdb,
+    }
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "replica-ops proxy starts")
+    p.setup()
+    p.stop()
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "replica-ops proxy restarts with auth")
+    if not p.proc:
+        return
+
+    try:
+        # Unauthenticated access is refused for all replica APIs.
+        st, _, _ = p.http("GET", "/api/replica/tables")
+        check(st == 401, "replica tables API requires a session")
+        for path in ("/api/replica/recompare", "/api/replica/resync"):
+            st, _, _ = p.http("POST", path, {})
+            check(st == 401, "%s requires a session" % path)
+
+        st, headers, _ = p.login()
+        check(st == 200, "replica-ops admin login succeeds")
+        cookie = p.cookie_from(headers)
+
+        # --- 1. Primary writes sync to replica --------------------------
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (1, 'one'), (2, 'two')")
+            check(ok, "sync INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query("START TRANSACTION")
+            check(ok, "sync START TRANSACTION succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (3, 'three')")
+            check(ok, "transaction INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "UPDATE rs_sync SET v='ONE' WHERE id=1")
+            check(ok, "transaction UPDATE succeeds (%s)" % (r,))
+            ok, r = conn.query("DELETE FROM rs_sync WHERE id=2")
+            check(ok, "transaction DELETE succeeds (%s)" % (r,))
+            ok, r = conn.query("COMMIT")
+            check(ok, "sync COMMIT succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+
+        def fetch_rows(ok_fn, query):
+            ok, rows = ok_fn(query)
+            check(ok, "fetch rows: %s (%s)" % (query, rows))
+            return rows
+
+        prim_sync = fetch_rows(
+            direct_primary,
+            "SELECT id, v FROM `%s`.rs_sync ORDER BY id" % pdb)
+        rep_sync = fetch_rows(
+            direct_replica,
+            "SELECT id, v FROM `%s`.rs_sync ORDER BY id" % rdb)
+        check(prim_sync == [["1", "ONE"], ["3", "three"]],
+              "primary rs_sync has transaction result (%s)" % (prim_sync,))
+        check(rep_sync == prim_sync,
+              "replica rs_sync mirrors INSERT/UPDATE/DELETE/transaction "
+              "(%s vs %s)" % (rep_sync, prim_sync))
+
+        # ROLLBACK must remove the uncommitted row from both sides. This
+        # catches a proxy that mirrors each statement on a fresh autocommit
+        # connection instead of keeping the replica session's transaction.
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query("START TRANSACTION")
+            check(ok, "rollback test START TRANSACTION succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "INSERT INTO rs_sync (id, v) VALUES (9, 'rolled')")
+            check(ok, "rollback test INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query("ROLLBACK")
+            check(ok, "rollback test ROLLBACK succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+        prim_rb = direct_primary(
+            "SELECT COUNT(*) FROM `%s`.rs_sync WHERE id=9" % pdb)
+        rep_rb = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_sync WHERE id=9" % rdb)
+        check(prim_rb[0] and prim_rb[1] == [["0"]],
+              "primary rolled back uncommitted row (%s)" % (prim_rb,))
+        check(rep_rb[0] and rep_rb[1] == [["0"]],
+              "replica rolled back uncommitted row (%s)" % (rep_rb,))
+
+        # --- GET /api/replica/tables ------------------------------------
+        st, _, body = p.http("GET", "/api/replica/tables", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d.get("ok") is True,
+              "GET /api/replica/tables succeeds (%s)" % (body[:200],))
+        by_name = {t["name"]: t for t in d.get("tables", [])}
+        check(by_name.get("rs_probe", {}).get("primary") is True and
+              by_name.get("rs_probe", {}).get("replica") is False,
+              "tables API reports rs_probe primary=true replica=false (%s)"
+              % (by_name.get("rs_probe"),))
+        check(by_name.get("rs_sync", {}).get("primary") is True and
+              by_name.get("rs_sync", {}).get("replica") is True,
+              "tables API reports rs_sync present on both")
+
+        # --- 2. Corrupt replica manually, recompare detects -----------------
+        ok, res = direct_replica(
+            "CREATE TABLE `%s`.rs_probe ("
+            "id INT PRIMARY KEY, name VARCHAR(128), note TEXT, "
+            "payload VARBINARY(32)) CHARACTER SET utf8mb4" % rdb)
+        check(ok, "create drifted replica rs_probe (%s)" % (res,))
+        ok, res = direct_replica(
+            "INSERT INTO `%s`.rs_probe VALUES (1, 'plain', 'drifted', NULL)"
+            % rdb)
+        check(ok, "seed drifted replica rs_probe (%s)" % (res,))
+
+        st, _, body = p.http("POST", "/api/replica/recompare", {}, cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d.get("ok") is True,
+              "recompare all succeeds (%s)" % (body[:200],))
+        probe = next((t for t in d.get("tables", [])
+                      if t.get("table") == "rs_probe"), None)
+        check(probe is not None, "recompare includes rs_probe")
+        if probe:
+            check(probe.get("equal") is False,
+                  "recompare reports rs_probe equal=false")
+            check(probe.get("primary_rows") == 4 and
+                  probe.get("replica_rows") == 1,
+                  "recompare reports counts 4 vs 1 (%s)" % (probe,))
+            check(probe.get("primary_checksum") is not None and
+                  probe.get("replica_checksum") is not None and
+                  probe.get("primary_checksum") != probe.get("replica_checksum"),
+                  "recompare reports differing checksums (%s)" % (probe,))
+            check(probe.get("replica_exists") is True and
+                  probe.get("error") is None,
+                  "recompare entry has replica_exists and no error")
+        batch = next((t for t in d.get("tables", [])
+                      if t.get("table") == "rs_batch"), None)
+        check(batch is not None and batch.get("replica_exists") is False and
+              batch.get("equal") is False,
+              "recompare reports missing replica table without 500 (%s)"
+              % (batch,))
+
+        # Specific-table compare and missing table handling.
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        d2 = json.loads(body)
+        check(st == 200 and len(d2.get("tables", [])) == 1 and
+              d2["tables"][0]["table"] == "rs_probe" and
+              d2["tables"][0]["equal"] is False,
+              "recompare single table returns only that table")
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_no_such_table"}, cookie=cookie)
+        missing = json.loads(body)
+        check(st == 200 and missing.get("tables") and
+              missing["tables"][0].get("error"),
+              "recompare missing table returns error entry (%s)" % (body[:200],))
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe`; DROP TABLE rs_sync; --"},
+                             cookie=cookie)
+        inj = json.loads(body)
+        check(st == 200 and inj.get("tables") and
+              inj["tables"][0].get("error"),
+              "recompare rejects unknown identifier")
+        ok, rows = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_sync" % rdb)
+        check(ok and rows == [["2"]], "recompare never alters replica data")
+
+        # --- 3. Resync table --------------------------------------------
+        prim_before = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        st, _, body = p.http("POST", "/api/replica/resync",
+                             {"table": "rs_probe", "confirm": True},
+                             cookie=cookie)
+        resync = json.loads(body)
+        check(st == 200 and resync.get("ok") is True,
+              "resync rs_probe succeeds (%s)" % (body[:300],))
+        rt = (resync.get("tables") or [{}])[0]
+        check(rt.get("ok") is True, "resync rs_probe table ok=true")
+        check(rt.get("rows_copied") == 4,
+              "resync rs_probe copies 4 rows (%s)" % (rt.get("rows_copied"),))
+        cmp = rt.get("compare") or {}
+        check(cmp.get("equal") is True and
+              cmp.get("primary_checksum") == cmp.get("replica_checksum"),
+              "resync re-compare reports equal=true (%s)" % (cmp,))
+
+        rep_after = fetch_rows(
+            direct_replica,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % rdb)
+        check(rep_after == prim_before,
+              "replica rows match primary after resync (%s vs %s)"
+              % (rep_after, prim_before))
+        prim_after = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        check(prim_after == prim_before, "primary unchanged by resync")
+
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        post = json.loads(body)
+        check(st == 200 and post["tables"][0]["equal"] is True,
+              "recompare after resync reports equal=true")
+
+        # Resync all tables (includes multi-batch rs_batch, 245 rows).
+        st, _, body = p.http("POST", "/api/replica/resync",
+                             {"all": True, "confirm": True}, cookie=cookie)
+        allres = json.loads(body)
+        check(st == 200 and allres.get("ok") is True,
+              "resync all succeeds (%s)" % (body[:300],))
+        all_by_name = {t["table"]: t for t in allres.get("tables", [])}
+        check(all_by_name.get("rs_batch", {}).get("ok") is True and
+              all_by_name.get("rs_batch", {}).get("rows_copied") == 245,
+              "resync all copies 245 rows in batches (%s)"
+              % (all_by_name.get("rs_batch"),))
+        check(all_by_name.get("rs_batch", {}).get("compare", {}).get("equal")
+              is True, "rs_batch compare equal after batched resync")
+        ok, rows = direct_replica(
+            "SELECT COUNT(*) FROM `%s`.rs_batch" % rdb)
+        check(ok and rows == [["245"]], "replica rs_batch has 245 rows")
+
+        # --- 4. Resync requires confirm / valid table -------------------
+        for payload, label in (
+            ({"table": "rs_probe"}, "missing confirm"),
+            ({"table": "rs_probe", "confirm": False}, "confirm=false"),
+            ({"table": "rs_no_such_table", "confirm": True}, "missing table"),
+            ({"table": "rs_probe", "all": True, "confirm": True},
+             "table and all together"),
+            ({"confirm": True}, "neither table nor all"),
+        ):
+            st, _, body = p.http("POST", "/api/replica/resync", payload,
+                                 cookie=cookie)
+            check(st == 400,
+                  "resync rejected for %s (status=%s body=%s)"
+                  % (label, st, body[:160]))
+        st, _, body = p.http(
+            "POST", "/api/replica/resync",
+            {"table": "rs_probe`; DROP TABLE rs_sync; --", "confirm": True},
+            cookie=cookie)
+        check(st == 400, "resync rejects unknown identifier (%s)" % (st,))
+        # The primary rejected nothing was modified/dropped by the attempts.
+        prim_check = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        check(prim_check == prim_before,
+              "rejected resync requests leave primary untouched")
+
+        # --- audit log ---------------------------------------------------
+        audit_path = os.path.join(data, "proxy-diff.jsonl")
+        audit_text = ""
+        try:
+            with open(audit_path, "r", encoding="utf-8") as fh:
+                audit_text = fh.read()
+        except OSError:
+            audit_text = ""
+        check('"kind":"replica_audit"' in audit_text,
+              "replica operations write audit records to proxy-diff.jsonl")
+        check('"action":"resync"' in audit_text and
+              '"rows":245' in audit_text,
+              "audit record includes action and row count")
+        if args.mysql_password:
+            check(args.mysql_password not in audit_text,
+                  "audit log contains no password")
+        if args.replica_password:
+            check(args.replica_password not in audit_text,
+                  "audit log contains no replica password")
+
+        # --- 6. Resume mirroring and write again -------------------------
+        st, _, body = p.http("POST", "/api/resume", {}, cookie=cookie)
+        check(st == 200, "POST /api/resume succeeds after resync (%s)"
+              % (body[:160],))
+        conn = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn.query(
+                "INSERT INTO rs_probe (id, name, note, payload) "
+                "VALUES (99, 'after-resume', 'new row', NULL)")
+            check(ok, "POST-resync INSERT succeeds (%s)" % (r,))
+            ok, r = conn.query(
+                "UPDATE rs_probe SET name='updated' WHERE id=99")
+            check(ok, "POST-resync UPDATE succeeds (%s)" % (r,))
+            ok, r = conn.query("DELETE FROM rs_probe WHERE id=4")
+            check(ok, "POST-resync DELETE succeeds (%s)" % (r,))
+        finally:
+            conn.close()
+        prim_final = fetch_rows(
+            direct_primary,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % pdb)
+        rep_final = fetch_rows(
+            direct_replica,
+            "SELECT id, name, note, HEX(payload) FROM `%s`.rs_probe "
+            "ORDER BY id" % rdb)
+        check(any(r[0] == "99" and r[1] == "updated" for r in rep_final),
+              "new write after resume is mirrored to replica (%s)"
+              % (rep_final,))
+        check(rep_final == prim_final,
+              "replica matches primary after resume + writes (%s vs %s)"
+              % (rep_final, prim_final))
+        st, _, body = p.http("POST", "/api/replica/recompare",
+                             {"table": "rs_probe"}, cookie=cookie)
+        final_cmp = json.loads(body)
+        check(st == 200 and final_cmp["tables"][0]["equal"] is True,
+              "recompare after resume reports equal=true")
+
+        # --- 5. Same host:port+db guard refuses resync -------------------
+        guard_db = pdb + "_guard"
+        ok, res = direct_primary(
+            "CREATE DATABASE `%s` CHARACTER SET utf8mb4" % guard_db)
+        check(ok, "create guard database (%s)" % (res,))
+        ok, res = direct_primary(
+            "CREATE TABLE `%s`.rs_guard (id INT PRIMARY KEY)" % guard_db)
+        check(ok, "create guard table (%s)" % (res,))
+        ok, res = direct_primary(
+            "INSERT INTO `%s`.rs_guard VALUES (1)" % guard_db)
+        check(ok, "seed guard table (%s)" % (res,))
+        guard_env = {
+            "PROXY_PRIMARY_HOST": "127.0.0.1",
+            "PROXY_PRIMARY_PORT": str(args.mysql_port),
+            "PROXY_PRIMARY_USER": args.mysql_user,
+            "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+            "PROXY_PRIMARY_DB": guard_db,
+            "PROXY_TARGET_DB": guard_db,
+            "PROXY_MIRROR_HOST": "127.0.0.1",
+            "PROXY_MIRROR_PORT": str(args.mysql_port),
+            "PROXY_MIRROR_USER": args.mysql_user,
+            "PROXY_MIRROR_PASSWORD": args.mysql_password,
+            "PROXY_MIRROR_DB": guard_db,
+        }
+        gdata = os.path.join(tmp, "replica_guard")
+        gp = Proxy(binary, gdata, env=guard_env)
+        gp.start()
+        gp.setup()
+        gp.stop()
+        gp = Proxy(binary, gdata, env=guard_env)
+        if gp.start():
+            try:
+                st, hdrs, _ = gp.login()
+                gcookie = gp.cookie_from(hdrs)
+                st, _, body = gp.http(
+                    "POST", "/api/replica/resync",
+                    {"table": "rs_guard", "confirm": True}, cookie=gcookie)
+                dg = json.loads(body)
+                check(st == 400 and dg.get("ok") is False,
+                      "same host:port+db resync is refused (%s %s)"
+                      % (st, body[:200]))
+                check("同一个" in dg.get("error", "") or
+                      "same" in dg.get("error", "").lower(),
+                      "refusal explains same target")
+            finally:
+                out = gp.output()
+            ok, rows = direct_primary(
+                "SELECT id FROM `%s`.rs_guard" % guard_db)
+            check(ok and rows == [["1"]],
+                  "guard table untouched after refused resync (%s)" % (rows,))
+        else:
+            check(False, "guard proxy starts")
+            gp.output()
+    finally:
+        out = p.output()
+        for tbl in probe_tables:
+            direct_primary("DROP TABLE IF EXISTS `%s`.`%s`" % (pdb, tbl))
+            direct_replica("DROP TABLE IF EXISTS `%s`.`%s`" % (rdb, tbl))
+        direct_primary("DROP DATABASE IF EXISTS `%s_guard`" % pdb)
+        if args.mysql_password:
+            check(args.mysql_password not in out,
+                  "primary password not logged by replica-ops run")
+        if args.replica_password:
+            check(args.replica_password not in out,
+                  "replica password not logged by replica-ops run")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -1047,6 +1495,10 @@ def main():
     ap.add_argument("--mysql-user", default="root")
     ap.add_argument("--mysql-password", default="")
     ap.add_argument("--mysql-db", default="uvdbproxy_test")
+    ap.add_argument("--replica-port", type=int, default=0)
+    ap.add_argument("--replica-user", default="root")
+    ap.add_argument("--replica-password", default="")
+    ap.add_argument("--replica-db", default="")
     args = ap.parse_args()
 
     if not os.path.exists(args.binary):
@@ -1060,6 +1512,7 @@ def main():
         test_startup_guards(args.binary, tmp)
         test_upstream(args.binary, tmp, args)
         test_sql_records(args.binary, tmp, args)
+        test_replica_ops(args.binary, tmp, args)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

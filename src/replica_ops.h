@@ -1,0 +1,28 @@
+#pragma once
+
+#include <string>
+
+#include "config.h"
+#include "upstream.h"
+
+namespace mdp {
+
+// True when the primary and replica configurations point at the same
+// host:port and database. Resync refuses in that case because dropping the
+// replica table would drop the primary table too.
+bool replica_same_target(const Config& cfg);
+
+// Admin table operations. Each call opens fresh upstream connections, runs on
+// the calling (HTTP) thread, and never touches active client sessions. The
+// primary connection is used read-only: SHOW TABLES, SHOW CREATE TABLE,
+// SELECT, CHECKSUM TABLE. Only the replica connection receives writes.
+//
+// Return value is the HTTP status to send; *body is a complete JSON document.
+int replica_handle_tables(const Config& cfg, std::string* body);
+int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
+                             const std::string& table, std::string* body);
+int replica_handle_resync(const Config& cfg, DiffLogger* logger,
+                          const std::string& table, bool all,
+                          std::string* body);
+
+}  // namespace mdp

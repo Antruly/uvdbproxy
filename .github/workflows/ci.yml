@@ -60,19 +60,35 @@ jobs:
           docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test"
 
+      - name: 起 MySQL 从库测试实例
+        run: |
+          docker run -d --name uvdbproxy-replica \
+            -e MYSQL_ROOT_PASSWORD=uvdb-replica-pass-123 \
+            -e MYSQL_DATABASE=uvdbproxy_test \
+            -p 3307:3306 mysql:8.4 --character-set-server=utf8mb4
+          for i in $(seq 1 60); do
+            docker exec uvdbproxy-replica mysql -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec uvdbproxy-replica mysql -uroot -puvdb-replica-pass-123 -e \
+            "CREATE DATABASE IF NOT EXISTS uvdbproxy_test"
+
       - name: 单元与本地集成测试
         run: |
           ctest --test-dir build --output-on-failure
 
-      - name: 代理链路测试（主库 + 同实例从库）
+      - name: 代理链路测试（主库 + 独立从库实例）
         run: |
           TMPDIR=/tmp python3 tests/integration_test.py \
             --binary build/uvdbproxy \
             --mysql-port 3306 --mysql-user root --mysql-password uvdb-test-pass-123 \
-            --mysql-db uvdbproxy_test
+            --mysql-db uvdbproxy_test \
+            --replica-port 3307 --replica-user root --replica-password uvdb-replica-pass-123 \
+            --replica-db uvdbproxy_test
 
       - name: 失败日志
         if: failure()
         run: |
           docker logs uvdbproxy-mysql 2>&1 | tail -80 || true
+          docker logs uvdbproxy-replica 2>&1 | tail -80 || true
           find . -maxdepth 2 -name '*.log' -print -exec tail -80 {} \;

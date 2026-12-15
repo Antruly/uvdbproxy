@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "compare.h"
+#include "fsutil.h"
 
 namespace mdp {
 namespace {
@@ -502,6 +503,14 @@ bool SqlStore::open(const std::string& path, std::string* err) {
     return false;
   }
   sqlite3_busy_timeout(db, 3000);
+  // The database contains SQL text and table names; keep it private even if
+  // the data directory itself was created with looser permissions by a
+  // previous tool. SQLite may create -wal/-shm siblings; the directory is
+  // expected to be 0700 as well.
+#ifndef _WIN32
+  std::string mode_err;
+  set_file_mode(path, 0600, &mode_err);
+#endif
   exec_sql(db, "PRAGMA journal_mode=WAL", nullptr);
   exec_sql(db, "PRAGMA synchronous=NORMAL", nullptr);
   std::string schema_err;
