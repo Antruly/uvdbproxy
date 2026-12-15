@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.1 Linux x64 example configuration
+# uvdbproxy 0.2.2 Linux x64 example configuration
 # Copy to proxy.ini and edit before first start.
 [proxy]
 listen_host = 127.0.0.1

@@ -36,6 +36,14 @@ int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
 int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
                                 const std::string& table, std::string* body,
                                 const ReplicaCompareControl* control);
+// Differential sync: only tables whose structure differs are dropped and
+// recreated; tables with identical structure are synced row-by-row (INSERT /
+// UPDATE / DELETE by primary key) and identical tables are left untouched.
+int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
+                            const std::string& table, bool all,
+                            std::string* body,
+                            const ReplicaCompareControl* control = nullptr);
+
 int replica_handle_resync(const Config& cfg, DiffLogger* logger,
                           const std::string& table, bool all,
                           std::string* body);

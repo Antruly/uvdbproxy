@@ -769,10 +769,10 @@
                 <button class="switch" id="mismatchSwitch" aria-checked="true" role="switch" aria-label="差异时停止"></button>
               </div>
               <div class="setting-row">
-                <div class="s-label">实时推送 (WebSocket)<span>显式开启后通过 /api/ws 实时刷新状态与日志；关闭时使用 5 秒轮询</span></div>
+                <div class="s-label">实时推送 (WebSocket)<span>默认开启，通过 /api/ws 实时刷新状态、日志与比对/同步进度；关闭时使用 5 秒轮询</span></div>
                 <div style="display:flex;align-items:center;gap:8px">
                   <span class="tag neutral" id="wsState">OFF</span>
-                  <button class="switch" id="wsSwitch" aria-checked="false" role="switch" aria-label="实时推送 WebSocket"></button>
+                  <button class="switch" id="wsSwitch" aria-checked="true" role="switch" aria-label="实时推送 WebSocket"></button>
                 </div>
               </div>
               <div class="setting-row"><div class="s-label">从库引擎</div><div class="s-value" id="ctrlReplicaEngine">-</div></div>
@@ -1020,8 +1020,9 @@
             <div><h2>从库数据比对与重新同步</h2><p>只读主库、只写从库；重新同步会 DROP 后重建从库对应表，需要确认</p></div>
             <div class="head-actions">
               <button class="btn" id="replicaRefreshTables">刷新表</button>
-              <button class="btn primary" id="replicaCompare">比对从库</button>
-              <button class="btn danger" id="replicaResyncAll">重新同步全部</button>
+              <button class="btn" id="replicaCompare">比对从库</button>
+              <button class="btn primary" id="replicaDiffSync">同步差异</button>
+              <button class="btn danger" id="replicaResyncAll">强制重建全部</button>
             </div>
           </div>
           <div class="card-pad">
@@ -1688,6 +1689,7 @@
         const msg = JSON.parse(ev.data);
         if (msg && msg.type === 'update' && msg.status) {
           applyStatusLogs(msg.status, msg.logs || {});
+          if (msg.compare) applyCompareSnapshot(msg.compare);
         }
       } catch (e) {}
     };
@@ -1713,7 +1715,13 @@
     renderWsState();
   }
   function initWsPreference() {
-    try { wsWanted = localStorage.getItem(WS_PREF_KEY) === '1'; } catch (e) { wsWanted = false; }
+    // Live pushes are the default; only an explicit "0" saved by the switch
+    // turns WebSocket off and falls back to 5-second polling.
+    wsWanted = true;
+    try {
+      const saved = localStorage.getItem(WS_PREF_KEY);
+      if (saved === '0') wsWanted = false;
+    } catch (e) {}
     renderWsState();
     if (wsWanted) wsConnect();
   }
@@ -2167,7 +2175,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode (replica_sql_mode)' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.1 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.2 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2367,7 +2375,7 @@
   let replicaTables = [];
   function setReplicaBusy(busy) {
     replicaBusy = busy;
-    ['replicaRefreshTables', 'replicaCompare', 'replicaResyncAll'].forEach(id => {
+    ['replicaRefreshTables', 'replicaCompare', 'replicaDiffSync', 'replicaResyncAll'].forEach(id => {
       const el = $(id);
       if (el) el.disabled = busy;
     });
@@ -2507,19 +2515,58 @@
   let comparePollTimer = null;
   let comparePaused = false;
   const COMPARE_PHASE_LABELS = {
-    idle: '空闲', running: '比对中', paused: '已暂停', stopping: '停止中',
-    completed: '比对完成', cancelled: '已停止', error: '比对出错'
+    idle: '空闲', running: '比对/同步中', paused: '已暂停', stopping: '停止中',
+    completed: '完成', cancelled: '已停止', error: '出错'
   };
-  function renderCompareEntries(entries) {
-    if (!Array.isArray(entries) || !entries.length) {
-      return '<div class="empty-inline">暂无已完成表的比对结果</div>';
+  let compareJobKind = 'compare';
+  let compareResultShown = false;
+  function renderCompareEntries(entries, kind, logs) {
+    let html = '';
+    if (Array.isArray(logs) && logs.length) {
+      html += '<div class="muted" style="font-size:11.5px;margin-bottom:4px">实时日志（点击展开）</div>';
+      html += logs.map(l => '<details class="result-item"><summary style="cursor:pointer">' + esc(l) +
+        '</summary><div class="r-detail">' + esc(l) + '</div></details>').join('');
     }
-    return entries.map(e => renderCompareItem(e)).join('');
+    if (!Array.isArray(entries) || !entries.length) {
+      if (!html) html = '<div class="empty-inline">暂无已完成表的比对结果</div>';
+      return html;
+    }
+    html += '<div class="muted" style="font-size:11.5px;margin:8px 0 4px">已完成表详情（点击展开）</div>';
+    if (kind === 'diff') {
+      const labels = { unchanged: '无差异（未改动）', rows_synced: '行级增量同步', structure_recreated: '结构不同（仅重建此表）', created: '从库缺表（已创建）', error: '失败' };
+      html += entries.map(e => {
+        const bits = [];
+        if (e.inserted) bits.push('插入 ' + e.inserted + ' 行');
+        if (e.updated) bits.push('更新 ' + e.updated + ' 行');
+        if (e.deleted) bits.push('删除 ' + e.deleted + ' 行');
+        if (e.structure_changed) bits.push('表结构已重建');
+        if (e.error) bits.push('错误：' + e.error);
+        return '<details class="result-item"><summary style="cursor:pointer"><strong>' + esc(e.table) + '</strong> ' +
+          '<span class="tag ' + (e.ok ? (e.action === 'unchanged' ? 'ok' : 'warn') : 'danger') + '">' +
+          esc(labels[e.action] || e.action) + '</span></summary><div class="r-detail">' +
+          esc(bits.length ? bits.join(' · ') : '无差异') + '</div></details>';
+      }).join('');
+    } else {
+      html += entries.map(e => {
+        const flag = e.error ? { cls: 'danger', label: '错误' } : (e.equal ? { cls: 'ok', label: '一致' } : { cls: 'warn', label: '不一致' });
+        const bits = [];
+        bits.push('主库 ' + (e.primary_rows != null ? e.primary_rows : '-') + ' 行 / 从库 ' + (e.replica_rows != null ? e.replica_rows : '-') + ' 行');
+        if (e.checksum_available) bits.push('checksum ' + (e.primary_checksum || '-') + ' / ' + (e.replica_checksum || '-'));
+        else bits.push(e.checksum_note || 'checksum 不可用');
+        if (e.replica_exists === false) bits.push('从库表不存在');
+        if (e.error) bits.push('错误：' + e.error);
+        return '<details class="result-item"><summary style="cursor:pointer"><strong>' + esc(e.table) + '</strong> ' +
+          '<span class="tag ' + flag.cls + '">' + flag.label + '</span></summary><div class="r-detail">' +
+          esc(bits.join(' · ')) + '</div></details>';
+      }).join('');
+    }
+    return html;
   }
   function updateCompareProgress(d) {
     const wrap = $('compareProgressWrap');
     if (!wrap) return;
     wrap.style.display = '';
+    if (d.kind) compareJobKind = d.kind;
     comparePaused = !!d.paused;
     const phase = d.phase || (d.active ? 'running' : 'idle');
     const total = Number(d.total) || 0;
@@ -2538,7 +2585,44 @@
     }
     const stopBtn = $('compareStop');
     if (stopBtn) stopBtn.disabled = !d.active;
-    $('compareEntries').innerHTML = renderCompareEntries(d.entries || []);
+    $('compareEntries').innerHTML = renderCompareEntries(d.entries || [], compareJobKind, d.logs || []);
+  }
+  function renderCompareFinal(d) {
+    if (!d || !d.result || compareResultShown) return;
+    compareResultShown = true;
+    const kind = d.kind || compareJobKind;
+    const tables = Array.isArray(d.result.tables) ? d.result.tables : [];
+    const cancelled = d.phase === 'cancelled' || d.result.cancelled;
+    if (kind === 'diff') {
+      if (d.result.ok) {
+        const changed = tables.filter(t => t.action !== 'unchanged').length;
+        $('replicaMsg').textContent = cancelled
+          ? ('差异同步已停止，已完成 ' + tables.length + ' 个表')
+          : ('差异同步完成，共 ' + tables.length + ' 个表，改动 ' + changed + ' 个');
+      } else {
+        $('replicaMsg').textContent = '差异同步失败：' + (d.result.error || d.phase || '');
+      }
+      $('replicaResult').innerHTML = renderDiffSyncResult(d.result);
+      return;
+    }
+    if (d.result.ok) {
+      $('replicaMsg').textContent = cancelled
+        ? ('比对已停止，已完成 ' + tables.length + ' 个表')
+        : ('比对完成，共 ' + tables.length + ' 个表');
+    } else {
+      $('replicaMsg').textContent = '比对失败：' + (d.result.error || d.phase || '');
+    }
+    $('replicaResult').innerHTML = renderCompareResult(d.result);
+  }
+  function applyCompareSnapshot(c) {
+    if (!c) return;
+    if (c.phase === 'idle' && !c.active && !c.result) return;
+    updateCompareProgress(c);
+    if (!c.active && c.result) {
+      compareJobRunning = false;
+      setReplicaBusy(false);
+      renderCompareFinal(c);
+    }
   }
   async function pollCompareStatus() {
     try {
@@ -2551,18 +2635,7 @@
       }
       compareJobRunning = false;
       setReplicaBusy(false);
-      if (d.result) {
-        const tables = Array.isArray(d.result.tables) ? d.result.tables : [];
-        if (d.result.ok) {
-          const cancelled = d.phase === 'cancelled' || d.result.cancelled;
-          $('replicaMsg').textContent = cancelled
-            ? ('比对已停止，已完成 ' + tables.length + ' 个表')
-            : ('比对完成，共 ' + tables.length + ' 个表');
-        } else {
-          $('replicaMsg').textContent = '比对失败：' + (d.result.error || d.phase || '');
-        }
-        $('replicaResult').innerHTML = renderCompareResult(d.result);
-      }
+      renderCompareFinal(d);
       await loadReplicaTables(false);
     } catch (e) {
       compareJobRunning = false;
@@ -2574,6 +2647,8 @@
     if (compareJobRunning) return;
     const body = name ? { table: name } : {};
     compareJobRunning = true;
+    compareJobKind = 'compare';
+    compareResultShown = false;
     comparePaused = false;
     setReplicaBusy(true);
     $('replicaMsg').textContent = name ? ('正在比对表 ' + name + '…') : '正在比对从库…';
@@ -2610,8 +2685,63 @@
     if (!confirm('确认重新同步表 ' + name + '？\n将从主库读取表结构并覆盖从库数据，从库上的该表会被 DROP 后重建。')) return;
     replicaPost('/api/replica/resync', { table: name, confirm: true }, '正在重新同步表 ' + name + '…', 'resync');
   }
+  function renderDiffSyncResult(data) {
+    const tables = Array.isArray(data && data.tables) ? data.tables : [];
+    if (!tables.length) return '<div class="empty-inline">没有可同步的表</div>';
+    const labels = {
+      unchanged: '无差异（未改动）', rows_synced: '增量同步行', structure_recreated: '结构不同（仅重建此表）',
+      created: '从库缺表（已创建）', error: '失败'
+    };
+    return tables.map(t => {
+      const bits = [];
+      if (t.inserted) bits.push('插入 ' + t.inserted + ' 行');
+      if (t.updated) bits.push('更新 ' + t.updated + ' 行');
+      if (t.deleted) bits.push('删除 ' + t.deleted + ' 行');
+      if (t.error) bits.push('错误：' + t.error);
+      return '<div class="result-item"><div class="r-head"><strong>' + esc(t.table) + '</strong>' +
+        '<span class="tag ' + (t.ok ? (t.action === 'unchanged' ? 'ok' : 'warn') : 'danger') + '">' +
+        esc(labels[t.action] || t.action) + '</span></div>' +
+        (bits.length ? '<div class="r-detail">' + esc(bits.join(' · ')) + '</div>' : '') + '</div>';
+    }).join('');
+  }
+  async function diffSyncAll() {
+    if (compareJobRunning) return;
+    if (!confirm('确认同步差异？\n只重建结构不同的表；结构相同的表按主键增量同步行，相同的行不会改动，也不会 DROP 整表。')) return;
+    compareJobRunning = true;
+    compareJobKind = 'diff';
+    compareResultShown = false;
+    comparePaused = false;
+    setReplicaBusy(true);
+    $('replicaMsg').textContent = '正在同步差异…';
+    $('replicaResult').innerHTML = '';
+    $('compareProgressWrap').style.display = '';
+    $('compareDetails').style.display = 'none';
+    $('compareDetailsToggle').textContent = '查看详情';
+    $('compareBar').style.width = '0%';
+    $('compareStateLabel').textContent = '同步中';
+    $('compareProgressText').textContent = '';
+    $('compareEntries').innerHTML = '<div class="empty-inline">准备中…</div>';
+    try {
+      const r = await requestJson('/api/replica/diffsync/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+      });
+      const d = r.data || {};
+      if (!d.ok) {
+        compareJobRunning = false;
+        setReplicaBusy(false);
+        $('replicaMsg').textContent = '差异同步失败：' + (d.error || ('HTTP ' + r.status));
+        return;
+      }
+      updateCompareProgress(d);
+      comparePollTimer = setTimeout(pollCompareStatus, 300);
+    } catch (e) {
+      compareJobRunning = false;
+      setReplicaBusy(false);
+      if (e.message !== 'unauthorized') $('replicaMsg').textContent = '启动差异同步失败：' + e.message;
+    }
+  }
   function resyncAllTables() {
-    if (!confirm('确认重新同步全部表？\n将从主库读取表结构并覆盖从库数据，从库上的对应表会被 DROP 后重建。')) return;
+    if (!confirm('确认强制重建全部表？\n这会对所有表 DROP 后从主库重建，即使结构相同；通常应使用「同步差异」。')) return;
     replicaPost('/api/replica/resync', { all: true, confirm: true }, '正在重新同步全部表…', 'resync');
   }
 
@@ -2768,6 +2898,7 @@
 
   $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
+  $('replicaDiffSync').addEventListener('click', diffSyncAll);
   $('replicaResyncAll').addEventListener('click', resyncAllTables);
 
   $('refreshBtn').addEventListener('click', () => {

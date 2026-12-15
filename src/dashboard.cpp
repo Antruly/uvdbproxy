@@ -288,7 +288,8 @@ void Dashboard::ws_send_update(uvcpp::uvcpp_ws_connection* conn) {
   if (conn == nullptr || !conn->is_open()) return;
   const std::string msg = "{\"type\":\"update\",\"status\":" +
                           build_status_json() + ",\"logs\":" +
-                          build_logs_json(300) + "}";
+                          build_logs_json(300) + ",\"compare\":" +
+                          build_compare_json() + "}";
   conn->send_text(msg.data(), msg.size());
 }
 
@@ -296,7 +297,8 @@ void Dashboard::ws_broadcast() {
   if (ws_clients_.empty()) return;
   const std::string msg = "{\"type\":\"update\",\"status\":" +
                           build_status_json() + ",\"logs\":" +
-                          build_logs_json(300) + "}";
+                          build_logs_json(300) + ",\"compare\":" +
+                          build_compare_json() + "}";
   for (uvcpp::uvcpp_ws_connection* conn : ws_clients_) {
     if (conn != nullptr && conn->is_open()) {
       conn->send_text(msg.data(), msg.size());
@@ -607,6 +609,20 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     if (!post_guard(req, resp)) return;
     route_replica_recompare(req, resp);
   });
+  server_->post("/api/replica/diffsync/start", [this, post_guard](
+                                                 uvcpp::uvcpp_http_request& req,
+                                                 uvcpp::uvcpp_http_response& resp,
+                                                 uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_diffsync_start(req, resp);
+  });
+  server_->post("/api/replica/diffsync", [this, post_guard](
+                                               uvcpp::uvcpp_http_request& req,
+                                               uvcpp::uvcpp_http_response& resp,
+                                               uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_diffsync(req, resp);
+  });
   server_->post("/api/replica/resync", [this, post_guard](
                                           uvcpp::uvcpp_http_request& req,
                                           uvcpp::uvcpp_http_response& resp,
@@ -711,7 +727,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.1 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.2 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -857,7 +873,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.1 console and any existing
+  // `mirror` is kept as an alias so the 0.2.2 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1127,7 +1143,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.1 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.2 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "primary_tls" || member.first == "replica_tls") {
@@ -1140,7 +1156,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.1 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.2 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1501,6 +1517,104 @@ void Dashboard::route_replica_tables(uvcpp::uvcpp_http_request&,
   send_json(resp, status, body, "");
 }
 
+void Dashboard::route_replica_diffsync_start(uvcpp::uvcpp_http_request& req,
+                                             uvcpp::uvcpp_http_response& resp) {
+  std::string table;
+  bool all = true;
+  const std::string raw = req.body.to_string();
+  if (!raw.empty()) {
+    JsonValue body;
+    std::string perr;
+    if (!json_parse(raw, &body, &perr) || !body.is_object()) {
+      send_json(resp, 400, "{\"ok\":false,\"error\":\"请求格式无效\"}", "");
+      return;
+    }
+    if (const JsonValue* t = body.find("table")) {
+      if (!t->is_string() || t->text.empty()) {
+        send_json(resp, 400, "{\"ok\":false,\"error\":\"table 必须是字符串\"}", "");
+        return;
+      }
+      table = t->text;
+      all = false;
+    }
+    if (const JsonValue* a = body.find("all")) {
+      if (!a->is_bool()) {
+        send_json(resp, 400, "{\"ok\":false,\"error\":\"all 必须是布尔值\"}", "");
+        return;
+      }
+      all = a->boolean;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(compare_mu_);
+    if (compare_active_) {
+      send_json(resp, 409,
+                "{\"ok\":false,\"error\":\"已有比对/同步任务在运行，请等待完成或先停止\"}",
+                "");
+      return;
+    }
+    compare_active_ = true;
+    compare_paused_ = false;
+    compare_cancel_ = false;
+    compare_kind_ = "diff";
+    compare_phase_ = "running";
+    compare_current_.clear();
+    compare_total_ = 0;
+    compare_done_ = 0;
+    compare_entries_.clear();
+    compare_logs_.clear();
+    compare_final_body_.clear();
+    compare_error_.clear();
+  }
+  std::thread([this, table, all]() {
+    ReplicaCompareControl ctl;
+    ctl.paused = &compare_paused_;
+    ctl.cancelled = &compare_cancel_;
+    ctl.on_progress = [this](const std::string& phase, int done, int total,
+                             const std::string& cur,
+                             const std::string& entry_json) {
+      std::lock_guard<std::mutex> lock(compare_mu_);
+      if (!cur.empty()) compare_current_ = cur;
+      compare_done_ = done;
+      compare_total_ = total;
+      if (phase == "table_start") {
+        compare_phase_ = "running";
+        compare_logs_.push_back("开始同步表 " + cur);
+      } else if (phase == "table_done") {
+        compare_phase_ = "running";
+        compare_logs_.push_back("完成同步表 " + cur + " (" + std::to_string(done) + "/" + std::to_string(total) + ")");
+      } else if (phase == "start") {
+        compare_logs_.push_back("开始差异同步，共 " + std::to_string(total) + " 个表");
+      } else if (phase == "done") {
+        compare_logs_.push_back("差异同步完成");
+      } else if (phase == "cancelled") {
+        compare_logs_.push_back("差异同步已停止");
+      }
+      if (!entry_json.empty()) compare_entries_.push_back(entry_json);
+    };
+    std::string body;
+    int status = 200;
+    try {
+      status = replica_handle_diffsync(ctx_->cfg(), ctx_->logger(), table, all,
+                                       &body, &ctl);
+    } catch (...) {
+      body = "{\"ok\":false,\"error\":\"sync worker exception\"}";
+      status = 500;
+    }
+    std::lock_guard<std::mutex> lock(compare_mu_);
+    compare_active_ = false;
+    compare_final_body_ = body;
+    if (compare_cancel_.load()) compare_phase_ = "cancelled";
+    else if (status == 200) compare_phase_ = "completed";
+    else { compare_phase_ = "error"; compare_error_ = "HTTP " + std::to_string(status); }
+    compare_current_.clear();
+  }).detach();
+  std::lock_guard<std::mutex> lock(compare_mu_);
+  send_json(resp, 200,
+            "{\"ok\":true,\"active\":true,\"kind\":\"diff\",\"phase\":\"running\"}",
+            "");
+}
+
 void Dashboard::route_replica_recompare(uvcpp::uvcpp_http_request& req,
                                         uvcpp::uvcpp_http_response& resp) {
   // The body is optional: an empty body compares every table in target_db.
@@ -1571,11 +1685,13 @@ void Dashboard::route_replica_compare_start(uvcpp::uvcpp_http_request& req,
     compare_active_ = true;
     compare_paused_ = false;
     compare_cancel_ = false;
+    compare_kind_ = "compare";
     compare_phase_ = "running";
     compare_current_.clear();
     compare_total_ = 0;
     compare_done_ = 0;
     compare_entries_.clear();
+    compare_logs_.clear();
     compare_final_body_.clear();
     compare_error_.clear();
   }
@@ -1590,8 +1706,19 @@ void Dashboard::route_replica_compare_start(uvcpp::uvcpp_http_request& req,
       if (!cur.empty()) compare_current_ = cur;
       compare_done_ = done;
       compare_total_ = total;
-      if (phase == "table_start") compare_phase_ = "running";
-      else if (phase == "table_done") compare_phase_ = "running";
+      if (phase == "table_start") {
+        compare_phase_ = "running";
+        compare_logs_.push_back("开始比对表 " + cur);
+      } else if (phase == "table_done") {
+        compare_phase_ = "running";
+        compare_logs_.push_back("完成比对表 " + cur + " (" + std::to_string(done) + "/" + std::to_string(total) + ")");
+      } else if (phase == "start") {
+        compare_logs_.push_back("开始比对，共 " + std::to_string(total) + " 个表");
+      } else if (phase == "done") {
+        compare_logs_.push_back("比对完成");
+      } else if (phase == "cancelled") {
+        compare_logs_.push_back("比对已停止");
+      }
       if (!entry_json.empty()) compare_entries_.push_back(entry_json);
     };
     std::string body;
@@ -1623,17 +1750,22 @@ void Dashboard::route_replica_compare_start(uvcpp::uvcpp_http_request& req,
   send_json(resp, 200, os.str(), "");
 }
 
-void Dashboard::route_replica_compare_status(uvcpp::uvcpp_http_request&,
-                                             uvcpp::uvcpp_http_response& resp) {
+std::string Dashboard::build_compare_json() {
   std::lock_guard<std::mutex> lock(compare_mu_);
   std::ostringstream os;
-  os << "{\"ok\":true,\"active\":" << (compare_active_ ? "true" : "false")
+  os << "{\"ok\":true,\"kind\":" << json_quote(compare_kind_)
+     << ",\"active\":" << (compare_active_ ? "true" : "false")
      << ",\"phase\":" << json_quote(compare_phase_)
      << ",\"paused\":" << (compare_paused_.load() ? "true" : "false")
      << ",\"total\":" << compare_total_
      << ",\"done\":" << compare_done_
      << ",\"current\":" << json_quote(compare_current_)
-     << ",\"entries\":[";
+     << ",\"logs\":[";
+  for (std::size_t i = 0; i < compare_logs_.size(); ++i) {
+    if (i) os << ",";
+    os << json_quote(compare_logs_[i]);
+  }
+  os << "],\"entries\":[";
   for (std::size_t i = 0; i < compare_entries_.size(); ++i) {
     if (i) os << ",";
     os << compare_entries_[i];
@@ -1648,7 +1780,12 @@ void Dashboard::route_replica_compare_status(uvcpp::uvcpp_http_request&,
     os << ",\"error\":" << json_quote(compare_error_);
   }
   os << "}";
-  send_json(resp, 200, os.str(), "");
+  return os.str();
+}
+
+void Dashboard::route_replica_compare_status(uvcpp::uvcpp_http_request&,
+                                             uvcpp::uvcpp_http_response& resp) {
+  send_json(resp, 200, build_compare_json(), "");
 }
 
 void Dashboard::route_replica_compare_pause(uvcpp::uvcpp_http_request& req,
@@ -1695,6 +1832,48 @@ void Dashboard::route_replica_compare_stop(uvcpp::uvcpp_http_request&,
   compare_phase_ = "stopping";
   send_json(resp, 200,
             "{\"ok\":true,\"active\":true,\"phase\":\"stopping\"}", "");
+}
+
+void Dashboard::route_replica_diffsync(uvcpp::uvcpp_http_request& req,
+                                       uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const JsonValue* confirm = body.find("confirm");
+  if (confirm == nullptr || !confirm->is_bool() || !confirm->boolean) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"差异同步需要 confirm=true\"}", "");
+    return;
+  }
+  const JsonValue* table_v = body.find("table");
+  const JsonValue* all_v = body.find("all");
+  std::string table;
+  bool all = false;
+  if (table_v != nullptr && all_v != nullptr) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"table 和 all 不能同时指定\"}", "");
+    return;
+  }
+  if (table_v != nullptr) {
+    if (!table_v->is_string() || table_v->text.empty()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"table 不能为空\"}", "");
+      return;
+    }
+    table = table_v->text;
+  } else if (all_v != nullptr) {
+    if (!all_v->is_bool() || !all_v->boolean) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"all 必须是 true\"}", "");
+      return;
+    }
+    all = true;
+  } else {
+    all = true;
+  }
+  std::string out;
+  const int status = replica_handle_diffsync(ctx_->cfg(), ctx_->logger(),
+                                             table, all, &out);
+  send_json(resp, status, out, "");
 }
 
 void Dashboard::route_replica_resync(uvcpp::uvcpp_http_request& req,

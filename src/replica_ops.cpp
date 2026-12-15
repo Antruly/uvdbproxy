@@ -5,7 +5,9 @@
 #include <thread>
 #include <cerrno>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -652,6 +654,497 @@ int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
     if (!first) os << ",";
     first = false;
     const std::string entry = compare_entry_json(e);
+    os << entry;
+    ++done;
+    if (control && control->on_progress) {
+      control->on_progress("table_done", done, total, table, entry);
+    }
+  }
+  os << "]}";
+  if (cancelled) {
+    std::string out = os.str();
+    out.replace(0, std::string("{\"ok\":true").size(), "{\"ok\":false");
+    out.insert(out.size() - 1, ",\"cancelled\":true");
+    *body = out;
+    if (control && control->on_progress) {
+      control->on_progress("cancelled", done, total, "", "");
+    }
+    return 200;
+  }
+  *body = os.str();
+  if (control && control->on_progress) {
+    control->on_progress("done", done, total, "", "");
+  }
+  return 200;
+}
+
+namespace {
+
+std::string normalize_ddl(std::string ddl) {
+  // AUTO_INCREMENT=N is a storage detail, not a schema difference.
+  std::size_t pos = 0;
+  while ((pos = ddl.find(" AUTO_INCREMENT=", pos)) != std::string::npos) {
+    std::size_t end = pos + 1;
+    while (end < ddl.size() && ddl[end] != ' ' && ddl[end] != '\n' &&
+           ddl[end] != '\r') {
+      ++end;
+    }
+    ddl.erase(pos, end - pos);
+  }
+  std::string out;
+  out.reserve(ddl.size());
+  bool space = false;
+  for (char c : ddl) {
+    if (c == '\r') continue;
+    if (c == ' ' || c == '\t' || c == '\n') {
+      if (!space) out.push_back(' ');
+      space = true;
+    } else {
+      out.push_back(c);
+      space = false;
+    }
+  }
+  return out;
+}
+
+bool fetch_create_table(UpstreamConnection& conn, const std::string& db,
+                        const std::string& table, std::string* ddl,
+                        uint16_t* error_code, std::string* err) {
+  QueryResult r = conn.run_query("SHOW CREATE TABLE " + quote_ident(table),
+                                 db, nullptr);
+  if (!r.ok) {
+    if (error_code) *error_code = r.error_code;
+    if (err) *err = error_text(r);
+    return false;
+  }
+  if (r.rows.empty() || r.rows[0].cells.size() < 2 ||
+      r.rows[0].cells[1].is_null) {
+    if (error_code) *error_code = 0;
+    if (err) *err = "SHOW CREATE TABLE returned no DDL";
+    return false;
+  }
+  *ddl = r.rows[0].cells[1].value;
+  return true;
+}
+
+std::string schema_signature(UpstreamConnection& conn, const std::string& db,
+                             const std::string& table, std::string* err) {
+  std::ostringstream os;
+  QueryResult cols = conn.run_query("SHOW COLUMNS FROM " + quote_ident(table),
+                                    db, nullptr);
+  if (!cols.ok) { *err = error_text(cols); return ""; }
+  for (const Row& row : cols.rows) {
+    for (const Cell& c : row.cells) {
+      if (c.is_null) os << "NULL";
+      else os << c.value;
+      os << "\x1f";
+    }
+    os << "\x1e";
+  }
+  QueryResult idx = conn.run_query("SHOW INDEX FROM " + quote_ident(table),
+                                   db, nullptr);
+  if (!idx.ok) { *err = error_text(idx); return ""; }
+  std::vector<std::string> lines;
+  for (const Row& row : idx.rows) {
+    std::string line;
+    for (const Cell& c : row.cells) {
+      if (c.is_null) line += "NULL";
+      else line += c.value;
+      line += "\x1f";
+    }
+    lines.push_back(line);
+  }
+  std::sort(lines.begin(), lines.end());
+  for (const std::string& line : lines) os << line << "\x1e";
+  return os.str();
+}
+
+bool fetch_primary_key_columns(UpstreamConnection& conn, const std::string& db,
+                               const std::string& table,
+                               std::vector<std::string>* keys,
+                               std::string* err) {
+  keys->clear();
+  QueryResult r = conn.run_query(
+      "SHOW KEYS FROM " + quote_ident(table) + " WHERE Key_name='PRIMARY'", db,
+      nullptr);
+  if (!r.ok) { *err = error_text(r); return false; }
+  int col_idx = -1;
+  for (std::size_t i = 0; i < r.columns.size(); ++i) {
+    if (r.columns[i].name == "Column_name") col_idx = static_cast<int>(i);
+  }
+  if (col_idx < 0) {
+    for (const Row& row : r.rows) {
+      if (row.cells.size() > 4 && !row.cells[4].is_null)
+        keys->push_back(row.cells[4].value);
+    }
+    return true;
+  }
+  for (const Row& row : r.rows) {
+    if (static_cast<std::size_t>(col_idx) < row.cells.size() &&
+        !row.cells[col_idx].is_null) {
+      keys->push_back(row.cells[col_idx].value);
+    }
+  }
+  return true;
+}
+
+std::string row_key(const Row& row, const std::vector<std::size_t>& idx) {
+  std::string key;
+  for (std::size_t i : idx) {
+    if (i >= row.cells.size() || row.cells[i].is_null) {
+      key += "N;";
+    } else {
+      key += "V";
+      key += std::to_string(row.cells[i].value.size());
+      key += ":";
+      key += row.cells[i].value;
+      key += ";";
+    }
+  }
+  return key;
+}
+
+std::string sql_literal(UpstreamConnection& dst, const Cell& c) {
+  if (c.is_null) return "NULL";
+  return "'" + dst.escape_string(c.value) + "'";
+}
+
+std::string diff_entry_json(const std::string& table, const std::string& action,
+                            uint64_t inserted, uint64_t updated,
+                            uint64_t deleted, bool structure_changed,
+                            const std::string& error) {
+  std::ostringstream os;
+  os << "{\"table\":" << json_quote(table) << ",\"action\":" << json_quote(action)
+     << ",\"inserted\":" << inserted << ",\"updated\":" << updated
+     << ",\"deleted\":" << deleted
+     << ",\"structure_changed\":" << (structure_changed ? "true" : "false")
+     << ",\"ok\":" << (error.empty() ? "true" : "false")
+     << ",\"error\":" << nullable(error) << "}";
+  return os.str();
+}
+
+bool exec_sql(UpstreamConnection& conn, const std::string& sql,
+              const std::string& db, std::string* err) {
+  QueryResult r = conn.run_query(sql, db, nullptr);
+  if (!r.ok) {
+    *err = error_text(r);
+    return false;
+  }
+  return true;
+}
+
+bool copy_rows_all(UpstreamConnection& primary, UpstreamConnection& replica,
+                   const std::string& sdb, const std::string& ddb,
+                   const std::string& table, uint64_t* copied,
+                   std::string* err) {
+  QueryResult rows = primary.run_query("SELECT * FROM " + quote_ident(table),
+                                       sdb, nullptr);
+  if (!rows.ok) { *err = "primary SELECT failed: " + error_text(rows); return false; }
+  if (rows.rows.empty()) { *copied = 0; return true; }
+  std::vector<std::string> cols;
+  for (const ColumnDef& c : rows.columns) cols.push_back(c.name);
+  if (cols.empty()) { *err = "SELECT returned no columns"; return false; }
+  std::string col_list;
+  for (std::size_t i = 0; i < cols.size(); ++i) {
+    if (i) col_list += ",";
+    col_list += quote_ident(cols[i]);
+  }
+  const std::string prefix = "INSERT INTO " + quote_ident(ddb) + "." +
+                             quote_ident(table) + " (" + col_list + ") VALUES (";
+  if (!exec_sql(replica, "BEGIN", ddb, err)) return false;
+  uint64_t n = 0;
+  for (const Row& row : rows.rows) {
+    std::string sql = prefix;
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+      if (i) sql += ",";
+      const Cell empty;
+      sql += sql_literal(replica, i < row.cells.size() ? row.cells[i] : empty);
+    }
+    sql += ")";
+    if (!exec_sql(replica, sql, ddb, err)) {
+      std::string ignored;
+      exec_sql(replica, "ROLLBACK", ddb, &ignored);
+      return false;
+    }
+    ++n;
+    if (n % 200 == 0) {
+      if (!exec_sql(replica, "COMMIT", ddb, err)) return false;
+      if (!exec_sql(replica, "BEGIN", ddb, err)) return false;
+    }
+  }
+  if (!exec_sql(replica, "COMMIT", ddb, err)) return false;
+  *copied = n;
+  return true;
+}
+
+bool sync_rows_diff(UpstreamConnection& primary, UpstreamConnection& replica,
+                    const std::string& sdb, const std::string& ddb,
+                    const std::string& table, uint64_t* inserted,
+                    uint64_t* updated, uint64_t* deleted, std::string* err) {
+  *inserted = *updated = *deleted = 0;
+  QueryResult cols_q = primary.run_query("SHOW COLUMNS FROM " + quote_ident(table),
+                                         sdb, nullptr);
+  if (!cols_q.ok) { *err = error_text(cols_q); return false; }
+  std::vector<std::string> cols;
+  for (const Row& row : cols_q.rows) {
+    if (!row.cells.empty() && !row.cells[0].is_null) cols.push_back(row.cells[0].value);
+  }
+  if (cols.empty()) { *err = "table has no columns"; return false; }
+  std::vector<std::string> keys;
+  if (!fetch_primary_key_columns(primary, sdb, table, &keys, err)) return false;
+  QueryResult prows = primary.run_query("SELECT * FROM " + quote_ident(table), sdb, nullptr);
+  if (!prows.ok) { *err = "primary SELECT failed: " + error_text(prows); return false; }
+  QueryResult rrows = replica.run_query("SELECT * FROM " + quote_ident(table), ddb, nullptr);
+  if (!rrows.ok) { *err = "replica SELECT failed: " + error_text(rrows); return false; }
+
+  std::string col_list;
+  for (std::size_t i = 0; i < cols.size(); ++i) {
+    if (i) col_list += ",";
+    col_list += quote_ident(cols[i]);
+  }
+  const std::string qualified = quote_ident(ddb) + "." + quote_ident(table);
+  if (keys.empty()) {
+    // No primary key: compare whole rows; replace all rows without dropping
+    // the table when any row differs.
+    std::vector<std::string> ps, rs;
+    for (const Row& r : prows.rows) {
+      std::string sig;
+      for (const Cell& c : r.cells) {
+        sig += c.is_null ? "N;" : ("V" + std::to_string(c.value.size()) + ":" + c.value + ";");
+      }
+      ps.push_back(sig);
+    }
+    for (const Row& r : rrows.rows) {
+      std::string sig;
+      for (const Cell& c : r.cells) {
+        sig += c.is_null ? "N;" : ("V" + std::to_string(c.value.size()) + ":" + c.value + ";");
+      }
+      rs.push_back(sig);
+    }
+    std::sort(ps.begin(), ps.end());
+    std::sort(rs.begin(), rs.end());
+    if (ps == rs) return true;
+    if (!exec_sql(replica, "BEGIN", ddb, err)) return false;
+    if (!exec_sql(replica, "DELETE FROM " + qualified, ddb, err)) {
+      std::string ignored; exec_sql(replica, "ROLLBACK", ddb, &ignored); return false;
+    }
+    const std::string prefix = "INSERT INTO " + qualified + " (" + col_list + ") VALUES (";
+    for (const Row& row : prows.rows) {
+      std::string sql = prefix;
+      for (std::size_t i = 0; i < cols.size(); ++i) {
+        if (i) sql += ",";
+        const Cell empty;
+        sql += sql_literal(replica, i < row.cells.size() ? row.cells[i] : empty);
+      }
+      sql += ")";
+      if (!exec_sql(replica, sql, ddb, err)) {
+        std::string ignored; exec_sql(replica, "ROLLBACK", ddb, &ignored); return false;
+      }
+    }
+    if (!exec_sql(replica, "COMMIT", ddb, err)) return false;
+    *deleted = rrows.rows.size();
+    *inserted = prows.rows.size();
+    return true;
+  }
+
+  std::vector<std::size_t> key_idx;
+  for (const std::string& k : keys) {
+    std::size_t idx = cols.size();
+    for (std::size_t i = 0; i < cols.size(); ++i) if (cols[i] == k) { idx = i; break; }
+    if (idx == cols.size()) { *err = "primary key column not found: " + k; return false; }
+    key_idx.push_back(idx);
+  }
+  std::map<std::string, Row> rmap;
+  for (const Row& r : rrows.rows) rmap[row_key(r, key_idx)] = r;
+  std::set<std::string> seen;
+  std::vector<std::string> stmts;
+  for (const Row& r : prows.rows) {
+    const std::string k = row_key(r, key_idx);
+    seen.insert(k);
+    auto it = rmap.find(k);
+    if (it == rmap.end()) {
+      std::string sql = "INSERT INTO " + qualified + " (" + col_list + ") VALUES (";
+      for (std::size_t i = 0; i < cols.size(); ++i) {
+        if (i) sql += ",";
+        const Cell empty;
+        sql += sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+      }
+      sql += ")";
+      stmts.push_back(sql);
+      ++(*inserted);
+      continue;
+    }
+    bool same = r.cells.size() == it->second.cells.size();
+    if (same) {
+      for (std::size_t i = 0; i < r.cells.size(); ++i) {
+        if (r.cells[i].is_null != it->second.cells[i].is_null ||
+            (!r.cells[i].is_null && r.cells[i].value != it->second.cells[i].value)) {
+          same = false; break;
+        }
+      }
+    }
+    if (same) continue;
+    std::string sql = "UPDATE " + qualified + " SET ";
+    bool first = true;
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+      if (std::find(key_idx.begin(), key_idx.end(), i) != key_idx.end()) continue;
+      if (!first) sql += ",";
+      first = false;
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" + sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    if (first) continue;
+    sql += " WHERE ";
+    for (std::size_t j = 0; j < key_idx.size(); ++j) {
+      if (j) sql += " AND ";
+      const std::size_t i = key_idx[j];
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" + sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    stmts.push_back(sql);
+    ++(*updated);
+  }
+  for (const auto& kv : rmap) {
+    if (seen.find(kv.first) != seen.end()) continue;
+    const Row& r = kv.second;
+    std::string sql = "DELETE FROM " + qualified + " WHERE ";
+    for (std::size_t j = 0; j < key_idx.size(); ++j) {
+      if (j) sql += " AND ";
+      const std::size_t i = key_idx[j];
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" + sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    stmts.push_back(sql);
+    ++(*deleted);
+  }
+  if (stmts.empty()) return true;
+  if (!exec_sql(replica, "BEGIN", ddb, err)) return false;
+  for (const std::string& sql : stmts) {
+    if (!exec_sql(replica, sql, ddb, err)) {
+      std::string ignored; exec_sql(replica, "ROLLBACK", ddb, &ignored);
+      return false;
+    }
+  }
+  if (!exec_sql(replica, "COMMIT", ddb, err)) return false;
+  return true;
+}
+
+}  // namespace
+
+int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
+                            const std::string& requested_table, bool all,
+                            std::string* body,
+                            const ReplicaCompareControl* control) {
+  std::lock_guard<std::mutex> lock(g_replica_ops_mu);
+  if (replica_same_target(cfg)) {
+    *body = "{\"ok\":false,\"error\":\"拒绝同步：主库和从库指向同一个 host:port 和数据库\"}";
+    return 400;
+  }
+  std::string err;
+  UpstreamConnection primary;
+  UpstreamConnection replica;
+  if (!connect_primary(cfg, &primary, &err) ||
+      !connect_replica(cfg, &replica, &err)) {
+    *body = "{\"ok\":false,\"error\":" + json_quote(err) + "}";
+    return 500;
+  }
+  const std::string sdb = source_db(cfg);
+  const std::string ddb = dest_db(cfg);
+  std::vector<std::string> ptables;
+  if (!fetch_tables(primary, sdb, &ptables, &err)) {
+    *body = "{\"ok\":false,\"error\":" +
+            json_quote("primary SHOW TABLES failed: " + err) + "}";
+    return 500;
+  }
+  std::vector<std::string> targets;
+  if (all || requested_table.empty()) {
+    targets = ptables;
+  } else {
+    if (!contains(ptables, requested_table)) {
+      *body = "{\"ok\":false,\"error\":\"table not found on primary\"}";
+      return 400;
+    }
+    targets.push_back(requested_table);
+  }
+  const int total = static_cast<int>(targets.size());
+  if (control && control->on_progress) {
+    control->on_progress("start", 0, total, "", "");
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"tables\":[";
+  bool first = true;
+  int done = 0;
+  bool cancelled = false;
+  for (const std::string& table : targets) {
+    if (control && control->cancelled && control->cancelled->load()) {
+      cancelled = true; break;
+    }
+    if (control && control->paused) {
+      while (control->paused->load() &&
+             !(control->cancelled && control->cancelled->load())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (control->cancelled && control->cancelled->load()) {
+        cancelled = true; break;
+      }
+    }
+    if (control && control->on_progress) {
+      control->on_progress("table_start", done, total, table, "");
+    }
+    std::string action = "unchanged";
+    uint64_t inserted = 0, updated = 0, deleted = 0;
+    bool structure_changed = false;
+    std::string terr;
+    std::string pddl, rddl;
+    uint16_t rcode = 0;
+    if (!fetch_create_table(primary, sdb, table, &pddl, nullptr, &terr)) {
+      action = "error";
+    } else {
+      bool has_replica = fetch_create_table(replica, ddb, table, &rddl, &rcode, &terr);
+      bool structure_same = false;
+      if (has_replica) {
+        std::string p_sig = schema_signature(primary, sdb, table, &terr);
+        std::string r_sig = schema_signature(replica, ddb, table, &terr);
+        structure_same = !p_sig.empty() && p_sig == r_sig;
+      } else if (rcode == 1146 || err.find("1146") != std::string::npos) {
+        has_replica = false;
+        terr.clear();
+      } else if (rcode != 1146) {
+        // Treat a missing-table error as absent; other errors are real.
+        if (terr.find("1146") == std::string::npos) {
+          action = "error";
+        } else {
+          terr.clear();
+        }
+      }
+      if (action != "error") {
+        if (!has_replica || !structure_same) {
+          structure_changed = has_replica;
+          action = has_replica ? "structure_recreated" : "created";
+          if (has_replica && !exec_sql(replica, "DROP TABLE IF EXISTS " + quote_ident(ddb) + "." + quote_ident(table), ddb, &terr)) {
+            action = "error";
+          } else if (!exec_sql(replica, pddl, ddb, &terr)) {
+            action = "error";
+          } else if (!copy_rows_all(primary, replica, sdb, ddb, table, &inserted, &terr)) {
+            action = "error";
+          }
+        } else {
+          if (!sync_rows_diff(primary, replica, sdb, ddb, table, &inserted, &updated, &deleted, &terr)) {
+            action = "error";
+          } else if (inserted == 0 && updated == 0 && deleted == 0) {
+            action = "unchanged";
+          } else {
+            action = "rows_synced";
+          }
+        }
+      }
+    }
+    audit(logger, "diffsync", table, inserted + updated + deleted,
+          action, terr);
+    if (!first) os << ",";
+    first = false;
+    const std::string entry = diff_entry_json(table, action, inserted, updated,
+                                              deleted, structure_changed, terr);
     os << entry;
     ++done;
     if (control && control->on_progress) {

@@ -117,8 +117,12 @@ class Dashboard {
                                    uvcpp::uvcpp_http_response& resp);
   void route_replica_compare_stop(uvcpp::uvcpp_http_request& req,
                                   uvcpp::uvcpp_http_response& resp);
+  void route_replica_diffsync_start(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp);
   void route_replica_resync(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
+  void route_replica_diffsync(uvcpp::uvcpp_http_request& req,
+                              uvcpp::uvcpp_http_response& resp);
   void route_sql(uvcpp::uvcpp_http_request& req,
                  uvcpp::uvcpp_http_response& resp);
   void route_analysis(uvcpp::uvcpp_http_request& req,
@@ -154,6 +158,9 @@ class Dashboard {
   std::vector<std::string> compare_entries_;
   std::string compare_final_body_;
   std::string compare_error_;
+  std::string compare_kind_ = "compare";
+  std::vector<std::string> compare_logs_;
+  std::string build_compare_json();
 };
 
 }  // namespace mdp
