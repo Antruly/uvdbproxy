@@ -284,6 +284,75 @@ bool Dashboard::parse_body(uvcpp::uvcpp_http_request& req,
   return true;
 }
 
+void Dashboard::ws_send_update(uvcpp::uvcpp_ws_connection* conn) {
+  if (conn == nullptr || !conn->is_open()) return;
+  const std::string msg = "{\"type\":\"update\",\"status\":" +
+                          build_status_json() + ",\"logs\":" +
+                          build_logs_json(300) + "}";
+  conn->send_text(msg.data(), msg.size());
+}
+
+void Dashboard::ws_broadcast() {
+  if (ws_clients_.empty()) return;
+  const std::string msg = "{\"type\":\"update\",\"status\":" +
+                          build_status_json() + ",\"logs\":" +
+                          build_logs_json(300) + "}";
+  for (uvcpp::uvcpp_ws_connection* conn : ws_clients_) {
+    if (conn != nullptr && conn->is_open()) {
+      conn->send_text(msg.data(), msg.size());
+    }
+  }
+}
+
+void Dashboard::ws_start() {
+  if (server_ == nullptr || ws_server_) return;
+  ws_server_.reset(new uvcpp::uvcpp_ws_server(server_));
+  ws_server_->on_connection([this](uvcpp::uvcpp_ws_connection* conn) {
+    if (conn == nullptr) return;
+    ws_clients_.push_back(conn);
+    conn->on_text([](const std::string&) {});
+    conn->on_close([this, conn](uvcpp::ws_close_code, const std::string&) {
+      ws_clients_.erase(
+          std::remove(ws_clients_.begin(), ws_clients_.end(), conn),
+          ws_clients_.end());
+      if (ws_clients_.empty() && ws_timer_active_ && ws_timer_) {
+        ws_timer_->stop();
+        ws_timer_active_ = false;
+      }
+    });
+    if (!ws_timer_ && server_->get_tcp_server() != nullptr) {
+      uvcpp::uvcpp_loop* loop = server_->get_tcp_server()->get_loop();
+      if (loop != nullptr) {
+        ws_timer_.reset(new uvcpp::uvcpp_timer(loop));
+        if (ws_timer_->init() == 0) {
+          ws_timer_->start([this](uvcpp::uvcpp_timer*) { ws_broadcast(); },
+                           1000, 1000);
+          ws_timer_active_ = true;
+        }
+      }
+    } else if (ws_timer_ && !ws_timer_active_) {
+      ws_timer_->start([this](uvcpp::uvcpp_timer*) { ws_broadcast(); }, 1000,
+                       1000);
+      ws_timer_active_ = true;
+    }
+    ws_send_update(conn);
+  });
+  server_->on_upgrade([this](uvcpp::uvcpp_http_request& req,
+                             uvcpp::uvcpp_tcp_client* client) {
+    if (client == nullptr) return;
+    if (path_of(req.url) != "/api/ws") {
+      client->close();
+      return;
+    }
+    std::string user;
+    if (!session_ok(req, &user) || !origin_rejection(req).empty()) {
+      client->close();
+      return;
+    }
+    ws_server_->handle_upgrade(req, client);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // start()
 // ---------------------------------------------------------------------------
@@ -493,6 +562,7 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     *err = "dashboard listen failed: code " + std::to_string(listen_rc);
     return false;
   }
+  ws_start();
   thread_ = std::thread([this]() { server_->run(); });
   started_ = true;
   return true;
@@ -668,8 +738,7 @@ void Dashboard::route_healthz(uvcpp::uvcpp_http_request&,
 // Status
 // ---------------------------------------------------------------------------
 
-void Dashboard::route_status(uvcpp::uvcpp_http_request&,
-                             uvcpp::uvcpp_http_response& resp) {
+std::string Dashboard::build_status_json() {
   const Config& cfg = ctx_->cfg();
   const FailureState* state = ctx_->state();
   const Stats& stats = ctx_->stats();
@@ -735,7 +804,12 @@ void Dashboard::route_status(uvcpp::uvcpp_http_request&,
      << ",\"writes_failed\":" << stats.writes_failed
      << ",\"primary_only\":" << stats.primary_only
      << ",\"unsupported\":" << stats.unsupported << "}}";
-  send_json(resp, 200, os.str(), "");
+  return os.str();
+}
+
+void Dashboard::route_status(uvcpp::uvcpp_http_request&,
+                             uvcpp::uvcpp_http_response& resp) {
+  send_json(resp, 200, build_status_json(), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +867,14 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_int("replica_port", cfg.mirror.port, lookup("replica"));
   add_str("replica_user", cfg.mirror.user, lookup("replica"));
   add_str("replica_db", cfg.mirror.db, lookup("replica"));
+  add_str("primary_tls", cfg.primary.tls_mode, lookup("primary"));
+  add_str("primary_tls_ca", cfg.primary.tls_ca, lookup("primary"));
+  add_str("primary_sql_mode", cfg.primary.session_sql_mode, lookup("primary"));
+  add_str("replica_tls", cfg.mirror.tls_mode, lookup("replica"));
+  add_str("replica_tls_ca", cfg.mirror.tls_ca, lookup("replica"));
+  add_str("replica_sql_mode", cfg.mirror.session_sql_mode, lookup("replica"));
+  add_int("read_join_ms", cfg.read_join_ms, lookup("read_join_ms"));
+  add_int("write_timeout_ms", cfg.write_timeout_ms, lookup("write_timeout_ms"));
 }
 
 }  // namespace
@@ -842,6 +924,14 @@ bool map_config_field(const std::string& name, std::string* key,
       {"replica_port", "PROXY_MIRROR_PORT"},
       {"replica_user", "PROXY_MIRROR_USER"},
       {"replica_db", "PROXY_MIRROR_DB"},
+      {"primary_tls", "PROXY_PRIMARY_TLS"},
+      {"primary_tls_ca", "PROXY_PRIMARY_TLS_CA"},
+      {"primary_sql_mode", "PROXY_PRIMARY_SQL_MODE"},
+      {"replica_tls", "PROXY_MIRROR_TLS"},
+      {"replica_tls_ca", "PROXY_MIRROR_TLS_CA"},
+      {"replica_sql_mode", "PROXY_MIRROR_SQL_MODE"},
+      {"read_join_ms", "PROXY_READ_JOIN_MS"},
+      {"write_timeout_ms", "PROXY_WRITE_TIMEOUT_MS"},
   };
   for (const auto& m : kMap) {
     if (name == m.field) {
@@ -860,12 +950,15 @@ bool map_config_field(const std::string& name, std::string* key,
 
 bool is_int_field(const std::string& field) {
   return field == "listen_port" || field == "web_port" ||
-         field == "primary_port" || field == "replica_port";
+         field == "primary_port" || field == "replica_port" ||
+         field == "read_join_ms" || field == "write_timeout_ms";
 }
 
 bool numeric_in_range(const std::string& field, long v, std::string* err) {
   long lo = 1, hi = 65535;
   if (field == "web_port") lo = 0;
+  if (field == "read_join_ms") { lo = 0; hi = 3600000; }
+  if (field == "write_timeout_ms") { lo = 1; hi = 86400000; }
   if (v < lo || v > hi) {
     *err = field + " 超出范围";
     return false;
@@ -925,10 +1018,16 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
       }
       value = std::to_string(v);
     } else if (member.first == "mode") {
-      if (value != "mirror_test" && value != "read_write_split" &&
-          value != "failover") {
+      if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"mode 取值无效\"}", "");
+                  "{\"ok\":false,\"error\":\"0.1.0 仅支持 mode=mirror_test\"}", "");
+        return;
+      }
+    } else if (member.first == "primary_tls" || member.first == "replica_tls") {
+      if (value != "disabled" && value != "required" &&
+          value != "verify_ca" && value != "verify_identity") {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"TLS 模式无效\"}", "");
         return;
       }
     } else if (member.first == "primary_engine") {
@@ -1010,9 +1109,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
 // Existing routes (session-protected by start())
 // ---------------------------------------------------------------------------
 
-void Dashboard::route_logs(uvcpp::uvcpp_http_request& req,
-                           uvcpp::uvcpp_http_response& resp) {
-  int limit = std::atoi(query_value(req.url, "limit", "200").c_str());
+std::string Dashboard::build_logs_json(int limit) {
   if (limit <= 0) limit = 200;
   if (limit > 1000) limit = 1000;
 
@@ -1040,7 +1137,13 @@ void Dashboard::route_logs(uvcpp::uvcpp_http_request& req,
     os << json_quote(lines[i]);
   }
   os << "],\"error\":" << nullable(read_error) << "}";
-  send_json(resp, 200, os.str(), "");
+  return os.str();
+}
+
+void Dashboard::route_logs(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp) {
+  int limit = std::atoi(query_value(req.url, "limit", "200").c_str());
+  send_json(resp, 200, build_logs_json(limit), "");
 }
 
 void Dashboard::route_failure(uvcpp::uvcpp_http_request&,

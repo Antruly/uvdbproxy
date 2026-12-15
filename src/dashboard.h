@@ -4,8 +4,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <web/uvcpp_http_server.h>
+#include <handle/uvcpp_timer.h>
+#include <web/uvcpp_ws_server.h>
 
 #include "auth.h"
 #include "config.h"
@@ -68,6 +71,11 @@ class Dashboard {
                      uvcpp::uvcpp_http_response& resp);
   void route_status(uvcpp::uvcpp_http_request& req,
                     uvcpp::uvcpp_http_response& resp);
+  std::string build_status_json();
+  std::string build_logs_json(int limit);
+  void ws_start();
+  void ws_broadcast();
+  void ws_send_update(uvcpp::uvcpp_ws_connection* conn);
   void route_config_get(uvcpp::uvcpp_http_request& req,
                         uvcpp::uvcpp_http_response& resp);
   void route_config_put(uvcpp::uvcpp_http_request& req,
@@ -111,6 +119,10 @@ class Dashboard {
   // by the Host-header check to reject cross-site requests.
   std::string bound_web_host_;
   int bound_web_port_ = 0;
+  std::unique_ptr<uvcpp::uvcpp_ws_server> ws_server_;
+  std::unique_ptr<uvcpp::uvcpp_timer> ws_timer_;
+  bool ws_timer_active_ = false;
+  std::vector<uvcpp::uvcpp_ws_connection*> ws_clients_;
 };
 
 }  // namespace mdp
