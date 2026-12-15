@@ -160,11 +160,40 @@ struct CompareEntry {
   uint64_t primary_rows = 0;
   uint64_t replica_rows = 0;
   bool checksum_available = false;
+  bool rows_equal = false;
   std::string primary_checksum;
   std::string replica_checksum;
   std::string checksum_note;
+  uint64_t first_mismatch_row = 0;
   std::string error;
 };
+
+bool fetch_all_rows(UpstreamConnection& conn, const std::string& db,
+                    const std::string& table, QueryResult* out,
+                    std::string* err) {
+  return run_sql(conn, "SELECT * FROM " + quote_ident(table), db, out, err);
+}
+
+// Length-prefixed canonical encoding of one row. Unlike CHECKSUM TABLE, this
+// compares only the data values and does not depend on a storage engine's
+// checksum implementation (MySQL and Wodenbase produce different checksums
+// for identical rows, so checksum equality is not a cross-engine contract).
+std::string row_signature(const Row& row) {
+  std::string out;
+  out.reserve(row.cells.size() * 16);
+  for (const Cell& c : row.cells) {
+    if (c.is_null) {
+      out += "N;";
+    } else {
+      out += "V";
+      out += std::to_string(c.value.size());
+      out += ":";
+      out += c.value;
+      out += ";";
+    }
+  }
+  return out;
+}
 
 CompareEntry compare_table(UpstreamConnection& primary,
                            UpstreamConnection& replica, const Config& cfg,
@@ -203,14 +232,55 @@ CompareEntry compare_table(UpstreamConnection& primary,
   if (rcs.available) e.replica_checksum = rcs.value;
 
   e.checksum_available = pcs.available && rcs.available;
-  if (!pcs.available || !rcs.available) {
-    e.checksum_note = "checksum unavailable";
+
+  // Compare actual row values, not CHECKSUM TABLE: different MySQL-protocol
+  // engines (for example MySQL vs Wodenbase) checksum identical rows
+  // differently. Sorting the canonical signatures makes the comparison
+  // independent of row order and of the storage engine.
+  QueryResult prows;
+  QueryResult rrows;
+  if (!fetch_all_rows(primary, sdb, table, &prows, &err)) {
+    e.error = "primary SELECT failed: " + err;
+    return e;
   }
-  if (e.checksum_available) {
-    e.equal = e.primary_rows == e.replica_rows &&
-              pcs.value == rcs.value;
+  if (!fetch_all_rows(replica, ddb, table, &rrows, &err)) {
+    if (err.find("1146") != std::string::npos) {
+      e.replica_exists = false;
+      e.equal = false;
+      return e;
+    }
+    e.error = "replica SELECT failed: " + err;
+    return e;
+  }
+  std::vector<std::string> psigs;
+  std::vector<std::string> rsigs;
+  psigs.reserve(prows.rows.size());
+  rsigs.reserve(rrows.rows.size());
+  for (const Row& r : prows.rows) psigs.push_back(row_signature(r));
+  for (const Row& r : rrows.rows) rsigs.push_back(row_signature(r));
+  std::sort(psigs.begin(), psigs.end());
+  std::sort(rsigs.begin(), rsigs.end());
+  e.rows_equal = psigs == rsigs;
+  e.equal = e.rows_equal;
+  if (pcs.available && rcs.available) {
+    if (pcs.value != rcs.value && e.rows_equal) {
+      e.checksum_note = "checksums differ between engines; row values equal";
+    } else if (pcs.value != rcs.value) {
+      e.checksum_note = "checksums differ and row values differ";
+    }
   } else {
-    e.equal = e.primary_rows == e.replica_rows;
+    e.checksum_note = "checksum unavailable; rows compared";
+  }
+  // Locate the first differing row (by row number, not identity) for a useful
+  // bug report. Both lists are sorted, so this is only a hint, not a key.
+  if (!e.rows_equal) {
+    const std::size_t n = std::min(psigs.size(), rsigs.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (psigs[i] != rsigs[i]) {
+        e.first_mismatch_row = static_cast<uint64_t>(i);
+        break;
+      }
+    }
   }
   return e;
 }
@@ -229,6 +299,8 @@ std::string compare_entry_json(const CompareEntry& e) {
      << (e.replica_checksum.empty() ? "null" : json_quote(e.replica_checksum))
      << ",\"checksum_available\":"
      << (e.checksum_available ? "true" : "false")
+     << ",\"rows_equal\":" << (e.rows_equal ? "true" : "false")
+     << ",\"first_mismatch_row\":" << e.first_mismatch_row
      << ",\"checksum_note\":" << nullable(e.checksum_note)
      << ",\"error\":" << nullable(e.error) << "}";
   return os.str();

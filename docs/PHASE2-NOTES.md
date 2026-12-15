@@ -22,7 +22,7 @@
   p50/p95/max、Top slow、队列丢弃数。
 - `GET /api/sql/export.csv`：导出当前过滤结果。
 - `GET /api/replica/tables`：目标库表清单及从库是否存在。
-- `POST /api/replica/recompare`：`{"table":"t"}` 或全部表；`CHECKSUM TABLE` + 行数比对。
+- `POST /api/replica/recompare`：`{"table":"t"}` 或全部表；逐行值比较（`CHECKSUM TABLE` 仅作参考，不跨引擎比较）。
 - `POST /api/replica/resync`：`{"table":"t","confirm":true}` 或 `{"all":true,"confirm":true}`；
   只从主库 `SHOW CREATE TABLE` / `SELECT *`，只向从库 `DROP/CREATE/INSERT`；
   主从相同 `host:port+db` 拒绝，避免删除主库表。
@@ -55,7 +55,7 @@
 
 ## 已知限制
 
-- resync 把主库整表读入内存（`SELECT *`），超大表需分批流式；BLOB 文本按 hex 字面量，
+- resync/recompare 把主库整表读入内存（`SELECT *`），超大表需分批流式；BLOB 文本按 hex 字面量，
   GEOMETRY/特殊类型未逐一验证。
 - resync 逐表持有进程级互斥锁，期间其他重比对/重同步请求串行等待。
 - resync 的 CREATE 直接执行主库 DDL；如果 DDL 自带库名或依赖未选中的外键表，可能失败并回报。

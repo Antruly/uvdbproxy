@@ -19,6 +19,7 @@
   SQL 数据列表（筛选/分页/详情抽屉）、数据分析图表、配置编辑（不展示密码，保存提示重启）
 - 控制台页面：概览、代理控制、数据列表、数据分析、设置
 - 从库重新比对与表重同步接口：`/api/replica/tables`、`/api/replica/recompare`、`/api/replica/resync`
+  （逐行值比较，兼容 MySQL 与 Wodenbase 不同 checksum 实现）
   （只读主库、只写从库、需确认；主从同 host:port+db 时拒绝）
 - 显式事务按顺序镜像到从库（BEGIN/writes/COMMIT/ROLLBACK）；事务内读只走主库
 - 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接
