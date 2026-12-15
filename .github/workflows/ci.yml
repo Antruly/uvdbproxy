@@ -54,7 +54,7 @@ jobs:
             -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
           for i in $(seq 1 60); do
-            docker exec uvdbproxy-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1 && break
+            docker exec uvdbproxy-mysql mysql -uroot -proot -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
           done
           docker exec uvdbproxy-mysql mysql -uroot -proot -e \
