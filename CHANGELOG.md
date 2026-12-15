@@ -1,6 +1,8 @@
 # 更新日志
 
-## 0.1.0 — 开发中（未发布）
+## 0.2.0 — 2026-12-16（首个正式发布）
+
+0.1.0 开发版的功能汇总；Windows x64 与 Linux x64 发布包由 GitHub Actions 构建。
 
 已实现的基础：
 
@@ -33,8 +35,10 @@
 - 新增 `/api/ws` WebSocket 实时推送（需登录 Cookie）；控制页提供显式开关，开启后每秒推送状态与日志，关闭/断开回退 5 秒轮询
 - 设置页配置按通用/主库/从库分组；新增主从 TLS 模式/CA、sql_mode、read_join_ms、write_timeout_ms 配置项；mode 仅允许 mirror_test
 - 预处理语句兼容支持（COM_STMT_PREPARE/EXECUTE/CLOSE/RESET/SEND_LONG_DATA），SELECT 返回列元数据；多表 UPDATE/DELETE 路由修复；上游 TLS 支持 required/verify_ca/verify_identity
+- 配置写入增加拓扑校验：主库/从库相同 host+port 拒绝；listen_port=web_port 拒绝；上游指向本机监听/控制台端口拒绝（识别 localhost/127.x/::1/0.0.0.0）
+- 设置页支持主/从密码 write-only 写入（留空不修改，不回显，写入 proxy.ini）；首次启动只要求先在 /setup 设置管理员/代理账号，之后可在设置页配置连接并重启生效
 
-尚未实现，计划在 0.1.x 后续完成：
+尚未实现，计划在 0.2.x 后续完成：
 
 - 从库同步独立 worker/有界队列（目前主库响应可能等待从库）
 - 模式 B 读写分离、模式 C 容灾

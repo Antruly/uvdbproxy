@@ -1,0 +1,35 @@
+# uvdbproxy 0.2.0 Windows example configuration
+# Copy to proxy.ini and edit before first start.
+[proxy]
+listen_host = 127.0.0.1
+listen_port = 3307
+web_host = 127.0.0.1
+web_port = 3308
+mode = mirror_test
+# Windows path: relative to this directory (run.bat changes to its own dir)
+data_dir = data
+allow_remote = 0
+primary_engine = mysql
+# mysql is validated; mariadb / wodenbase are experimental replica engines
+replica_engine = mysql
+target_db = appdb
+
+[primary]
+engine = mysql
+host = 127.0.0.1
+port = 3306
+user = root
+password = change-me
+db = appdb
+# tls = disabled   # disabled | required | verify_ca | verify_identity
+# tls_ca = C:\path\to\ca.pem
+
+[mirror]
+engine = mysql
+host = 127.0.0.1
+port = 3307
+user = root
+password = change-me
+db = appdb
+# tls = disabled
+# tls_ca = C:\path\to\ca.pem

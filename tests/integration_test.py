@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.1.0.
+"""Integration tests for uvdbproxy 0.2.0.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -521,10 +521,34 @@ def test_console(binary, tmp):
     check(os.stat(ini).st_mode & 0o777 == 0o600, "proxy.ini mode is 0600")
     check("3999" in open(ini).read(), "proxy.ini has the new port")
 
+    # Topology guards: primary and replica cannot share host+port; upstream
+    # cannot point back at the proxy listener; listen and web ports differ.
+    st, _, body = proxy.http("PUT", "/api/config",
+                             {"fields": {"primary_port": 18791}},
+                             cookie=cookie)
+    check(st == 400 and b"\xe4\xb8\x8d\xe8\x83\xbd\xe6\x8c\x87\xe5\x90\x91\xe5\x90\x8c" in body,
+          "primary and replica same host+port is rejected")
+    st, _, body = proxy.http("PUT", "/api/config",
+                             {"fields": {"primary_port": proxy.port}},
+                             cookie=cookie)
+    check(st == 400, "upstream pointing at proxy listen port is rejected")
+    st, _, body = proxy.http("PUT", "/api/config",
+                             {"fields": {"listen_port": 3998, "web_port": 3998}},
+                             cookie=cookie)
+    check(st == 400, "listen_port == web_port is rejected")
+
+    # Upstream passwords are write-only: accepted when set, never echoed.
     st, _, body = proxy.http("PUT", "/api/config",
                              {"fields": {"primary_password": "hunter2"}},
                              cookie=cookie)
-    check(st == 400, "config editor refuses upstream passwords")
+    check(st == 200 and json.loads(body).get("ok") is True,
+          "config editor accepts write-only upstream password")
+    check(b"hunter2" not in body, "password is not echoed by PUT")
+    ini_text = open(ini).read()
+    check("PROXY_PRIMARY_PASSWORD=hunter2" in ini_text,
+          "upstream password is written to proxy.ini")
+    st, _, cfg_body = proxy.http("GET", "/api/config", cookie=cookie)
+    check(b"hunter2" not in cfg_body, "config GET never echoes upstream password")
 
     st, headers, _ = proxy.http("POST", "/api/logout", {}, cookie=cookie)
     check(st == 200, "logout succeeds")
@@ -613,7 +637,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.1.0" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.0" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.

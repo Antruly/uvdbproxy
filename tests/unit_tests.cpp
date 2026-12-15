@@ -270,7 +270,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.1.0") != std::string::npos);
+                       "in 0.2.0") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;

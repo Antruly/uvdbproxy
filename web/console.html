@@ -2117,6 +2117,7 @@
     { name: 'primary_host', label: '主库地址 (primary_host)' },
     { name: 'primary_port', label: '主库端口 (primary_port)', type: 'number' },
     { name: 'primary_user', label: '主库用户 (primary_user)' },
+    { name: 'primary_password', label: '主库密码 (primary_password，留空不修改)', type: 'password', writeOnly: true },
     { name: 'primary_db', label: '主库库名 (primary_db)' },
     { name: 'primary_tls', label: '主库 TLS (primary_tls)', type: 'select', options: ['disabled', 'required', 'verify_ca', 'verify_identity'] },
     { name: 'primary_tls_ca', label: '主库 CA 文件 (primary_tls_ca)' },
@@ -2125,15 +2126,16 @@
     { name: 'replica_host', label: '从库地址 (replica_host)' },
     { name: 'replica_port', label: '从库端口 (replica_port)', type: 'number' },
     { name: 'replica_user', label: '从库用户 (replica_user)' },
+    { name: 'replica_password', label: '从库密码 (replica_password，留空不修改)', type: 'password', writeOnly: true },
     { name: 'replica_db', label: '从库库名 (replica_db)' },
     { name: 'replica_tls', label: '从库 TLS (replica_tls)', type: 'select', options: ['disabled', 'required', 'verify_ca', 'verify_identity'] },
     { name: 'replica_tls_ca', label: '从库 CA 文件 (replica_tls_ca)' },
     { name: 'replica_sql_mode', label: '从库 sql_mode (replica_sql_mode)' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'general', title: '通用设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.1.0 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' },
-    { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_engine','primary_host','primary_port','primary_user','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
-    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' }
+    { key: 'general', title: '通用设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.0 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' },
+    { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
+    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' }
   ];
   let cfgData = null;
   let cfgBusy = false;
@@ -2157,18 +2159,21 @@
       const fieldsHtml = [];
       section.fields.forEach(name => {
         const def = defsByName[name];
-        const f = fields[name];
+        const f = fields[name] || (def && def.writeOnly ? { value: '', source: 'write-only' } : null);
         if (!def || !f) return;
         editable[name] = true;
-        const val = String(f.value === undefined || f.value === null ? '' : f.value);
-        const source = f.source || 'default';
+        const val = def.writeOnly ? '' : String(f.value === undefined || f.value === null ? '' : f.value);
+        const source = def.writeOnly ? 'write-only' : (f.source || 'default');
         let control;
         if (def.type === 'select') {
           control = '<select data-field="' + esc(name) + '">' +
             def.options.map(o => '<option value="' + esc(o) + '"' + (val === o ? ' selected' : '') + '>' + esc(o) + '</option>').join('') +
             '</select>';
         } else {
-          control = '<input data-field="' + esc(name) + '" type="' + esc(def.type || 'text') + '" value="' + esc(val) + '" autocomplete="off" />';
+          const extra = def.writeOnly
+            ? ' placeholder="留空表示不修改" autocomplete="new-password"'
+            : ' autocomplete="off"';
+          control = '<input data-field="' + esc(name) + '" type="' + esc(def.type || 'text') + '" value="' + esc(val) + '"' + extra + ' />';
         }
         fieldsHtml.push('<label class="form-field"><span>' + esc(def.label) +
           ' <span class="src-badge">' + esc(source) + '</span></span>' + control + '</label>');
@@ -2209,8 +2214,11 @@
     const orig = cfgData.fields || {};
     document.querySelectorAll('#cfgForm [data-field]').forEach(el => {
       const name = el.dataset.field;
-      if (name && name.toLowerCase().indexOf('password') >= 0) return;
       const val = el.value;
+      if (name && name.toLowerCase().indexOf('password') >= 0) {
+        if (val !== '') fields[name] = val;
+        return;
+      }
       if (orig[name] && String(orig[name].value) !== String(val)) fields[name] = val;
     });
     if (!Object.keys(fields).length) {

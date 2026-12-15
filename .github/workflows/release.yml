@@ -1,0 +1,319 @@
+name: Release
+
+# 推送 v* 标签出包；也可以在 Actions 页面手动给已存在的 tag 重跑。
+# 产物：Linux x64 zip、Windows x64 zip，以及各自的 .sha256。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要出包的 tag（须已存在，例如 v0.2.0）'
+        required: true
+        type: string
+      dry_run:
+        description: '只构建并上传 Actions artifact，不创建/更新 GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  linux-x64:
+    name: Linux x64 zip
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 校验 tag 与 VERSION
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          TAG="$RELEASE_TAG"
+          test "$TAG" = "v$VERSION" || { echo "tag $TAG != v$VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 安装依赖
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build pkg-config zip unzip \
+            libuv1-dev libmysqlclient-dev libsqlite3-dev libssl-dev libzstd-dev zlib1g-dev
+
+      - name: 构建并安装 libuvcpp 1.15.1
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.15.1 https://github.com/Antruly/libuvcpp.git /tmp/libuvcpp
+          cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
+            -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_TESTS=OFF \
+            -DUVCPP_ENABLE_DB=OFF -DUVCPP_ENABLE_REDIS=OFF \
+            -DUVCPP_ENABLE_YYJSON=OFF
+          cmake --build /tmp/libuvcpp/build -j"$(nproc)"
+          sudo cmake --install /tmp/libuvcpp/build
+
+      - name: 构建 uvdbproxy
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DUVCPP_ROOT=/opt/uvcpp \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN/lib'
+          cmake --build build -j"$(nproc)"
+          readelf -d build/uvdbproxy | grep -F '$ORIGIN/lib'
+          ./build/uvdbproxy --help | head -3
+
+      - name: 打包 Linux zip
+        run: |
+          set -euo pipefail
+          STAGE="dist/uvdbproxy-${VERSION}-linux-x64"
+          mkdir -p "$STAGE/lib"
+          cp build/uvdbproxy "$STAGE/"
+          cp -L /opt/uvcpp/lib/libuvcpp.so.1 "$STAGE/lib/libuvcpp.so.1"
+          # 收集二进制及其依赖的所有非 glibc 共享库；libuvcpp 自己带 $ORIGIN RUNPATH。
+          LD_LIBRARY_PATH="/opt/uvcpp/lib:${LD_LIBRARY_PATH:-}" \
+            ldd build/uvdbproxy > /tmp/uvdbproxy.ldd
+          awk '/=> \// {print $3}' /tmp/uvdbproxy.ldd | sort -u | while read -r lib; do
+            base="$(basename "$lib")"
+            case "$base" in
+              libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|ld-linux*) continue ;;
+            esac
+            cp -L "$lib" "$STAGE/lib/$base"
+          done
+          cp packaging/linux/run.sh "$STAGE/run.sh"
+          chmod +x "$STAGE/run.sh"
+          cp packaging/linux/proxy.ini.example "$STAGE/proxy.ini.example"
+          cp packaging/linux/LINUX-README.md "$STAGE/LINUX-README.md"
+          cp packaging/THIRD_PARTY_NOTICES.txt "$STAGE/THIRD_PARTY_NOTICES.txt"
+          cp README.md CHANGELOG.md LICENSE "$STAGE/"
+          # 打包后用打包目录本身验证 RPATH 和动态库解析。
+          (cd "$STAGE" && ./uvdbproxy --help | head -3)
+          if ldd "$STAGE/uvdbproxy" | grep -q 'not found'; then
+            ldd "$STAGE/uvdbproxy"
+            exit 1
+          fi
+          echo '--- bundled libraries ---'
+          ls -lh "$STAGE/lib"
+          (cd dist && zip -q -r "uvdbproxy-${VERSION}-linux-x64.zip" "uvdbproxy-${VERSION}-linux-x64")
+          (cd dist && sha256sum "uvdbproxy-${VERSION}-linux-x64.zip" > "uvdbproxy-${VERSION}-linux-x64.zip.sha256" && cat "uvdbproxy-${VERSION}-linux-x64.zip.sha256")
+          unzip -l "dist/uvdbproxy-${VERSION}-linux-x64.zip" | tail -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvdbproxy-linux-x64
+          path: |
+            dist/uvdbproxy-*-linux-x64.zip
+            dist/uvdbproxy-*-linux-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-x64:
+    name: Windows x64 zip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      UVCPP_VERSION: "1.15.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 校验 tag 与 VERSION
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          test "$RELEASE_TAG" = "v$VERSION" || { echo "tag $RELEASE_TAG != v$VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 安装交叉编译依赖
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake make perl zip unzip curl ca-certificates \
+            mingw-w64 p7zip-full
+
+      - name: 准备 libuvcpp MinGW prebuilt
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/uvcpp.zip \
+            "https://github.com/Antruly/libuvcpp/releases/download/v${UVCPP_VERSION}/libuvcpp-${UVCPP_VERSION}-mingw-x64.zip"
+          mkdir -p /tmp/uvcpp-mingw
+          unzip -q /tmp/uvcpp.zip -d /tmp/uvcpp-mingw
+          ROOT="$(dirname "$(dirname "$(find /tmp/uvcpp-mingw -name libuvcpp.dll.a | head -1)")")"
+          test -f "$ROOT/lib/libuvcpp.dll.a"
+          echo "UVCPP_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "uvcpp root: $ROOT"
+
+      - name: 准备 MariaDB Connector/C Windows drop
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/mariadb.msi \
+            "https://dlm.mariadb.com/3964760/Connectors/c/connector-c-3.4.3/mariadb-connector-c-3.4.3-win64.msi"
+          rm -rf /tmp/mariadb && mkdir -p /tmp/mariadb
+          7z x -y -o/tmp/mariadb /tmp/mariadb.msi >/dev/null
+          mkdir -p /tmp/mariadb/include/mysql
+          mv /tmp/mariadb/*.h /tmp/mariadb/include/mysql/
+          test -f /tmp/mariadb/include/mysql/mysql.h
+          test -f /tmp/mariadb/libdllimp
+          echo "MYSQLCLIENT_ROOT=/tmp/mariadb" >> "$GITHUB_ENV"
+          ls /tmp/mariadb | head -30
+
+      - name: 交叉构建 OpenSSL 3.0.15 静态 libcrypto
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/openssl.tar.gz \
+            "https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz"
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.0.15
+          ./Configure mingw64 no-shared no-tests --prefix=/tmp/openssl-mingw \
+            --cross-compile-prefix=x86_64-w64-mingw32-
+          make -j"$(nproc)"
+          make install_sw
+          # OpenSSL installs into lib64/ on this target; CMake expects lib/.
+          if [ ! -e /tmp/openssl-mingw/lib ]; then ln -s lib64 /tmp/openssl-mingw/lib; fi
+          test -f /tmp/openssl-mingw/lib/libcrypto.a
+          echo "OPENSSL_ROOT_DIR=/tmp/openssl-mingw" >> "$GITHUB_ENV"
+
+      - name: 交叉构建 SQLite3 静态库
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sqlite.zip \
+            "https://www.sqlite.org/2024/sqlite-amalgamation-3450100.zip"
+          rm -rf /tmp/sqlite-src && mkdir -p /tmp/sqlite-src
+          unzip -q /tmp/sqlite.zip -d /tmp/sqlite-src
+          SRC="$(find /tmp/sqlite-src -name sqlite3.c | head -1)"
+          mkdir -p /tmp/sqlite3/include /tmp/sqlite3/lib
+          cp "$(dirname "$SRC")/sqlite3.h" /tmp/sqlite3/include/
+          x86_64-w64-mingw32-gcc -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION \
+            -c "$SRC" -o /tmp/sqlite3/sqlite3.o
+          x86_64-w64-mingw32-ar rcs /tmp/sqlite3/lib/libsqlite3.a /tmp/sqlite3/sqlite3.o
+          echo "SQLite3_INCLUDE_DIR=/tmp/sqlite3/include" >> "$GITHUB_ENV"
+          echo "SQLite3_LIBRARY=/tmp/sqlite3/lib/libsqlite3.a" >> "$GITHUB_ENV"
+
+      - name: 构建 uvdbproxy.exe
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-mingw -G 'Unix Makefiles' \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUVCPP_ROOT="$UVCPP_ROOT" \
+            -DMYSQLCLIENT_ROOT="$MYSQLCLIENT_ROOT" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DSQLite3_INCLUDE_DIR="$SQLite3_INCLUDE_DIR" \
+            -DSQLite3_LIBRARY="$SQLite3_LIBRARY" \
+            -DBUILD_TESTING=OFF
+          cmake --build build-mingw -j"$(nproc)"
+          file build-mingw/uvdbproxy.exe
+          x86_64-w64-mingw32-objdump -p build-mingw/uvdbproxy.exe | grep 'DLL Name' | sort -u
+
+      - name: 打包 Windows zip
+        run: |
+          set -euo pipefail
+          STAGE="dist/uvdbproxy-${VERSION}-win64"
+          mkdir -p "$STAGE"
+          cp build-mingw/uvdbproxy.exe "$STAGE/"
+          cp "$UVCPP_ROOT/bin/libuvcpp.dll" "$STAGE/"
+          cp "$MYSQLCLIENT_ROOT/libdll" "$STAGE/libmariadb.dll"
+          cp "$MYSQLCLIENT_ROOT"/*.dll "$STAGE/"
+          cp "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++-6.dll)" "$STAGE/"
+          cp "$(x86_64-w64-mingw32-g++ -print-file-name=libgcc_s_seh-1.dll)" "$STAGE/"
+          WINPTHREAD="/usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll"
+          if [ -f "$WINPTHREAD" ]; then cp "$WINPTHREAD" "$STAGE/"; fi
+          cp packaging/windows/run.bat "$STAGE/run.bat"
+          cp packaging/windows/proxy.ini.example "$STAGE/proxy.ini.example"
+          cp packaging/windows/WINDOWS-README.md "$STAGE/WINDOWS-README.md"
+          cp packaging/THIRD_PARTY_NOTICES.txt "$STAGE/THIRD_PARTY_NOTICES.txt"
+          cp README.md CHANGELOG.md LICENSE "$STAGE/"
+          ls -lh "$STAGE"
+          (cd dist && zip -q -r "uvdbproxy-${VERSION}-win64.zip" "uvdbproxy-${VERSION}-win64")
+          (cd dist && sha256sum "uvdbproxy-${VERSION}-win64.zip" > "uvdbproxy-${VERSION}-win64.zip.sha256" && cat "uvdbproxy-${VERSION}-win64.zip.sha256")
+          unzip -l "dist/uvdbproxy-${VERSION}-win64.zip" | tail -25
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvdbproxy-win64
+          path: |
+            dist/uvdbproxy-*-win64.zip
+            dist/uvdbproxy-*-win64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux-x64, windows-x64]
+    if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 校验 tag 与 VERSION
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          test "$TAG" = "v$VERSION" || { echo "tag $TAG != v$VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo '--- downloaded assets ---'
+          find dist -maxdepth 3 -type f -print
+          mapfile -t ASSETS < <(find dist -type f \( -name '*.zip' -o -name '*.zip.sha256' \) | sort)
+          test "${#ASSETS[@]}" -eq 4 || { echo "expected 4 assets, got ${#ASSETS[@]}"; exit 1; }
+          {
+            echo "uvdbproxy ${VERSION} 首个正式发布。"
+            echo
+            awk -v ver="$VERSION" '
+              $0 ~ "^## " ver { inside=1; next }
+              inside && /^## / { inside=0 }
+              inside { print }
+            ' CHANGELOG.md
+            echo
+            echo "## 发布包"
+            echo
+            echo "- Linux x64: \`uvdbproxy-${VERSION}-linux-x64.zip\`（x86_64，Ubuntu 22.04 构建，自带运行库）"
+            echo "- Windows x64: \`uvdbproxy-${VERSION}-win64.zip\`（MinGW64 构建，自带运行库和认证插件）"
+            echo "- 每个 zip 旁边附 \`.sha256\` 校验文件。"
+            echo
+            echo "## 校验和"
+            echo
+            echo '```'
+            cat dist/*/*.zip.sha256
+            echo '```'
+          } > /tmp/release-notes.md
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+              --title "uvdbproxy ${VERSION}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY" \
+              --title "uvdbproxy ${VERSION}" --notes-file /tmp/release-notes.md
+          fi
+          gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json url,assets \
+            --jq '.url, (.assets[] | "\(.name) \(.size)")'

@@ -631,7 +631,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.1.0 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.0 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -767,7 +767,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.1.0 console and any existing
+  // `mirror` is kept as an alias so the 0.2.0 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -862,10 +862,12 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_str("primary_host", cfg.primary.host, lookup("primary"));
   add_int("primary_port", cfg.primary.port, lookup("primary"));
   add_str("primary_user", cfg.primary.user, lookup("primary"));
+  add_str("primary_password", "", "write-only");
   add_str("primary_db", cfg.primary.db, lookup("primary"));
   add_str("replica_host", cfg.mirror.host, lookup("replica"));
   add_int("replica_port", cfg.mirror.port, lookup("replica"));
   add_str("replica_user", cfg.mirror.user, lookup("replica"));
+  add_str("replica_password", "", "write-only");
   add_str("replica_db", cfg.mirror.db, lookup("replica"));
   add_str("primary_tls", cfg.primary.tls_mode, lookup("primary"));
   add_str("primary_tls_ca", cfg.primary.tls_ca, lookup("primary"));
@@ -919,10 +921,12 @@ bool map_config_field(const std::string& name, std::string* key,
       {"primary_host", "PROXY_PRIMARY_HOST"},
       {"primary_port", "PROXY_PRIMARY_PORT"},
       {"primary_user", "PROXY_PRIMARY_USER"},
+      {"primary_password", "PROXY_PRIMARY_PASSWORD"},
       {"primary_db", "PROXY_PRIMARY_DB"},
       {"replica_host", "PROXY_MIRROR_HOST"},
       {"replica_port", "PROXY_MIRROR_PORT"},
       {"replica_user", "PROXY_MIRROR_USER"},
+      {"replica_password", "PROXY_MIRROR_PASSWORD"},
       {"replica_db", "PROXY_MIRROR_DB"},
       {"primary_tls", "PROXY_PRIMARY_TLS"},
       {"primary_tls_ca", "PROXY_PRIMARY_TLS_CA"},
@@ -1002,6 +1006,20 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
                 "{\"ok\":false,\"error\":\"字段值必须是字符串或数字\"}", "");
       return;
     }
+    if (member.first == "primary_password" ||
+        member.first == "replica_password") {
+      // Write-only: blank means keep the existing password. Never echo it
+      // back, but allow an authenticated admin to set it from the console.
+      if (value.empty()) continue;
+      if (value.size() > 4096) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"密码过长\"}", "");
+        return;
+      }
+      patch.flat[key] = value;
+      field_values[member.first] = value;
+      continue;
+    }
     if (is_int_field(member.first)) {
       errno = 0;
       char* end = nullptr;
@@ -1020,7 +1038,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.1.0 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.0 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "primary_tls" || member.first == "replica_tls") {
@@ -1033,7 +1051,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.1.0 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.0 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1077,6 +1095,28 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
               "（启动时 --allow-remote 或 UVDBPROXY_ALLOW_REMOTE=1）\"}",
               "");
     return;
+  }
+
+  // Validate the resulting topology before touching the file: no primary ==
+  // replica endpoint, no upstream pointing back at this service, and no
+  // listen/web port collision.
+  Config candidate = ctx_->cfg();
+  if (patch.has("PROXY_LISTEN_HOST")) candidate.listen_host = patch.flat["PROXY_LISTEN_HOST"];
+  if (patch.has("PROXY_LISTEN_PORT")) candidate.listen_port = std::atoi(patch.flat["PROXY_LISTEN_PORT"].c_str());
+  if (patch.has("PROXY_WEB_HOST")) candidate.web_host = patch.flat["PROXY_WEB_HOST"];
+  if (patch.has("PROXY_WEB_PORT")) candidate.web_port = std::atoi(patch.flat["PROXY_WEB_PORT"].c_str());
+  if (patch.has("PROXY_PRIMARY_HOST")) candidate.primary.host = patch.flat["PROXY_PRIMARY_HOST"];
+  if (patch.has("PROXY_PRIMARY_PORT")) candidate.primary.port = std::atoi(patch.flat["PROXY_PRIMARY_PORT"].c_str());
+  if (patch.has("PROXY_MIRROR_HOST")) candidate.mirror.host = patch.flat["PROXY_MIRROR_HOST"];
+  if (patch.has("PROXY_MIRROR_PORT")) candidate.mirror.port = std::atoi(patch.flat["PROXY_MIRROR_PORT"].c_str());
+  {
+    std::string topology_err;
+    if (!validate_topology(candidate, &topology_err)) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":" + json_quote(topology_err) + "}",
+                "");
+      return;
+    }
   }
 
   // The file the editor writes is the one actually loaded at startup. When

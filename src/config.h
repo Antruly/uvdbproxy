@@ -14,7 +14,7 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Database engine, chosen explicitly. 0.1.0 accepts mysql for the primary
+  // Database engine, chosen explicitly. 0.2.0 accepts mysql for the primary
   // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
   std::string engine = "mysql";
   // Optional session SQL mode applied immediately after connecting. 从库
@@ -95,6 +95,11 @@ bool load_config(Config* out, std::string* err, const char* config_path,
 // credentials (passwords are simply omitted).
 std::string describe_config(const Config& cfg);
 
+// Validates listener/upstream topology: primary and replica must not point
+// at the same host+port, the proxy/web listener ports must differ, and an
+// upstream must not point back at this service's local listen/web port.
+bool validate_topology(const Config& cfg, std::string* err);
+
 // Startup guard shared by main() and the tests. Returns an empty string when
 // `cfg` may start, otherwise the exact operator-facing error. `auth_ready`
 // reports whether admin/proxy credentials exist in the data directory.
@@ -105,7 +110,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready);
 bool has_remote_listen(const Config& cfg);
 std::string remote_warning(const Config& cfg);
 
-// True when the replica engine is not fully validated in 0.1.0.
+// True when the replica engine is not fully validated in 0.2.0.
 bool engine_is_experimental(const std::string& engine);
 
 // Applies flat PROXY_* key/value updates to the INI file at `path`, preserving

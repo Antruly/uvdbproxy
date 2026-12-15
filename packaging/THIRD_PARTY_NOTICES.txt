@@ -1,0 +1,12 @@
+uvdbproxy 0.2.0 release packages include:
+
+- libuvcpp (MIT) - libuvcpp.dll / libuvcpp.so.1, built from libuvcpp 1.15.1
+- MariaDB Connector/C (LGPL-2.1) - libmariadb.dll and auth plugins on Windows;
+  on Linux, libmysqlclient is linked statically from Ubuntu's MySQL client package
+- OpenSSL 3 (Apache-2.0) - statically linked into uvdbproxy.exe on Windows;
+  libssl/libcrypto are bundled on Linux
+- SQLite 3 (public domain) - statically linked on Windows; bundled on Linux
+- MinGW-w64 runtime (GPL with GCC Runtime Library Exception) - Windows DLLs
+- libuv (MIT) - bundled on Linux
+
+See the respective upstream licenses for redistribution terms.

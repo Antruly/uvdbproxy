@@ -308,6 +308,73 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
 
 }  // namespace
 
+std::string canonical_host(std::string host) {
+  host = trim(host);
+  for (char& ch : host) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+    host = host.substr(1, host.size() - 2);
+  }
+  while (!host.empty() && host.back() == '.') host.pop_back();
+  if (host == "localhost") host = "127.0.0.1";
+  return host;
+}
+
+bool is_local_service_host(const std::string& host) {
+  const std::string h = canonical_host(host);
+  if (h == "0.0.0.0" || h == "::") return true;
+  return is_loopback_host(h);
+}
+
+bool same_upstream_endpoint(const std::string& a_host, int a_port,
+                            const std::string& b_host, int b_port) {
+  if (a_port != b_port) return false;
+  const std::string a = canonical_host(a_host);
+  const std::string b = canonical_host(b_host);
+  if (a == b) return true;
+  // localhost / 127.x / ::1 / 0.0.0.0 / :: all name this host in common
+  // configurations; treating them as the same endpoint prevents configuring
+  // the local server as both primary and replica.
+  if (is_local_service_host(a) && is_local_service_host(b)) return true;
+  return false;
+}
+
+bool validate_topology(const Config& cfg, std::string* err) {
+  if (same_upstream_endpoint(cfg.primary.host, cfg.primary.port,
+                             cfg.mirror.host, cfg.mirror.port)) {
+    *err = "主库与从库不能指向同一个地址和端口（" + canonical_host(cfg.primary.host) +
+           ":" + std::to_string(cfg.primary.port) +
+           "）；请为从库配置独立的实例或端口";
+    return false;
+  }
+  if (cfg.web_port > 0 && cfg.listen_port == cfg.web_port) {
+    *err = "代理监听端口 listen_port 与控制台端口 web_port 不能相同";
+    return false;
+  }
+  struct Endpoint {
+    const char* name;
+    const BackendConfig* b;
+  };
+  const Endpoint endpoints[] = {{"主库", &cfg.primary},
+                                {"从库", &cfg.mirror}};
+  for (const Endpoint& e : endpoints) {
+    if (!is_local_service_host(e.b->host)) continue;
+    if (e.b->port == cfg.listen_port) {
+      *err = std::string(e.name) + "端口 " + std::to_string(e.b->port) +
+             " 与本服务代理监听端口相同（会形成递归代理/端口冲突）";
+      return false;
+    }
+    if (cfg.web_port > 0 && e.b->port == cfg.web_port) {
+      *err = std::string(e.name) + "端口 " + std::to_string(e.b->port) +
+             " 与本服务控制台端口 web_port=" + std::to_string(cfg.web_port) +
+             " 相同（端口冲突）";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool load_config(Config* out, std::string* err, const char* config_path,
                  const ConfigOverrides& cli) {
   Config c;
@@ -426,9 +493,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.1.0. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.0. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.1.0 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.0 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -525,6 +592,7 @@ bool load_config(Config* out, std::string* err, const char* config_path,
   c.connect_timeout_sec = static_cast<int>(v);
 
   g_file_values = nullptr;
+  if (!validate_topology(c, err)) return false;
   *out = c;
   return true;
 }
@@ -575,7 +643,7 @@ std::string remote_warning(const Config& cfg) {
   if (cfg.web_port > 0 && !is_loopback_host(cfg.web_host)) {
     os << "  Web console: " << cfg.web_host << ":" << cfg.web_port << "\n";
   }
-  os << "  There is no TLS in 0.1.0. Passwords and SQL cross the network in "
+  os << "  TLS is optional; configure primary/mirror tls and tls_ca to protect "
         "cleartext.\n"
         "  Restrict the port with a firewall and, for the console, use a "
         "local reverse proxy with TLS.\n";
@@ -588,11 +656,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.1.0";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.0";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.1.0; only mysql is accepted";
+           " is not supported in 0.2.0; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {

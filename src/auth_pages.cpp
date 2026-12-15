@@ -39,7 +39,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 )HTML";
 
 const char kSetupBody[] = R"HTML(<h1>初始化 uvdbproxy</h1>
-<div class="sub">首次启动需要创建管理员账号和代理访问账号。密码只保存哈希，不会以明文写入磁盘或日志。</div>
+<div class="sub">首次启动必须先在这里创建管理员账号和代理访问账号（MySQL 客户端在初始化完成前会被拒绝，这是安全设计）。密码只保存哈希，不会以明文写入磁盘或日志。完成后进入控制台，在「设置」页配置主库/从库连接并保存，重启 uvdbproxy 生效。</div>
 <form id="setupForm" autocomplete="off" novalidate>
   <div class="sec">管理员（Web 控制台登录）</div>
   <label for="adminUser">管理员用户名</label>
