@@ -11,13 +11,13 @@
 客户端来自 libuvcpp，uvdbproxy 负责路由、鉴权、主从同步支路、对比和运维控制台。
 
 - 许可证：**MIT**
-- 状态：**0.2.2 正式发布**，仅实现主从测试模式
-- 首个开发版本：**0.1.0**；当前正式版本：**0.2.2**
-- 当前数据库：**MySQL 8.0 / 8.4**（不做 5.7 兼容与测试）；从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase` 等 MySQL 协议兼容库（0.2.2 只验收 `mysql`）
+- 状态：**0.2.3 正式发布**，仅实现主从测试模式
+- 首个开发版本：**0.1.0**；当前正式版本：**0.2.3**
+- 当前数据库：**MySQL 8.0 / 8.4**（不做 5.7 兼容与测试）；从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase` 等 MySQL 协议兼容库（0.2.3 只验收 `mysql`）
 - 仓库：<https://github.com/Antruly/uvdbproxy>
 - 设计 issue：<https://github.com/Antruly/uvdbproxy/issues/1>
 
-> 从库在 0.2.2 中只用于**测试和一致性验证**，不作为生产读库，也不承诺故障接管。
+> 从库在 0.2.3 中只用于**测试和一致性验证**，不作为生产读库，也不承诺故障接管。
 > 从库异常不会影响主库业务；从库与主库不一致时，只停止从库支路。
 
 ---
@@ -30,13 +30,13 @@
 | 主库写入到从库/测试库的同步验证工具 | 不是 MySQL 原生复制的替代品 |
 | 默认只监听 `127.0.0.1` 的本地服务 | 不是默认对公网开放的服务 |
 | 带管理员初始化、登录和配置控制台 | 不是无认证的裸转发器 |
-| 主库权威，从库支路可随时降级 | 0.2.2 不做自动故障切换 |
+| 主库权威，从库支路可随时降级 | 0.2.3 不做自动故障切换 |
 
 ## 数据库引擎
 
-0.2.2 的主库固定为 MySQL 8。从库通过 `engine` 字段显式选择，不做协议嗅探：
+0.2.3 的主库固定为 MySQL 8。从库通过 `engine` 字段显式选择，不做协议嗅探：
 
-| engine | 0.2.2 状态 | 说明 |
+| engine | 0.2.3 状态 | 说明 |
 |---|---|---|
 | `mysql` | 支持 | MySQL 8，完整验收 |
 | `mariadb` | 实验性 | 走 MySQL 协议；需按 MariaDB 版本单独验证 |
@@ -48,7 +48,7 @@
 
 ## 模式
 
-### 模式 A：主从测试模式（0.2.2）
+### 模式 A：主从测试模式（0.2.3）
 
 ```text
 应用 -> uvdbproxy -> MySQL 主库（读 + 写，权威）
@@ -90,7 +90,7 @@ export PROXY_PRIMARY_USER=root PROXY_PRIMARY_PASSWORD=change-me PROXY_PRIMARY_DB
 export PROXY_TARGET_DB=appdb
 export PROXY_MIRROR_HOST=127.0.0.1 PROXY_MIRROR_PORT=3307
 export PROXY_MIRROR_USER=root PROXY_MIRROR_PASSWORD=change-me PROXY_MIRROR_DB=appdb
-export PROXY_REPLICA_ENGINE=mysql   # 0.2.2 仅 mysql 完整验收
+export PROXY_REPLICA_ENGINE=mysql   # 0.2.3 仅 mysql 完整验收
 ```
 
 首次启动会在数据目录创建配置，并要求在浏览器中完成管理员初始化：
@@ -113,7 +113,7 @@ MySQL 代理：127.0.0.1:3307
 
 - 「设置」页的配置编辑按 **通用设置 / 主库设置（MySQL 8，权威）/ 从库设置（同步测试与对比）**
   分组显示，字段带来源标签（default / cli / env / file），降低把主从参数写反的概率；
-- 0.2.2 的运行模式下拉只提供 `mirror_test`，读写分离/容灾尚未实现的模式不再在界面中提供；
+- 0.2.3 的运行模式下拉只提供 `mirror_test`，读写分离/容灾尚未实现的模式不再在界面中提供；
 - 前端默认使用 5 秒 HTTP 轮询刷新状态与日志；可在「代理控制」页显式打开 **实时推送 (WebSocket)** 开关：
   - 浏览器连接同源 `/api/ws`（需要已登录 Cookie，跨站/未登录连接会被拒绝）；
   - 开启后服务端每秒推送 `{"type":"update","status":..., "logs":...}`，前端停止 5 秒轮询；
@@ -153,13 +153,13 @@ MySQL 代理：127.0.0.1:3307
 ## 数据与日志
 
 - 配置、管理员哈希、代理用户和差异日志默认放在 `--data-dir`。
-- 0.2.2 把 SQL 差异/失败写入 `proxy-diff.jsonl`；所有经过代理的语句（含成功）写入
+- 0.2.3 把 SQL 差异/失败写入 `proxy-diff.jsonl`；所有经过代理的语句（含成功）写入
   `<data_dir>/sql-timing.sqlite3`（有界内存队列 + 后台线程批量事务写入，队列满时丢弃最旧记录并计数）。
 - 控制台提供「概览」「代理控制」「数据列表」「数据分析」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`。
-- 0.2.2 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
+- 0.2.3 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
 - 事务写入先进入内存缓冲；COMMIT/DDL 提交前写入持久化 outbox（`tx-outbox.sqlite3`，0600/WAL），
   主库成功后标记 committed 并按顺序重放到从库；启动时自动恢复 committed 记录。
-- 0.2.2 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
+- 0.2.3 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
 - 显式事务、`SAVEPOINT`/`ROLLBACK TO`、`SET autocommit=0` 均已支持（代理内存缓冲，COMMIT 时按顺序重放；事务内读只走主库）。
 - 预处理语句（COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA）提供兼容模式支持：
   代理把参数代入 SQL 走主库，并以二进制结果协议返回；SELECT 的 PREPARE 响应通过主库
@@ -184,7 +184,7 @@ ctest --test-dir build --output-on-failure
 - 第二位：正式发布 / 大功能更新。
 - 第三位：小功能、修复、测试版；每次打包递增。
 
-当前：`VERSION` = `0.2.2`。
+当前：`VERSION` = `0.2.3`。
 
 ## 发布
 
@@ -199,8 +199,8 @@ ctest --test-dir build --output-on-failure
 工作流先做 Linux/Windows 两腿构建与打包自检，再在 `publish` job 创建或更新 Release。
 
 ```bash
-git tag v0.2.2
-git push origin v0.2.2
+git tag v0.2.3
+git push origin v0.2.3
 ```
 
 ## 许可证
