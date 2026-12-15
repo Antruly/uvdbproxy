@@ -14,7 +14,7 @@
   - utf8mb4 / 中文 / emoji / 引号
   - 触发器 AFTER UPDATE 审计表
   - `ALTER TABLE ADD/DROP COLUMN`、`RENAME TABLE`
-  - 临时表、`LOCK TABLES`（单连接内）
+  - 临时表（单连接内）
 - 预处理语句（libmysqlclient C 客户端实测）：
   - `COM_STMT_PREPARE` / `EXECUTE` / `CLOSE`
   - 整型、字符串、NULL、DOUBLE、DECIMAL、DATETIME、DATE、VARBINARY 参数的二进制结果读取
