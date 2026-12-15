@@ -136,9 +136,13 @@ INSERT 的 `DEFAULT CURRENT_TIMESTAMP` 如果跨秒执行，两边仍可能相�
   结果一致。
 - **存储过程**：`CREATE PROCEDURE` / `CALL` 走主库（primary-only），主库返回 42；不从库执行，
   行为符合当前路由设计。
-- **SAVEPOINT / ROLLBACK TO**：主库正确回到 savepoint，Wodenbase 未回滚（当前未镜像 savepoint），
-  读取对比会锁定从库；属于已知不支持项。
-- **SET autocommit=0**：主库 ROLLBACK 后 Wodenbase 保留已镜像行，会触发差异锁定；属于已知不支持项。
+- **SAVEPOINT / ROLLBACK TO**：已修复。代理在事务期间把写入语句缓存到内存，COMMIT 时按顺序
+  重放到 Wodenbase；ROLLBACK TO 只保留 savepoint 之前的缓存语句，ROLLBACK 丢弃全部缓存。
+  Wodenbase 本身不支持 SAVEPOINT（实测 `ERROR 1305 SAVEPOINT s1 does not exist`），所以不再
+  向它发送 savepoint 语句。
+- **SET autocommit=0**：已修复。代理记录 autocommit 状态并缓存之后的写入；COMMIT 时重放，
+  ROLLBACK 丢弃，`SET autocommit=1` 时按 MySQL 隐含提交语义先重放未提交写入再切回自动提交。
+  Wodenbase 实测 `SET autocommit=0` 后 ROLLBACK 不会回滚已写入行，所以不能依赖它自身的事务语义。
 - **大数据**：单条 INSERT 2000 行（0.12s）、100KB/500KB LONGTEXT、2160 行表 resync（0.21s）
   两边一致；8 个并发客户端 × 20 次 INSERT（160 次）全部成功，最终 2160 行一致。
 - **数据类型/DDL/批量**：扩展矩阵 33 项全部通过（见上）。
@@ -147,8 +151,10 @@ INSERT 的 `DEFAULT CURRENT_TIMESTAMP` 如果跨秒执行，两边仍可能相�
 
 ```text
 ON UPDATE 时间同步测试: 11 checks, 0 failures（修复后）
+事务缓冲测试（savepoint / 嵌套 savepoint / autocommit=0 / 回滚 / 重放）:
+                        19 checks, 0 failures
 大数据 / 并发测试:      0 failures
-外键 / 触发器 / 存储过程 / savepoint / autocommit 观察实验已完成
+外键 / 触发器 / 存储过程 观察实验已完成
 ```
 
 ## 已知边界
@@ -158,7 +164,8 @@ ON UPDATE 时间同步测试: 11 checks, 0 failures（修复后）
 - `recompare`/`resync` 的逐行比较会把整表读入内存；大表需要后续改成流式/分批哈希。
 - Wodenbase 以 debug 构建（1.3GB）启动测试，性能不是本轮评估目标。
 - 其他 MySQL 协议兼容库（MariaDB 等）未在本轮测试。
-- `SAVEPOINT/ROLLBACK TO`、`SET autocommit=0` 仍未镜像；事务内读只走主库。
+- 事务内读只走主库；显式事务和 `SET autocommit=0` 的写入在代理内存中缓存，COMMIT 时按顺序重放；
+  事务内 DDL、超大事务缓存上限、失败时部分重放仍需后续完善。
 
 ## 复现命令（本机）
 

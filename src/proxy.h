@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <utility>
+#include <vector>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -170,6 +172,8 @@ class WorkItem {
   // Optional post-primary rewrite for ON UPDATE CURRENT_TIMESTAMP columns.
   bool rewrite_on_update = false;
   std::string mirror_sql;
+  // Buffered transaction replay: run each statement in order on one connection.
+  std::vector<std::string> batch_sql;
 
   // Session dispatch.
   ClientSession* session = nullptr;
@@ -215,6 +219,8 @@ struct MirrorJob {
   int table_count = 0;
   std::string replica_engine;
   bool record_emitted = false;
+  bool batch = false;
+  std::vector<std::string> batch_sqls;
   std::shared_ptr<CancelToken> cancel;
   uint64_t started_ms = 0;
   uint64_t elapsed_ms = 0;
@@ -339,6 +345,14 @@ class ClientSession {
   // Explicit BEGIN/START TRANSACTION toggles this; while set, statements
   // are primary-only so an uncommitted write is never mirrored to the replica.
   bool in_transaction_ = false;
+  // Explicit transactions and SET autocommit=0 buffer their writes until
+  // COMMIT, then replay the effective statements on the replica in order.
+  // This gives savepoint/rollback semantics without relying on replica support.
+  bool tx_buffer_mode_ = false;
+  bool autocommit_off_ = false;
+  std::vector<std::string> tx_buffer_;
+  std::vector<std::pair<std::string, std::size_t>> tx_savepoints_;
+  void start_tx_buffer_replay(const std::string& label);
   UpstreamLink primary_;
   UpstreamLink mirror_;
 

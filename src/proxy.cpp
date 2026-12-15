@@ -38,6 +38,51 @@ uint32_t derive_connection_key(uint64_t connection_id) {
   return v == 0 ? 1u : v;
 }
 
+std::string lower_sql_copy(const std::string& in) {
+  std::string s = in;
+  for (char& c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return s;
+}
+
+bool is_dml_keyword(const std::string& kw) {
+  return kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" ||
+         kw == "REPLACE";
+}
+
+// Extracts the last bare identifier (savepoint name), stripping quotes.
+std::string last_sql_identifier(const std::string& sql) {
+  std::string t = sql;
+  while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) {
+    t.pop_back();
+  }
+  std::size_t a = t.size();
+  while (a > 0 && !std::isspace(static_cast<unsigned char>(t[a - 1]))) --a;
+  std::string id = t.substr(a);
+  if (id.size() >= 2 && id.front() == '`' && id.back() == '`') {
+    id = id.substr(1, id.size() - 2);
+  }
+  return lower_sql_copy(id);
+}
+
+// Recognizes SET [SESSION] autocommit = 0/1/ON/OFF; returns -1 if not that kind.
+int parse_autocommit_setting(const std::string& lower_sql) {
+  if (lower_sql.compare(0, 3, "set") != 0) return -1;
+  const std::size_t pos = lower_sql.find("autocommit");
+  if (pos == std::string::npos) return -1;
+  const std::size_t eq = lower_sql.find('=', pos);
+  if (eq == std::string::npos) return -1;
+  std::string v = lower_sql.substr(eq + 1);
+  v.erase(0, v.find_first_not_of(" \t\r\n"));
+  if (v.empty()) return -1;
+  std::size_t end = v.find_first_of("; \t\r\n");
+  if (end != std::string::npos) v = v.substr(0, end);
+  if (v == "0" || v == "off") return 0;
+  if (v == "1" || v == "on") return 1;
+  return -1;
+}
+
 // Number of protocol packets append_query_response() emits for one result.
 // Used to carry the packet sequence across a split multi-statement batch.
 std::size_t query_response_packet_count(const QueryResult& r) {
@@ -97,9 +142,23 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           it->result.set_error(2003, "HY000", it->connect_error);
           return;
         }
-        it->result = it->conn->run_query(it->sql, it->db,
-                                         it->cancel ? it->cancel.get() : nullptr);
-        if (it->rewrite_on_update && it->result.ok &&
+        if (!it->batch_sql.empty()) {
+          QueryResult last;
+          for (const std::string& statement : it->batch_sql) {
+            last = it->conn->run_query(
+                statement, it->db,
+                it->cancel ? it->cancel.get() : nullptr);
+            if (!last.ok) break;
+          }
+          it->result = last;
+        } else {
+          it->result = it->conn->run_query(
+              it->sql, it->db,
+              it->cancel ? it->cancel.get() : nullptr);
+        }
+        if (!it->batch_sql.empty()) {
+          // Replay result is checked as a batch, not affected-row-by-row.
+        } else if (it->rewrite_on_update && it->result.ok &&
             it->result.affected_rows > 0) {
           std::string rewritten;
           std::string rewrite_err;
@@ -948,18 +1007,18 @@ void ClientSession::start_command() {
   const bool rollback_to = lower_sql.find("rollback to") != std::string::npos;
   const bool tx_end = (first_kw == "COMMIT" && !rollback_to) ||
                       (first_kw == "ROLLBACK" && !rollback_to);
-  // Mirror transaction control with the same write order as the data so an
-  // explicit ROLLBACK also rolls back the replica. Reads inside the
-  // transaction are answered from the primary only: the replica's read link
-  // is a separate connection and cannot see the write link's uncommitted rows.
-  if ((tx_start || tx_end) && !ctx_->cfg().target_db.empty() &&
-      !ctx_->wodenbase_failed()) {
-    cmd_route_.dual = true;
-    cmd_route_.reason = "transaction control mirrored";
-  }
-  if (in_transaction_ && cmd_is_read_ && cmd_route_.dual) {
+  // Transaction control is handled by the session-level write buffer (or
+  // primary-only for engines that do not support savepoints/autocommit=0).
+  // Reads inside a transaction or autocommit=0 are answered from the primary.
+  if (tx_start || tx_end || rollback_to || first_kw == "SAVEPOINT" ||
+      first_kw == "RELEASE") {
     cmd_route_.dual = false;
-    cmd_route_.reason = "inside explicit transaction";
+    cmd_route_.reason = "transaction control buffered";
+  }
+  if (cmd_is_read_ && cmd_route_.dual &&
+      (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
+    cmd_route_.dual = false;
+    cmd_route_.reason = "inside transaction";
   }
 
   if (cmd_is_read_) {
@@ -1168,6 +1227,171 @@ void ClientSession::on_write_mysql_done() {
     finish_command();
     return;
   }
+  const std::string& out_kw = cmd_class_.first_keyword;
+  std::string out_lower = lower_sql_copy(cmd_.sql);
+  const bool out_rollback_to =
+      out_lower.find("rollback to") != std::string::npos;
+  const bool out_tx_start =
+      out_kw == "BEGIN" ||
+      (out_kw == "START" && out_lower.find("transaction") != std::string::npos);
+  const bool out_commit = out_kw == "COMMIT" && !out_rollback_to;
+  const bool out_rollback = out_kw == "ROLLBACK" && !out_rollback_to;
+  const int ac = parse_autocommit_setting(out_lower);
+
+  // SET autocommit=0/1: primary-only; writes are buffered until COMMIT or
+  // until SET autocommit=1 (which implicitly commits).
+  if (ac == 0) {
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, std::string());
+    if (!autocommit_off_) {
+      autocommit_off_ = true;
+      tx_buffer_mode_ = true;
+      tx_buffer_.clear();
+      tx_savepoints_.clear();
+    }
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (ac == 1) {
+    if (autocommit_off_) {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      autocommit_off_ = false;
+      const bool had_buffer = !tx_buffer_.empty();
+      tx_buffer_mode_ = false;
+      tx_savepoints_.clear();
+      if (had_buffer && !ctx_->wodenbase_failed()) {
+        start_tx_buffer_replay("SET autocommit=1 flush");
+      } else {
+        tx_buffer_.clear();
+        send_result(cmd_.seq, write_primary_);
+        finish_command();
+      }
+      return;
+    }
+  }
+
+  if (tx_buffer_mode_) {
+    if (out_kw == "SAVEPOINT") {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      const std::string name = last_sql_identifier(cmd_.sql);
+      if (!name.empty()) {
+        for (auto it = tx_savepoints_.begin();
+             it != tx_savepoints_.end();) {
+          if (it->first == name) it = tx_savepoints_.erase(it);
+          else ++it;
+        }
+        tx_savepoints_.push_back({name, tx_buffer_.size()});
+      }
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    if (out_rollback_to) {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      const std::string name = last_sql_identifier(cmd_.sql);
+      for (auto it = tx_savepoints_.rbegin();
+           it != tx_savepoints_.rend(); ++it) {
+        if (it->first == name) {
+          tx_buffer_.resize(it->second);
+          const std::size_t keep = it->second;
+          tx_savepoints_.erase(
+              std::remove_if(tx_savepoints_.begin(), tx_savepoints_.end(),
+                             [keep](const std::pair<std::string, std::size_t>& p) {
+                               return p.second > keep;
+                             }),
+              tx_savepoints_.end());
+          break;
+        }
+      }
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    if (out_kw == "RELEASE") {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      const std::string name = last_sql_identifier(cmd_.sql);
+      tx_savepoints_.erase(
+          std::remove_if(tx_savepoints_.begin(), tx_savepoints_.end(),
+                         [&name](const std::pair<std::string, std::size_t>& p) {
+                           return p.first == name;
+                         }),
+          tx_savepoints_.end());
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    if (out_tx_start) {
+      // A new explicit transaction; discard any pending buffer from an
+      // implicit one (the primary already committed it).
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      tx_buffer_.clear();
+      tx_savepoints_.clear();
+      in_transaction_ = true;
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    if (out_commit) {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      const bool had_buffer = !tx_buffer_.empty();
+      if (!autocommit_off_) {
+        tx_buffer_mode_ = false;
+        in_transaction_ = false;
+      }
+      tx_savepoints_.clear();
+      if (had_buffer && !ctx_->wodenbase_failed()) {
+        start_tx_buffer_replay("COMMIT flush");
+      } else {
+        tx_buffer_.clear();
+        send_result(cmd_.seq, write_primary_);
+        finish_command();
+      }
+      return;
+    }
+    if (out_rollback) {
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      tx_buffer_.clear();
+      tx_savepoints_.clear();
+      if (!autocommit_off_) {
+        tx_buffer_mode_ = false;
+        in_transaction_ = false;
+      }
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    if (is_dml_keyword(out_kw) && cmd_route_.dual &&
+        !ctx_->wodenbase_failed()) {
+      std::string buffered =
+          pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
+      pending_mirror_sql_.clear();
+      tx_buffer_.push_back(std::move(buffered));
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, std::string());
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+  } else if (out_tx_start) {
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, std::string());
+    tx_buffer_mode_ = true;
+    tx_buffer_.clear();
+    tx_savepoints_.clear();
+    in_transaction_ = true;
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+
   if (!cmd_route_.dual) {
     ctx_->stats().primary_only++;
     log_primary_only(cmd_.sql, cmd_route_.reason);
@@ -1202,6 +1426,33 @@ void ClientSession::on_write_mysql_done() {
   start_mirror(write_job_);
 }
 
+void ClientSession::start_tx_buffer_replay(const std::string& label) {
+  std::vector<std::string> batch;
+  batch.swap(tx_buffer_);
+  if (batch.empty()) {
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->batch = true;
+  write_job_->batch_sqls = std::move(batch);
+  write_job_->token = ++token_seq_;
+  write_job_->sql = label + " (" + std::to_string(write_job_->batch_sqls.size()) +
+                    " statements)";
+  write_job_->primary = write_primary_;
+  write_job_->primary_ms = write_primary_ms_;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  write_job_->sql_kind = "COMMIT";
+  write_job_->table_count = 0;
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+}
+
 // --- mirror scheduling ----------------------------------------------------
 
 void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
@@ -1230,6 +1481,7 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     item->config = ctx_->cfg();
     item->sql = job->sql;
     item->db = current_db_;
+    item->batch_sql = job->batch_sqls;
     item->session = this;
     item->alive = alive_;
     item->token = job->token;
@@ -1389,6 +1641,13 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     report_write_failure(result, elapsed, note.empty() ? "error" : note,
                          std::string());
     latch("write_failed", cmd_.sql);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (write_job_->batch) {
+    emit_job_record(write_job_, "success", elapsed, std::string());
+    ctx_->stats().writes_equal++;
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;

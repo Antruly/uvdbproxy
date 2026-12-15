@@ -21,9 +21,12 @@
 - 从库重新比对与表重同步接口：`/api/replica/tables`、`/api/replica/recompare`、`/api/replica/resync`
   （逐行值比较，兼容 MySQL 与 Wodenbase 不同 checksum 实现）
   （只读主库、只写从库、需确认；主从同 host:port+db 时拒绝）
-- 显式事务按顺序镜像到从库（BEGIN/writes/COMMIT/ROLLBACK）；事务内读只走主库
+- 显式事务与 `SET autocommit=0` 写入采用代理内存缓冲，COMMIT 时按顺序重放到从库；事务内读只走主库
 - 单表带 WHERE 的 UPDATE：主库 ON UPDATE 时间回读后显式写入从库 SQL（MariaDB/Wodenbase 不会生成不同时间）
-- 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接
+- 显式事务与 `SET autocommit=0` 的写入先缓存在代理内存，COMMIT 时按顺序重放到从库；
+  `SAVEPOINT` / `ROLLBACK TO` 通过缓存截断实现，不依赖从库支持 savepoint；ROLLBACK 丢弃缓存
+  （修复 Wodenbase 不支持 savepoint 与 autocommit=0 回滚导致的从库差异锁定）
+- 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接（旧路径；缓冲事务不逐条写入从库）
 
 尚未实现，计划在 0.1.x 后续完成：
 
@@ -31,4 +34,4 @@
 - 上游 TLS 选项
 - 模式 B 读写分离、模式 C 容灾
 - 从库引擎兼容性矩阵（MariaDB/Wodenbase）
-- 持久化 outbox；SAVEPOINT/ROLLBACK TO、SET autocommit=0 的事务镜像
+- 持久化 outbox；事务内 DDL、超大事务缓存上限与失败重放恢复
