@@ -18,7 +18,7 @@
 │  - SQL timing queue + SQLite writer          │
 └───────┬───────────────────────┬──────────────┘
         │                       │
-   MySQL 主库               MySQL 从库/测试库
+   MySQL 主库               MySQL 协议从库/测试库（引擎可选）
 ```
 
 ## 不变量
