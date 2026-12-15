@@ -1,0 +1,2407 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>uvdbproxy 控制台</title>
+<style>
+  :root {
+    --sidebar-w: 248px;
+    --sidebar-w-collapsed: 76px;
+    --topbar-h: 72px;
+    --r-sm: 10px;
+    --r-md: 14px;
+    --r-lg: 18px;
+    --font: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    --mono: "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --bg: #f3f6fa;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --surface-3: #eef3f8;
+    --line: #dce4ee;
+    --line-soft: #e9eff6;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --faint: #94a3b8;
+    --accent: #0f766e;
+    --accent-soft: #ccfbf1;
+    --accent-ink: #134e4a;
+    --info: #0369a1;
+    --info-soft: #e0f2fe;
+    --ok: #15803d;
+    --ok-soft: #dcfce7;
+    --warn: #b45309;
+    --warn-soft: #fef3c7;
+    --danger: #be123c;
+    --danger-soft: #ffe4e6;
+    --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px rgba(15, 23, 42, .04);
+    --shadow-pop: 0 18px 50px rgba(15, 23, 42, .16);
+    --focus: 0 0 0 3px rgba(15, 118, 110, .22);
+  }
+  :root[data-resolved="dark"] {
+    --bg: #090d13;
+    --surface: #10161f;
+    --surface-2: #131b26;
+    --surface-3: #182231;
+    --line: #243143;
+    --line-soft: #1a2432;
+    --text: #e8eef8;
+    --text-2: #c3cfdf;
+    --muted: #8b9bb2;
+    --faint: #5e6e85;
+    --accent: #5eead4;
+    --accent-soft: #123b39;
+    --accent-ink: #99f6e4;
+    --info: #7dd3fc;
+    --info-soft: #0b2d42;
+    --ok: #4ade80;
+    --ok-soft: #0d2f1d;
+    --warn: #fbbf24;
+    --warn-soft: #38280c;
+    --danger: #fb7185;
+    --danger-soft: #3a101a;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .25), 0 14px 34px rgba(0, 0, 0, .18);
+    --shadow-pop: 0 24px 70px rgba(0, 0, 0, .5);
+    --focus: 0 0 0 3px rgba(94, 234, 212, .2);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: var(--font);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  a { color: inherit; }
+  .app { display: flex; min-height: 100vh; }
+
+  /* ---------- sidebar ---------- */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex: 0 0 var(--sidebar-w);
+    background: var(--surface);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    transition: width .22s ease, flex-basis .22s ease, transform .22s ease;
+    z-index: 40;
+  }
+  .app.is-collapsed .sidebar { width: var(--sidebar-w-collapsed); flex-basis: var(--sidebar-w-collapsed); }
+  .brand {
+    height: var(--topbar-h);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--line-soft);
+    min-width: 0;
+  }
+  .logo {
+    width: 36px; height: 36px; flex: 0 0 36px;
+    border-radius: 11px;
+    background: var(--accent);
+    color: var(--surface);
+    display: grid; place-items: center;
+    box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  .logo svg { width: 21px; height: 21px; }
+  .brand-text { min-width: 0; overflow: hidden; white-space: nowrap; transition: opacity .15s; }
+  .brand-text strong { display: block; font-size: 14px; letter-spacing: .01em; }
+  .brand-text span { display: block; color: var(--muted); font-size: 11px; margin-top: 1px; }
+  .app.is-collapsed .brand-text,
+  .app.is-collapsed .nav-label,
+  .app.is-collapsed .nav-section-label,
+  .app.is-collapsed .sidebar-foot .foot-text { opacity: 0; pointer-events: none; width: 0; }
+  .app.is-collapsed .brand { padding-inline: 20px; }
+  .app.is-collapsed .nav-item { justify-content: center; padding-inline: 0; }
+  .app.is-collapsed .nav-item .nav-icon { margin: 0; }
+  .sidebar-scroll { overflow-y: auto; overflow-x: hidden; flex: 1; padding: 18px 12px; }
+  .nav-section-label {
+    font-size: 10px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--faint); padding: 0 12px; margin: 18px 0 8px; white-space: nowrap;
+  }
+  .nav-section-label:first-child { margin-top: 0; }
+  .nav-item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--r-sm);
+    margin: 2px 0;
+    text-align: left;
+    transition: background .15s, color .15s;
+    min-height: 42px;
+  }
+  .nav-item:hover { background: var(--surface-2); color: var(--text); }
+  .nav-item.is-active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+  .nav-icon { width: 20px; height: 20px; flex: 0 0 20px; display: grid; place-items: center; }
+  .nav-icon svg { width: 19px; height: 19px; }
+  .nav-label { white-space: nowrap; transition: opacity .15s; }
+  .nav-badge {
+    margin-left: auto; font-size: 11px; font-family: var(--mono);
+    color: var(--muted); background: var(--surface-3); border-radius: 999px; padding: 1px 7px;
+  }
+  .nav-item.is-active .nav-badge { color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .app.is-collapsed .nav-badge { display: none; }
+  .sidebar-foot {
+    border-top: 1px solid var(--line-soft);
+    padding: 14px 14px;
+    display: flex; align-items: center; gap: 10px;
+    color: var(--muted); font-size: 11px; white-space: nowrap;
+  }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); flex: 0 0 8px; }
+  .foot-text { overflow: hidden; text-overflow: ellipsis; }
+  .collapse-btn {
+    margin-left: auto; border: 1px solid var(--line); background: var(--surface-2);
+    width: 28px; height: 28px; border-radius: 8px; color: var(--muted);
+    display: grid; place-items: center; flex: 0 0 28px;
+  }
+  .collapse-btn:hover { color: var(--text); border-color: var(--line); }
+  .app.is-collapsed .collapse-btn { transform: rotate(180deg); }
+
+  /* ---------- main ---------- */
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    height: var(--topbar-h);
+    flex: 0 0 var(--topbar-h);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 0 28px;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    backdrop-filter: blur(12px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .mobile-menu { display: none !important; }
+  .page-heading { min-width: 0; }
+  .page-heading h1 { margin: 0; font-size: 19px; letter-spacing: -.015em; font-weight: 650; }
+  .page-heading p { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 1px; flex-wrap: nowrap; }
+  .theme-switch {
+    display: flex; align-items: center; gap: 2px; background: var(--surface-2);
+    border: 1px solid var(--line); border-radius: 10px; padding: 3px;
+  }
+  .theme-btn {
+    border: 0; background: transparent; color: var(--faint);
+    width: 31px; height: 28px; border-radius: 7px; display: grid; place-items: center;
+  }
+  .theme-btn:hover { color: var(--text); }
+  .theme-btn.is-active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  .theme-btn svg { width: 16px; height: 16px; }
+  .icon-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    width: 36px; height: 36px; border-radius: 9px; display: grid; place-items: center;
+  }
+  .icon-btn:hover { background: var(--surface-2); border-color: var(--line-soft); color: var(--text); }
+  .icon-btn svg { width: 18px; height: 18px; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    border: 1px solid color-mix(in srgb, var(--ok) 26%, var(--line));
+    background: var(--ok-soft); color: var(--ok);
+    height: 30px; padding: 0 11px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; margin-right: 8px; white-space: nowrap;
+  }
+  .live-pill .status-dot { width: 6px; height: 6px; box-shadow: none; }
+  .content { padding: 26px 28px 44px; max-width: 1560px; width: 100%; margin: 0 auto; }
+  .page { display: none; }
+  .page.is-active { display: block; }
+  @keyframes rise { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+  /* ---------- shared ---------- */
+  .eyebrow { font-size: 10px; letter-spacing: .13em; text-transform: uppercase; color: var(--faint); font-weight: 700; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--r-md); box-shadow: var(--shadow);
+  }
+  .card-pad { padding: 20px; }
+  .card-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 0; }
+  .card-head h2, .card-head h3 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
+  .card-head p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+  .card-head .head-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .btn {
+    border: 1px solid var(--line); background: var(--surface); color: var(--text-2);
+    border-radius: 9px; min-height: 34px; padding: 0 13px;
+    display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 550;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .btn svg { width: 15px; height: 15px; }
+  .btn:hover { border-color: var(--faint); background: var(--surface-2); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+  .btn.primary:hover { filter: brightness(1.06); background: var(--accent); }
+  .btn.good { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 22%, var(--line)); color: var(--ok); }
+  .btn.danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 24%, var(--line)); color: var(--danger); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn[disabled] { opacity: .45; cursor: not-allowed; }
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 10.5px; font-weight: 650; border-radius: 6px; padding: 2px 7px;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .tag.ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 18%, transparent); }
+  .tag.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 20%, transparent); }
+  .tag.danger { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 18%, transparent); }
+  .tag.info { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 18%, transparent); }
+  .tag.neutral { color: var(--muted); background: var(--surface-3); border-color: var(--line-soft); }
+  .kbd { font-family: var(--mono); font-size: 10px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 1px 5px; color: var(--muted); }
+
+  /* ---------- overview ---------- */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .kpi { padding: 17px 18px; position: relative; overflow: hidden; }
+  .kpi-top { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+  .kpi-icon { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--surface-2); color: var(--muted); }
+  .kpi-icon svg { width: 15px; height: 15px; }
+  .kpi-value { display: flex; align-items: baseline; gap: 7px; margin-top: 12px; }
+  .kpi-value strong { font-size: 26px; line-height: 1; font-weight: 640; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+  .kpi-value span { font-size: 11px; color: var(--muted); }
+  .kpi-foot { margin-top: 12px; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+  .delta { font-family: var(--mono); font-size: 10.5px; font-weight: 650; }
+  .delta.up { color: var(--ok); }
+  .delta.down { color: var(--danger); }
+  .delta.neutral { color: var(--muted); }
+  .spark { position: absolute; right: 0; bottom: 0; width: 55%; height: 46px; opacity: .75; }
+  .spark svg { width: 100%; height: 100%; }
+  .grid-two { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, .85fr); gap: 14px; margin-top: 14px; }
+  .grid-two.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .chart-card { min-height: 300px; display: flex; flex-direction: column; }
+  .chart-wrap { padding: 12px 18px 18px; flex: 1; min-height: 220px; position: relative; }
+  .chart-legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 11px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-dot { width: 7px; height: 7px; border-radius: 2px; background: var(--accent); }
+  .legend-dot.alt { background: var(--info); }
+  .legend-dot.dim { background: var(--faint); }
+  .chart-svg { width: 100%; height: 100%; min-height: 210px; display: block; overflow: visible; }
+  .chart-grid line { stroke: var(--line-soft); stroke-width: 1; }
+  .chart-axis { fill: var(--faint); font-size: 9px; font-family: var(--mono); }
+  .chart-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .chart-line.alt { stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 4 4; }
+  .chart-area { fill: url(#areaFill); opacity: .5; }
+  .donut-row { display: flex; align-items: center; gap: 20px; padding: 10px 20px 20px; }
+  .donut {
+    width: 138px; height: 138px; border-radius: 50%; flex: 0 0 138px;
+    background: conic-gradient(var(--accent) 0 58%, var(--info) 58% 78%, var(--warn) 78% 90%, var(--faint) 90% 100%);
+    position: relative; display: grid; place-items: center;
+  }
+  .donut::after {
+    content: ""; position: absolute; inset: 18px; border-radius: 50%;
+    background: var(--surface);
+  }
+  .donut-center { position: relative; z-index: 1; text-align: center; }
+  .donut-center strong { display: block; font-size: 23px; line-height: 1.1; letter-spacing: -.03em; font-weight: 640; }
+  .donut-center span { font-size: 10px; color: var(--muted); }
+  .donut-legend { flex: 1; min-width: 0; display: grid; gap: 9px; }
+  .donut-item { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--muted); }
+  .donut-item b { margin-left: auto; color: var(--text-2); font-family: var(--mono); font-weight: 550; }
+  .donut-key { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; }
+  .mini-list { padding: 4px 20px 16px; }
+  .mini-row { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line-soft); align-items: flex-start; }
+  .mini-row:first-child { border-top: 0; }
+  .mini-ico { width: 24px; height: 24px; border-radius: 7px; flex: 0 0 24px; display: grid; place-items: center; background: var(--surface-2); color: var(--muted); }
+  .mini-ico svg { width: 13px; height: 13px; }
+  .mini-body { min-width: 0; flex: 1; }
+  .mini-body strong { display: block; font-size: 12px; font-weight: 600; }
+  .mini-body span { display: block; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-time { font-family: var(--mono); font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+  .section-head { display: flex; align-items: center; gap: 12px; margin: 28px 0 12px; }
+  .section-head h2 { margin: 0; font-size: 15px; letter-spacing: -.01em; }
+  .section-head p { margin: 2px 0 0; color: var(--muted); font-size: 11.5px; }
+  .section-head .head-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+  /* ---------- tables ---------- */
+  .table-card { overflow: hidden; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 760px; }
+  th {
+    text-align: left; font-size: 10px; font-weight: 700; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--faint); padding: 12px 16px;
+    border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft);
+    white-space: nowrap; background: var(--surface-2);
+  }
+  td { padding: 12px 16px; border-bottom: 1px solid var(--line-soft); font-size: 12px; vertical-align: middle; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+  .sql-cell { max-width: 410px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+  .sql-cell .kw { color: var(--accent); font-weight: 650; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .row-sub { display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 10.5px; margin-top: 3px; }
+  .table-footer { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 11px; flex-wrap: wrap; }
+  .pager { margin-left: auto; display: flex; gap: 4px; }
+  .pager button { width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); }
+  .pager button.is-active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .empty { padding: 46px 20px; text-align: center; color: var(--muted); }
+  .empty svg { width: 26px; height: 26px; display: block; margin: 0 auto 8px; color: var(--faint); }
+
+  /* ---------- controls / filters ---------- */
+  .banner {
+    border: 1px solid color-mix(in srgb, var(--warn) 25%, var(--line));
+    background: linear-gradient(90deg, var(--warn-soft), var(--surface));
+    border-radius: var(--r-md); padding: 14px 16px; display: flex; gap: 12px; align-items: flex-start;
+    margin-bottom: 14px;
+  }
+  .banner .b-ico { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 8px; background: var(--surface); color: var(--warn); display: grid; place-items: center; }
+  .banner .b-ico svg { width: 16px; height: 16px; }
+  .banner strong { font-size: 12.5px; }
+  .banner p { margin: 2px 0 0; color: var(--muted); font-size: 11.5px; }
+  .banner .b-actions { margin-left: auto; display: flex; gap: 7px; align-items: center; }
+  .control-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, .8fr); gap: 14px; }
+  .control-hero { padding: 22px; }
+  .control-hero .top { display: flex; align-items: flex-start; gap: 14px; }
+  .state-orb { width: 46px; height: 46px; border-radius: 14px; flex: 0 0 46px; display: grid; place-items: center; background: var(--ok-soft); color: var(--ok); }
+  .state-orb svg { width: 23px; height: 23px; }
+  .state-orb.paused { background: var(--warn-soft); color: var(--warn); }
+  .state-orb.stopped { background: var(--danger-soft); color: var(--danger); }
+  .control-hero h2 { margin: 0; font-size: 22px; letter-spacing: -.03em; }
+  .control-hero .sub { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+  .control-actions { margin-top: 22px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .control-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--line-soft); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-top: 20px; }
+  .control-stat { background: var(--surface); padding: 11px 13px; }
+  .control-stat span { display: block; color: var(--muted); font-size: 10.5px; }
+  .control-stat b { display: block; font-family: var(--mono); font-size: 15px; margin-top: 3px; font-weight: 550; }
+  .settings-list { padding: 4px 20px 12px; }
+  .setting-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-top: 1px solid var(--line-soft); }
+  .setting-row:first-child { border-top: 0; }
+  .setting-row .s-label { font-size: 12px; }
+  .setting-row .s-label span { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
+  .setting-row .s-value { margin-left: auto; font-family: var(--mono); color: var(--muted); font-size: 11px; }
+  .switch { width: 34px; height: 20px; border-radius: 999px; background: var(--line); border: 0; position: relative; flex: 0 0 34px; }
+  .switch::after { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); top: 3px; left: 3px; box-shadow: 0 1px 2px rgba(0,0,0,.2); transition: transform .15s; }
+  .switch[aria-checked="true"] { background: var(--accent); }
+  .switch[aria-checked="true"]::after { transform: translateX(14px); }
+
+  .filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .search-box { position: relative; flex: 1; min-width: 210px; }
+  .search-box svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); width: 15px; height: 15px; color: var(--faint); pointer-events: none; }
+  .search-box input { width: 100%; height: 36px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); padding: 0 12px 0 34px; font-size: 12px; outline: none; }
+  .search-box input:focus { border-color: var(--accent); box-shadow: var(--focus); }
+  select.filter, .filter-btn {
+    height: 36px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface);
+    padding: 0 11px; font-size: 12px; color: var(--text-2); outline: none;
+  }
+  select.filter:focus { border-color: var(--accent); box-shadow: var(--focus); }
+  .chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 2px 0 14px; }
+  .chip {
+    border: 1px solid var(--line); background: var(--surface); color: var(--muted);
+    height: 28px; border-radius: 7px; padding: 0 10px; font-size: 11px;
+  }
+  .chip:hover { color: var(--text); border-color: var(--faint); }
+  .chip.is-active { color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); background: var(--accent-soft); font-weight: 600; }
+
+  /* ---------- analytics ---------- */
+  .analytics-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .analytics-grid .status-card { grid-column: 1 / -1; }
+  .analytics-grid .status-card .bar-chart { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 28px; }
+  .bar-chart { padding: 8px 20px 18px; display: grid; gap: 10px; }
+  .bar-row { display: grid; grid-template-columns: 58px minmax(0, 1fr) 54px; gap: 10px; align-items: center; font-size: 11px; color: var(--muted); }
+  .bar-track { height: 8px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: inherit; background: var(--accent); }
+  .bar-fill.info { background: var(--info); }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-row b { text-align: right; font-family: var(--mono); font-weight: 550; color: var(--text-2); }
+  .stat-table { width: 100%; min-width: 0; }
+  .stat-table th { background: transparent; border-top: 0; padding: 10px 20px; }
+  .stat-table td { padding: 10px 20px; font-size: 11.5px; }
+  .heat { font-family: var(--mono); font-size: 10.5px; padding: 3px 6px; border-radius: 5px; }
+  .heat.hot { color: var(--danger); background: var(--danger-soft); }
+  .heat.warm { color: var(--warn); background: var(--warn-soft); }
+  .heat.cool { color: var(--ok); background: var(--ok-soft); }
+  .p95-note { color: var(--faint); font-size: 10px; }
+  .progress-ring { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; font-family: var(--mono); font-size: 10px; font-weight: 600; background: conic-gradient(var(--accent) 0 82%, var(--surface-3) 82% 100%); position: relative; }
+  .progress-ring::before { content: ""; position: absolute; inset: 4px; background: var(--surface); border-radius: 50%; }
+  .progress-ring span { position: relative; }
+
+  /* ---------- responsive ---------- */
+  @media (max-width: 1180px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-two, .grid-two.even, .control-grid { grid-template-columns: 1fr; }
+    .analytics-grid { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 860px) {
+    .sidebar { position: fixed; left: 0; transform: translateX(-100%); box-shadow: var(--shadow-pop); }
+    .app.is-mobile-open .sidebar { transform: none; }
+    .app.is-collapsed .sidebar { width: var(--sidebar-w); flex-basis: var(--sidebar-w); }
+    .app.is-collapsed .brand-text, .app.is-collapsed .nav-label, .app.is-collapsed .nav-section-label { opacity: 1; pointer-events: auto; width: auto; }
+    .app.is-collapsed .brand { padding: 0 18px; }
+    .app.is-collapsed .nav-item { justify-content: flex-start; padding-inline: 12px; }
+    .mobile-menu { display: grid !important; }
+    .topbar { padding: 0 16px; }
+    .content { padding: 18px 16px 34px; }
+    .live-pill { display: none; }
+    .page-heading h1 { font-size: 17px; }
+    .analytics-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+    .top-actions .theme-switch { display: none; }
+    .filter-bar select.filter { flex: 1; min-width: 0; }
+    .control-stats { grid-template-columns: 1fr 1fr; }
+  }
+  /* ---------- real-console additions ---------- */
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+  .live-pill.warn { border-color: color-mix(in srgb, var(--warn) 30%, var(--line)); background: var(--warn-soft); color: var(--warn); }
+  .live-pill.warn .status-dot { background: var(--warn); }
+  .live-pill.danger { border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); background: var(--danger-soft); color: var(--danger); }
+  .live-pill.danger .status-dot { background: var(--danger); }
+  .status-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  .status-dot.danger { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+  .banner.ok { border-color: color-mix(in srgb, var(--ok) 26%, var(--line)); background: linear-gradient(90deg, var(--ok-soft), var(--surface)); }
+  .banner.ok .b-ico { color: var(--ok); }
+  .banner.danger { border-color: color-mix(in srgb, var(--danger) 28%, var(--line)); background: linear-gradient(90deg, var(--danger-soft), var(--surface)); }
+  .banner.danger .b-ico { color: var(--danger); }
+  .banner.info { border-color: color-mix(in srgb, var(--info) 25%, var(--line)); background: linear-gradient(90deg, var(--info-soft), var(--surface)); }
+  .banner.info .b-ico { color: var(--info); }
+  .banner .b-body { min-width: 0; }
+  .banner code, .banner .mono { font-family: var(--mono); font-size: 11px; }
+  .kpi-grid.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-value strong.small-text { font-size: 19px; letter-spacing: -.02em; }
+  .kpi-click { cursor: pointer; }
+  .empty-inline { color: var(--muted); font-size: 12px; }
+  .state-orb.ok { background: var(--ok-soft); color: var(--ok); }
+  .control-hero .top .tag { margin-left: auto; }
+  .control-actions .btn svg, .head-actions .btn svg { width: 15px; height: 15px; }
+  .action-msg { min-height: 18px; margin-top: 12px; font-size: 12px; color: var(--muted); }
+  .action-msg.ok { color: var(--ok); }
+  .action-msg.err { color: var(--danger); }
+  .switch[disabled], .btn[disabled] { opacity: .45; cursor: not-allowed; }
+  .bar-fill.danger { background: var(--danger); }
+  .bar-fill.ok { background: var(--ok); }
+  .bar-row { grid-template-columns: 86px minmax(0, 1fr) 96px; }
+  .bar-row b { white-space: nowrap; }
+  .clickable-row { cursor: pointer; }
+  .clickable-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .sql-cell b { font-weight: 650; }
+  .sql-full { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; line-height: 1.55; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px; padding: 12px; margin: 0; max-height: 320px; overflow: auto; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
+  .form-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+  .form-field > span { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .form-field input, .form-field select {
+    width: 100%; min-width: 0; height: 36px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--surface); color: var(--text); padding: 0 10px; font-size: 12px; outline: none;
+  }
+  .form-field input:focus, .form-field select:focus { border-color: var(--accent); box-shadow: var(--focus); }
+  .src-badge { font-family: var(--mono); font-size: 10px; color: var(--faint); border: 1px solid var(--line); border-radius: 999px; padding: 1px 6px; }
+  .form-msg { margin-top: 14px; font-size: 12px; color: var(--muted); min-height: 18px; }
+  .form-msg.ok { color: var(--ok); }
+  .form-msg.err { color: var(--danger); }
+  .notice { border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--line)); background: var(--warn-soft); color: var(--warn); border-radius: 10px; padding: 10px 12px; font-size: 12px; margin-bottom: 14px; }
+  .notice.ok { border-color: color-mix(in srgb, var(--ok) 26%, var(--line)); background: var(--ok-soft); color: var(--ok); }
+  .notice.err { border-color: color-mix(in srgb, var(--danger) 26%, var(--line)); background: var(--danger-soft); color: var(--danger); }
+  .replica-list { display: grid; gap: 8px; margin-top: 12px; }
+  .replica-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-2); flex-wrap: wrap; }
+  .replica-row .r-name { font-family: var(--mono); font-size: 12px; font-weight: 600; word-break: break-all; }
+  .replica-row .r-meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .replica-row .r-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  .replica-row .btn { min-height: 28px; padding: 0 9px; font-size: 11px; }
+  .result-list { display: grid; gap: 8px; margin-top: 12px; }
+  .result-item { border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px 12px; background: var(--surface-2); font-size: 12px; }
+  .result-item .r-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .result-item .r-head strong { font-family: var(--mono); font-size: 12px; }
+  .result-item .r-detail { color: var(--muted); font-size: 11.5px; margin-top: 5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .mini-sql { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; display: block; margin-top: 2px; }
+  .drawer-backdrop {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, .38); z-index: 90;
+    opacity: 0; pointer-events: none; transition: opacity .18s;
+  }
+  .drawer-backdrop.is-open { opacity: 1; pointer-events: auto; }
+  .drawer {
+    position: fixed; top: 0; right: 0; height: 100vh; width: min(620px, 100vw);
+    background: var(--surface); border-left: 1px solid var(--line); box-shadow: var(--shadow-pop);
+    z-index: 95; transform: translateX(102%); transition: transform .22s ease;
+    display: flex; flex-direction: column;
+  }
+  .drawer.is-open { transform: none; }
+  .drawer-head { display: flex; align-items: flex-start; gap: 10px; padding: 18px 20px 14px; border-bottom: 1px solid var(--line-soft); }
+  .drawer-head h2 { margin: 0; font-size: 15px; }
+  .drawer-head p { margin: 3px 0 0; color: var(--muted); font-size: 11.5px; }
+  .drawer-head .head-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  .drawer-body { padding: 16px 20px 30px; overflow-y: auto; flex: 1; display: grid; gap: 14px; align-content: start; }
+  .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line-soft); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .detail-cell { background: var(--surface); padding: 10px 12px; min-width: 0; }
+  .detail-cell span { display: block; color: var(--muted); font-size: 10.5px; margin-bottom: 2px; }
+  .detail-cell b { display: block; font-family: var(--mono); font-size: 12px; font-weight: 550; word-break: break-word; }
+  .detail-block h3 { margin: 0 0 7px; font-size: 12px; color: var(--text-2); }
+  .detail-block pre { margin: 0; }
+  .detail-error { color: var(--danger); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .raw-details { color: var(--muted); font-size: 11.5px; }
+  .raw-details summary { cursor: pointer; color: var(--text-2); }
+  .raw-details pre { margin-top: 8px; max-height: 280px; overflow: auto; }
+  .toast {
+    position: fixed; right: 24px; bottom: 24px; z-index: 120; max-width: min(420px, calc(100vw - 32px));
+    background: var(--surface); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 14px; font-size: 12px; box-shadow: var(--shadow-pop);
+  }
+  .logout-label { white-space: nowrap; }
+  .table-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pager-indicator { min-width: 34px; height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); display: inline-grid; place-items: center; font-family: var(--mono); font-size: 11px; }
+  @media (max-width: 1180px) {
+    .kpi-grid.six { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 860px) {
+    .logout-label { display: none; }
+    .form-grid { grid-template-columns: 1fr; }
+    .detail-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    .kpi-grid.six { grid-template-columns: 1fr; }
+    .control-actions .btn { flex: 1 1 auto; justify-content: center; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar" aria-label="主导航">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h6l2 4 2-4h6"/><path d="M4 12h16"/><path d="M4 18h6l2-4 2 4h6"/></svg>
+      </div>
+      <div class="brand-text"><strong>uvdbproxy</strong><span>MySQL 主从代理</span></div>
+      <button class="collapse-btn" id="collapseBtn" title="收起菜单" aria-label="收起菜单">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+    </div>
+
+    <div class="sidebar-scroll">
+      <div class="nav-section-label">工作台</div>
+      <button class="nav-item is-active" data-page="overview">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+        <span class="nav-label">概览</span>
+      </button>
+      <button class="nav-item" data-page="control">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/></svg></span>
+        <span class="nav-label">代理控制</span>
+        <span class="nav-badge" id="controlNavBadge">-</span>
+      </button>
+
+      <div class="nav-section-label">可观测性</div>
+      <button class="nav-item" data-page="data">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg></span>
+        <span class="nav-label">数据列表</span>
+        <span class="nav-badge" id="sqlNavBadge">-</span>
+      </button>
+      <button class="nav-item" data-page="analytics">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg></span>
+        <span class="nav-label">数据分析</span>
+      </button>
+
+      <div class="nav-section-label">系统</div>
+      <button class="nav-item" data-page="settings">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.1.4.4.8.9 1 .3.2.7.3 1.1.3H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.7z"/></svg></span>
+        <span class="nav-label">设置</span>
+      </button>
+    </div>
+
+    <div class="sidebar-foot">
+      <span class="status-dot" id="sidebarDot"></span>
+      <span class="foot-text" id="sidebarFootText">连接中…</span>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn mobile-menu" id="mobileMenu" aria-label="打开菜单">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="page-heading">
+        <h1 id="pageTitle">概览</h1>
+        <p id="pageSubtitle">主链路状态、同步健康度与最近异常</p>
+      </div>
+      <div class="top-actions">
+        <span class="live-pill" id="healthPill"><span class="status-dot"></span><span id="healthPillText">连接中…</span></span>
+        <div class="theme-switch" role="group" aria-label="主题">
+          <button class="theme-btn" data-theme-set="light" title="亮色" aria-label="亮色">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+          </button>
+          <button class="theme-btn" data-theme-set="dark" title="暗色" aria-label="暗色">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+          </button>
+          <button class="theme-btn is-active" data-theme-set="auto" title="自动" aria-label="自动">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          </button>
+        </div>
+        <button class="icon-btn" id="refreshBtn" title="刷新" aria-label="刷新">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+        </button>
+        <button class="btn ghost" id="logoutBtn" title="退出登录" aria-label="退出登录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
+          <span class="logout-label">退出登录</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- ============ OVERVIEW ============ -->
+      <section class="page is-active" id="page-overview">
+        <div class="banner info" id="overviewBanner">
+          <div class="b-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
+          <div class="b-body"><strong id="overviewBannerTitle">正在连接代理状态…</strong><p id="overviewBannerText">读取本地控制台接口</p></div>
+        </div>
+
+        <div class="kpi-grid six">
+          <article class="card kpi">
+            <div class="kpi-top">连接数</div>
+            <div class="kpi-value"><strong id="kpiConnections">-</strong><span>connections</span></div>
+            <div class="kpi-foot"><span id="kpiConnectionsSub" class="muted">MySQL 代理会话</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">读取一致</div>
+            <div class="kpi-value"><strong id="kpiReadsEqual">-</strong><span>reads equal</span></div>
+            <div class="kpi-foot"><span class="tag ok">一致</span><span id="kpiReadsEqualSub" class="muted">从库查询失败 -</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">读取差异</div>
+            <div class="kpi-value"><strong id="kpiReadsDiff">-</strong><span>reads diff</span></div>
+            <div class="kpi-foot"><span class="tag danger" id="kpiReadsDiffTag">差异</span><span id="kpiReadsDiffSub" class="muted">最近差异见日志</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">写入失败</div>
+            <div class="kpi-value"><strong id="kpiWritesFailed">-</strong><span>writes failed</span></div>
+            <div class="kpi-foot"><span class="tag danger" id="kpiWritesFailedTag">失败</span><span id="kpiWritesEqualSub" class="muted">一致写 -</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">仅走主库</div>
+            <div class="kpi-value"><strong id="kpiPrimaryOnly">-</strong><span>primary only</span></div>
+            <div class="kpi-foot"><span class="tag neutral">主链路</span><span id="kpiUnsupportedSub" class="muted">不支持 -</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">代理状态</div>
+            <div class="kpi-value"><strong id="kpiState" class="small-text">-</strong><span id="kpiStateMode">模式 -</span></div>
+            <div class="kpi-foot"><span class="tag neutral" id="kpiStateTag">加载中</span><span id="kpiStateSub" class="muted">target_db -</span></div>
+          </article>
+        </div>
+
+        <div class="grid-two">
+          <article class="card">
+            <div class="card-head">
+              <div><h2>同步健康</h2><p>来自 /api/status 的实时状态</p></div>
+              <div class="head-actions"><span class="tag neutral" id="syncHealthTag">-</span></div>
+            </div>
+            <div class="settings-list" id="syncHealthList">
+              <div class="setting-row"><div class="s-label">加载中…</div></div>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <div><h2>SQL 类型分布</h2><p id="overviewKindSub">今日</p></div>
+              <div class="head-actions"><span class="tag neutral">今日</span></div>
+            </div>
+            <div class="donut-row" id="overviewKindDonut">
+              <div class="empty-inline">加载中…</div>
+            </div>
+          </article>
+        </div>
+
+        <div class="section-head">
+          <div><h2>最近异常与事件</h2><p>差异、写入失败与停止事件 · 点击行查看详情</p></div>
+          <div class="head-actions"><button class="btn ghost" data-go="data">查看数据列表 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button></div>
+        </div>
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">MySQL</th><th style="width:140px">从库</th></tr></thead>
+              <tbody id="overviewLogBody"><tr><td colspan="5" class="empty-inline">加载中…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ CONTROL ============ -->
+      <section class="page" id="page-control">
+        <div class="banner info" id="controlBanner">
+          <div class="b-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
+          <div class="b-body"><strong id="controlBannerTitle">正在加载状态…</strong><p id="controlBannerText">读取 /api/status</p></div>
+        </div>
+
+        <div class="control-grid">
+          <article class="card control-hero">
+            <div class="top">
+              <div class="state-orb ok" id="controlOrb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg></div>
+              <div><h2 id="controlTitle">代理状态</h2><p class="sub" id="controlSub">MySQL 主库作为唯一权威，从库异步对比。</p></div>
+              <span class="tag neutral" id="controlTag">-</span>
+            </div>
+            <div class="control-actions">
+              <button class="btn primary" id="pauseProxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 5v14M16 5v14"/></svg>暂停对比</button>
+              <button class="btn" id="resumeMirror"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>启动/继续</button>
+              <button class="btn good" id="resumeProxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>清错误状态</button>
+              <button class="btn" id="mismatchToggle">差异不停止</button>
+              <button class="btn" id="testMirrorBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>测试从库连接</button>
+            </div>
+            <div class="action-msg" id="actionMsg"></div>
+            <div class="control-stats">
+              <div class="control-stat"><span>监听地址</span><b id="ctrlListen">-</b></div>
+              <div class="control-stat"><span>目标数据库</span><b id="ctrlTarget">-</b></div>
+              <div class="control-stat"><span>运行模式</span><b id="ctrlMode">-</b></div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head"><div><h2>同步策略</h2><p>实时状态 · 点击开关执行对应操作</p></div></div>
+            <div class="settings-list">
+              <div class="setting-row">
+                <div class="s-label">从库对比<span>关闭后所有 SQL 只走 MySQL</span></div>
+                <button class="switch" id="mirrorSwitch" aria-checked="false" role="switch" aria-label="从库对比"></button>
+              </div>
+              <div class="setting-row">
+                <div class="s-label">差异时停止<span>读差异立即锁定从库支路</span></div>
+                <button class="switch" id="mismatchSwitch" aria-checked="true" role="switch" aria-label="差异时停止"></button>
+              </div>
+              <div class="setting-row"><div class="s-label">从库引擎</div><div class="s-value" id="ctrlReplicaEngine">-</div></div>
+              <div class="setting-row"><div class="s-label">锁定原因</div><div class="s-value" id="ctrlReason">-</div></div>
+            </div>
+          </article>
+        </div>
+
+        <div class="grid-two even" style="margin-top:14px">
+          <article class="card">
+            <div class="card-head"><div><h2>主库配置</h2><p>连接与引擎</p></div><span class="tag ok" id="primaryTag">-</span></div>
+            <div class="settings-list" id="primaryInfoList"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>从库配置</h2><p>对比与引擎</p></div><span class="tag neutral" id="replicaTag">-</span></div>
+            <div class="settings-list" id="replicaInfoList"></div>
+          </article>
+        </div>
+
+        <div class="section-head"><div><h2>最近事件日志</h2><p>diff / stop 日志 · 点击行查看详情</p></div></div>
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">MySQL</th><th style="width:140px">从库</th></tr></thead>
+              <tbody id="controlLogBody"><tr><td colspan="5" class="empty-inline">加载中…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ DATA LIST ============ -->
+      <section class="page" id="page-data">
+        <div class="section-head" style="margin-top:0">
+          <div><h2>数据列表</h2><p>全部经过代理的 SQL 执行记录 · SQLite 计时库</p></div>
+          <div class="head-actions">
+            <a class="btn" id="exportCsv" href="/api/sql/export.csv">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>导出 CSV
+            </a>
+            <button class="btn primary" id="dataRefresh">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>刷新
+            </button>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="sqlSearch" placeholder="搜索 SQL 文本…" aria-label="搜索 SQL" />
+          </div>
+          <select class="filter" id="kindFilter" aria-label="SQL 类型">
+            <option value="">全部类型</option>
+            <option value="SELECT">SELECT</option>
+            <option value="UPDATE">UPDATE</option>
+            <option value="INSERT">INSERT</option>
+            <option value="DELETE">DELETE</option>
+            <option value="DDL">DDL</option>
+            <option value="OTHER">OTHER</option>
+          </select>
+          <select class="filter" id="tableFilter" aria-label="表数量">
+            <option value="">全部表类型</option>
+            <option value="single">单表</option>
+            <option value="multi">多表</option>
+          </select>
+          <select class="filter" id="statusFilter" aria-label="执行状态">
+            <option value="">全部状态</option>
+            <option value="success">成功</option>
+            <option value="inconsistent">不一致</option>
+            <option value="row_order">排序差异</option>
+            <option value="error">错误</option>
+          </select>
+          <select class="filter" id="durationFilter" aria-label="执行耗时">
+            <option value="">全部耗时</option>
+            <option value="lt1">&lt; 1s</option>
+            <option value="1">≥ 1s</option>
+            <option value="2">≥ 2s</option>
+            <option value="3">≥ 3s</option>
+            <option value="4">≥ 4s</option>
+            <option value="5">≥ 5s</option>
+            <option value="10">≥ 10s</option>
+          </select>
+          <button class="filter-btn" id="dataReset" title="重置筛选">重置</button>
+        </div>
+        <div class="chip-row" id="quickFilters">
+          <button class="chip is-active" data-filter="all">全部</button>
+          <button class="chip" data-filter="success">成功</button>
+          <button class="chip" data-filter="error">错误</button>
+          <button class="chip" data-filter="diff">不一致</button>
+          <button class="chip" data-filter="order">排序差异</button>
+          <button class="chip" data-filter="fast">&lt;1s</button>
+          <button class="chip" data-filter="slow">≥1s</button>
+          <button class="chip" data-filter="multi">多表</button>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th style="width:110px">时间</th><th style="width:82px">类型</th><th>SQL</th><th style="width:84px">表数</th><th style="width:92px">MySQL</th><th style="width:92px">从库</th><th style="width:82px">状态</th><th style="width:82px">影响行数</th></tr></thead>
+              <tbody id="dataBody"><tr><td colspan="8" class="empty-inline">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="table-footer">
+            <span id="dataPageInfo">加载中…</span>
+            <div class="pager">
+              <button id="dataPrev" aria-label="上一页">‹</button>
+              <span class="pager-indicator" id="dataPageNum">1</span>
+              <button id="dataNext" aria-label="下一页">›</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ANALYTICS ============ -->
+      <section class="page" id="page-analytics">
+        <div class="section-head" style="margin-top:0">
+          <div><h2>数据分析</h2><p>按类型、表数量和执行耗时拆解</p></div>
+          <div class="head-actions">
+            <select class="filter" id="aRange" aria-label="时间范围">
+              <option value="today">今天</option>
+              <option value="24h">最近 24 小时</option>
+              <option value="all">全部</option>
+            </select>
+            <button class="btn primary" id="analysisRefresh">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>刷新
+            </button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <article class="card kpi">
+            <div class="kpi-top">执行总数</div>
+            <div class="kpi-value"><strong id="aTotal">-</strong><span>条</span></div>
+            <div class="kpi-foot"><span class="delta neutral" id="aRangeShort">今天</span><span>统计范围</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">P95 耗时</div>
+            <div class="kpi-value"><strong id="aP95Kpi">-</strong><span>ms</span></div>
+            <div class="kpi-foot"><span class="tag neutral" id="aP50Foot">P50 - ms</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">慢 SQL ≥1s</div>
+            <div class="kpi-value"><strong id="aSlowKpi">-</strong><span>条</span></div>
+            <div class="kpi-foot"><span class="tag warn" id="aSlowFoot">占比 -</span></div>
+          </article>
+          <article class="card kpi">
+            <div class="kpi-top">多表查询</div>
+            <div class="kpi-value"><strong id="aMultiPctKpi">-</strong><span>%</span></div>
+            <div class="kpi-foot"><span class="tag info" id="aMultiFoot">- 条</span></div>
+          </article>
+        </div>
+
+        <div class="analytics-grid" style="margin-top:14px">
+          <article class="card status-card">
+            <div class="card-head"><div><h2>执行结果</h2><p>成功、不一致、排序差异与错误分类</p></div><span class="tag neutral" id="aRangeLabel">-</span></div>
+            <div class="bar-chart" id="aStatusBars"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>按 SQL 类型</h2><p>执行次数</p></div></div>
+            <div class="bar-chart" id="aKindBars"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>单表 / 多表</h2><p>执行分布</p></div></div>
+            <div class="donut-row" style="padding-top:16px">
+              <div class="donut" id="aTableDonut"><div class="donut-center"><strong id="aSinglePct">-</strong><span>单表</span></div></div>
+              <div class="donut-legend" id="aTableLegend"></div>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>耗时区间</h2><p>全部语句</p></div></div>
+            <div class="bar-chart" id="aDurationBars"></div>
+          </article>
+        </div>
+
+        <div class="grid-two even" style="margin-top:14px">
+          <article class="card">
+            <div class="card-head"><div><h2>慢 SQL 排行</h2><p>按 MySQL 执行耗时 · 点击行查看详情</p></div><span class="tag neutral">Top 10</span></div>
+            <div class="table-wrap">
+              <table class="stat-table">
+                <thead><tr><th>SQL</th><th>表</th><th>MySQL</th><th>状态</th></tr></thead>
+                <tbody id="aTopBody"><tr><td colspan="4" class="empty-inline">加载中…</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>延迟与队列</h2><p>P50 / P95 / 最大值 / 队列丢弃</p></div></div>
+            <div class="settings-list">
+              <div class="setting-row"><div class="s-label">P50 MySQL 耗时</div><div class="s-value" id="aP50">-</div></div>
+              <div class="setting-row"><div class="s-label">P95 MySQL 耗时</div><div class="s-value" id="aP95">-</div></div>
+              <div class="setting-row"><div class="s-label">最大 MySQL 耗时</div><div class="s-value" id="aMax">-</div></div>
+              <div class="setting-row"><div class="s-label">慢 SQL（≥1s）</div><div class="s-value" id="aSlowCount">-</div></div>
+              <div class="setting-row"><div class="s-label">单表语句</div><div class="s-value" id="aSingle">-</div></div>
+              <div class="setting-row"><div class="s-label">多表语句</div><div class="s-value" id="aMulti">-</div></div>
+              <div class="setting-row"><div class="s-label">队列丢弃</div><div class="s-value" id="aDropped">-</div></div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ============ SETTINGS ============ -->
+      <section class="page" id="page-settings">
+        <div class="section-head" style="margin-top:0">
+          <div><h2>设置</h2><p>代理配置与从库维护</p></div>
+          <span class="muted" id="cfgFile" style="font-size:11.5px"></span>
+        </div>
+
+        <div class="notice" id="cfgNotice" style="display:none"></div>
+
+        <article class="card" style="margin-bottom:14px">
+          <div class="card-head">
+            <div><h2>配置编辑</h2><p>上游密码不会显示，也不能在此修改；保存后写入配置文件，需要重启生效</p></div>
+            <div class="head-actions">
+              <button class="btn" id="cfgReload">重新读取</button>
+              <button class="btn primary" id="cfgSave">保存配置</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="muted" id="cfgHint" style="font-size:11.5px;margin-bottom:14px">每个字段显示当前生效值与配置来源（default / cli / env / file）。</div>
+            <div class="form-grid" id="cfgForm"><div class="empty-inline">加载中…</div></div>
+            <div class="muted" style="font-size:11px;margin-top:16px;color:var(--faint)">只读字段</div>
+            <div class="settings-list" id="cfgReadonly" style="padding-left:0;padding-right:0"></div>
+            <div class="form-msg" id="cfgMsg"></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div><h2>从库数据比对与重新同步</h2><p>只读主库、只写从库；重新同步会 DROP 后重建从库对应表，需要确认</p></div>
+            <div class="head-actions">
+              <button class="btn" id="replicaRefreshTables">刷新表</button>
+              <button class="btn primary" id="replicaCompare">比对从库</button>
+              <button class="btn danger" id="replicaResyncAll">重新同步全部</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="muted" id="replicaMsg" style="font-size:12px">加载中…</div>
+            <div class="replica-list" id="replicaTableList"></div>
+            <div class="result-list" id="replicaResult"></div>
+          </div>
+        </article>
+      </section>
+
+    </div>
+  </div>
+</div>
+
+<div class="drawer-backdrop" id="drawerBackdrop"></div>
+<aside class="drawer" id="detailDrawer" aria-label="详情" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2 id="drawerTitle">详情</h2>
+      <p id="drawerSub"></p>
+    </div>
+    <div class="head-actions">
+      <span id="drawerBadge"></span>
+      <button class="icon-btn" id="drawerClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</aside>
+
+<script>
+
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const root = document.documentElement;
+  const app = $('app');
+  const titles = {
+    overview: ['概览', '主链路状态、同步健康度与最近异常'],
+    control: ['代理控制', '启停、同步策略与从库连接控制'],
+    data: ['数据列表', '全部 SQL 执行明细与耗时'],
+    analytics: ['数据分析', '按类型、表数量和耗时区间拆解'],
+    settings: ['设置', '代理配置与从库维护']
+  };
+  const pageKeys = ['overview', 'control', 'data', 'analytics', 'settings'];
+  let currentPage = 'overview';
+
+  // ---------- theme ----------
+  const themeBtns = [...document.querySelectorAll('[data-theme-set]')];
+  const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function resolveTheme(mode) {
+    if (mode === 'auto') return (mq && mq.matches) ? 'dark' : 'light';
+    return mode === 'dark' ? 'dark' : 'light';
+  }
+  function applyTheme(mode) {
+    if (mode !== 'light' && mode !== 'dark' && mode !== 'auto') mode = 'auto';
+    root.dataset.theme = mode;
+    root.dataset.resolved = resolveTheme(mode);
+    themeBtns.forEach(b => b.classList.toggle('is-active', b.dataset.themeSet === mode));
+    try { localStorage.setItem('dp-theme', mode); } catch (e) {}
+  }
+  let savedTheme = 'auto';
+  try { savedTheme = localStorage.getItem('dp-theme') || 'auto'; } catch (e) {}
+  const forcedTheme = new URLSearchParams(location.search).get('theme');
+  if (forcedTheme === 'light' || forcedTheme === 'dark' || forcedTheme === 'auto') savedTheme = forcedTheme;
+  applyTheme(savedTheme);
+  themeBtns.forEach(b => b.addEventListener('click', () => applyTheme(b.dataset.themeSet)));
+  if (mq) {
+    const onMedia = () => {
+      if (root.dataset.theme === 'auto') root.dataset.resolved = resolveTheme('auto');
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onMedia);
+    else if (mq.addListener) mq.addListener(onMedia);
+  }
+
+  // ---------- sidebar ----------
+  try { if (localStorage.getItem('dp-sidebar') === 'collapsed') app.classList.add('is-collapsed'); } catch (e) {}
+  $('collapseBtn').addEventListener('click', () => {
+    app.classList.toggle('is-collapsed');
+    try { localStorage.setItem('dp-sidebar', app.classList.contains('is-collapsed') ? 'collapsed' : 'open'); } catch (e) {}
+  });
+  $('mobileMenu').addEventListener('click', () => app.classList.toggle('is-mobile-open'));
+  document.querySelectorAll('.sidebar').forEach(s => s.addEventListener('click', e => {
+    if (e.target.closest('.nav-item') && window.innerWidth <= 860) app.classList.remove('is-mobile-open');
+  }));
+  $('logoutBtn').addEventListener('click', async () => {
+    try { await fetch('/api/logout', { method: 'POST' }); } catch (e) {}
+    location.href = '/login';
+  });
+
+  // ---------- helpers ----------
+  function esc(v) {
+    return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+  function shortText(value, max) {
+    if (max === undefined) max = 90;
+    if (value === null || value === undefined) return 'NULL';
+    const s = String(value).replace(/\s+/g, ' ').trim();
+    if (!s) return '(空字符串)';
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+  }
+  function shortSql(sql, max) {
+    if (max === undefined) max = 180;
+    const s = String(sql || '').replace(/\s+/g, ' ').trim();
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+  }
+  function formatTime(v) {
+    if (!v) return '-';
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return String(v).replace('T', ' ').replace('Z', '');
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+  function formatTimeShort(v) {
+    if (!v) return '-';
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return String(v).replace('T', ' ');
+    return d.toLocaleTimeString('zh-CN', { hour12: false });
+  }
+  function formatMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n)) return '-';
+    if (n >= 1000) return (n / 1000).toFixed(2) + ' s';
+    return Math.round(n) + ' ms';
+  }
+  function fmtNum(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return v.toLocaleString('zh-CN');
+  }
+  function sqlTable(sql) {
+    const s = String(sql || '');
+    const patterns = [
+      /\bFROM\s+`?([A-Za-z0-9_$.]+)`?/i,
+      /\bUPDATE\s+`?([A-Za-z0-9_$.]+)`?/i,
+      /\bINSERT\s+INTO\s+`?([A-Za-z0-9_$.]+)`?/i,
+      /\bDELETE\s+FROM\s+`?([A-Za-z0-9_$.]+)`?/i
+    ];
+    for (const re of patterns) {
+      const m = s.match(re);
+      if (m) return m[1].split('.').pop();
+    }
+    return '(非表查询)';
+  }
+  function statusCn(s) {
+    return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', error: '错误' })[s] || (s || '-');
+  }
+  function statusCls(s) {
+    if (s === 'success') return 'ok';
+    if (s === 'row_order') return 'warn';
+    return 'danger';
+  }
+  function statusTag(s) {
+    return '<span class="tag ' + statusCls(s) + '">' + esc(statusCn(s)) + '</span>';
+  }
+  function kindTag(k) {
+    const key = String(k || '');
+    const cls = key === 'SELECT' ? 'info' : (key === 'UPDATE' ? 'warn' : (key === 'DELETE' ? 'danger' : 'neutral'));
+    return '<span class="tag ' + cls + '">' + esc(key || '-') + '</span>';
+  }
+  function infoRow(label, valueHtml) {
+    return '<div class="setting-row"><div class="s-label">' + esc(label) + '</div><div class="s-value">' + valueHtml + '</div></div>';
+  }
+
+  // ---------- toast / drawer ----------
+  let toastTimer = null;
+  function toast(msg) {
+    let el = $('appToast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'appToast';
+      el.className = 'toast';
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.style.display = 'none'; }, 2600);
+  }
+  function openDrawer(opts) {
+    opts = opts || {};
+    $('drawerTitle').textContent = opts.title || '详情';
+    $('drawerSub').textContent = opts.sub || '';
+    $('drawerBadge').innerHTML = opts.badge || '';
+    const parts = [];
+    if (opts.fields && opts.fields.length) {
+      parts.push('<div class="detail-grid">' + opts.fields.map(f =>
+        '<div class="detail-cell"><span>' + esc(f.label) + '</span><b>' +
+        (f.html !== undefined ? f.html : esc(f.value)) + '</b></div>'
+      ).join('') + '</div>');
+    }
+    if (opts.summary) {
+      parts.push('<div class="detail-block"><h3>说明</h3><div>' + esc(opts.summary) + '</div></div>');
+    }
+    if (opts.sql) {
+      parts.push('<div class="detail-block"><h3>SQL</h3><pre class="sql-full">' + esc(opts.sql) + '</pre></div>');
+    }
+    if (opts.error) {
+      parts.push('<div class="detail-block"><h3>错误</h3><div class="detail-error">' + esc(opts.error) + '</div></div>');
+    }
+    if (opts.raw !== undefined && opts.raw !== null) {
+      const rawText = typeof opts.raw === 'string' ? opts.raw : JSON.stringify(opts.raw, null, 2);
+      parts.push('<details class="raw-details"><summary>原始 JSON</summary><pre class="sql-full">' + esc(rawText) + '</pre></details>');
+    }
+    $('drawerBody').innerHTML = parts.join('');
+    $('detailDrawer').classList.add('is-open');
+    $('detailDrawer').setAttribute('aria-hidden', 'false');
+    $('drawerBackdrop').classList.add('is-open');
+  }
+  function closeDrawer() {
+    $('detailDrawer').classList.remove('is-open');
+    $('detailDrawer').setAttribute('aria-hidden', 'true');
+    $('drawerBackdrop').classList.remove('is-open');
+  }
+  $('drawerBackdrop').addEventListener('click', closeDrawer);
+  $('drawerClose').addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+
+  // ---------- API ----------
+  async function api(path, opts) {
+    const r = await fetch(path, Object.assign({ cache: 'no-store' }, opts || {}));
+    if (r.status === 401) {
+      location.href = '/login';
+      throw new Error('unauthorized');
+    }
+    let data = null;
+    try { data = await r.json(); } catch (e) { data = { ok: false, error: 'HTTP ' + r.status }; }
+    if (!r.ok) {
+      const err = new Error((data && data.error) || ('HTTP ' + r.status));
+      err.status = r.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+  async function requestJson(path, opts) {
+    const r = await fetch(path, Object.assign({ cache: 'no-store' }, opts || {}));
+    if (r.status === 401) {
+      location.href = '/login';
+      throw new Error('unauthorized');
+    }
+    let data = null;
+    try { data = await r.json(); } catch (e) { data = { ok: false, error: 'HTTP ' + r.status }; }
+    return { status: r.status, data: data };
+  }
+
+  // ---------- log parsing ----------
+  let lastStatus = null;
+  let lastLogs = [];
+  let lastLogsError = '';
+  function parseLogs(data) {
+    lastLogsError = (data && data.error) || '';
+    return ((data && data.lines) || []).map(raw => {
+      try {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object') {
+          obj._raw = raw;
+          return obj;
+        }
+      } catch (e) {}
+      return { kind: 'raw', _raw: raw };
+    });
+  }
+  function isRowOrderLog(x) {
+    return !!x && x.kind === 'read_diff' && !!(x.first_diff && x.first_diff.reason === 'row_order');
+  }
+  function logKindMeta(x) {
+    if (isRowOrderLog(x)) return { label: '排序差异', cls: 'warn' };
+    const kind = x && x.kind;
+    if (kind === 'read_diff') return { label: '数据不一致', cls: 'danger' };
+    if (kind === 'wodenbase_missing') return { label: '从库查询失败', cls: 'danger' };
+    if (kind === 'write_failed') return { label: '从库写入失败', cls: 'danger' };
+    if (kind === 'stopped') return { label: '代理已锁定', cls: 'danger' };
+    if (kind === 'replica_audit') return { label: '维护操作', cls: 'info' };
+    return { label: '日志', cls: 'neutral' };
+  }
+  function errorMessage(v) {
+    return (v && (v.error_message || v.error)) || '';
+  }
+  function columnName(x, index) {
+    const cols = (x && x.mysql_result && x.mysql_result.columns) ||
+                 (x && x.wodenbase_result && x.wodenbase_result.columns) || [];
+    return cols[index] || ('第 ' + (index + 1) + ' 列');
+  }
+  function reasonCn(r) {
+    if (r === 'write_failed') return '从库写入失败';
+    if (r === 'read_diff') return '数据不一致';
+    return r || '未知原因';
+  }
+  function logSummary(x) {
+    const kind = x.kind || 'raw';
+    if (kind === 'read_diff') {
+      const fd = x.first_diff || {};
+      if (fd.reason === 'row_order') {
+        return '两边行内容和行数一致，但 ORDER BY 返回顺序不同（并列值/空值顺序不同）；如业务依赖顺序请补充唯一排序键。';
+      }
+      if (Array.isArray(fd.cell_diffs) && fd.cell_diffs.length) {
+        const d = fd.cell_diffs[0];
+        const more = fd.cell_diffs.length > 1 ? '（共 ' + fd.cell_diffs.length + ' 处）' : '';
+        return '数据不一致：第 ' + (Number(d.row) + 1) + ' 行「' + columnName(x, d.col) +
+          '」MySQL=' + shortText(d.mysql, 60) + '；从库=' + shortText(d.wodenbase, 60) + more;
+      }
+      if (Array.isArray(fd.column_diffs) && fd.column_diffs.length) {
+        const d = fd.column_diffs[0];
+        return '列结构不同：MySQL=' + shortText(d.mysql_name, 30) + '(' + shortText(d.mysql_type, 30) +
+          ')；从库=' + shortText(d.wodenbase_name, 30) + '(' + shortText(d.wodenbase_type, 30) + ')';
+      }
+      if (fd.reason === 'row_count') {
+        const a = x.mysql_result && x.mysql_result.rows_total;
+        const b = x.wodenbase_result && x.wodenbase_result.rows_total;
+        return '行数不同：MySQL ' + (a != null ? a : '?') + ' 行，从库 ' + (b != null ? b : '?') + ' 行。';
+      }
+      if (fd.reason === 'column_count') {
+        const a = x.mysql_result && x.mysql_result.columns && x.mysql_result.columns.length;
+        const b = x.wodenbase_result && x.wodenbase_result.columns && x.wodenbase_result.columns.length;
+        return '列数不同：MySQL ' + (a != null ? a : '?') + ' 列，从库 ' + (b != null ? b : '?') + ' 列。';
+      }
+      if (fd.reason === 'column_metadata') return '列名或类型不同。';
+      return '两边查询结果不一致。';
+    }
+    if (kind === 'wodenbase_missing') {
+      const code = x.wodenbase && x.wodenbase.error_code;
+      const msg = errorMessage(x.wodenbase);
+      return '从库查询失败' + (code ? '（错误 ' + code + '）' : '') + '：' + (msg || '未知错误') + '。';
+    }
+    if (kind === 'write_failed') {
+      const affected = (x.mysql && x.mysql.affected_rows != null) ? x.mysql.affected_rows : 0;
+      if (x.wodenbase_note === 'affected_rows_mismatch') {
+        const wb = x.wodenbase && x.wodenbase.affected_rows;
+        return '两边 SQL 均成功但 affected_rows 不一致：MySQL ' + affected + ' 行，从库 ' + (wb != null ? wb : '?') + ' 行。';
+      }
+      const code = x.wodenbase && x.wodenbase.error_code;
+      const msg = errorMessage(x.wodenbase);
+      return 'MySQL 已执行（影响 ' + affected + ' 行），从库写入失败' + (code ? '（错误 ' + code + '）' : '') + '：' + (msg || '未知错误') + '。';
+    }
+    if (kind === 'stopped') {
+      return '代理已停止向从库发送 SQL；原因：' + reasonCn(x.reason) + '。';
+    }
+    if (kind === 'replica_audit') {
+      return '维护操作 ' + (x.action || '-') + ' · 表 ' + (x.table || '-') + ' · 结果 ' + (x.result || '-') +
+        (x.error ? ' · ' + x.error : '') + '。';
+    }
+    return shortText(x._raw || '未知日志', 180);
+  }
+  function statusLine(v, write) {
+    if (!v) return '-';
+    if (v.status === 'error') {
+      return '失败 ' + (v.error_code || '') + (errorMessage(v) ? ' · ' + shortText(errorMessage(v), 24) : '');
+    }
+    const affected = write ? ' · 影响 ' + (v.affected_rows != null ? v.affected_rows : '?') + ' 行' : '';
+    return (v.status || '成功') + (v.rows != null ? ' · ' + v.rows + ' 行' : '') + affected;
+  }
+  function logErrorText(x) {
+    const bits = [];
+    if (x.wodenbase && x.wodenbase.status === 'error') {
+      bits.push('从库错误 ' + (x.wodenbase.error_code || '') + '：' + (errorMessage(x.wodenbase) || '未知错误'));
+    }
+    if (x.detail) bits.push('详情：' + x.detail);
+    if (x.wodenbase_note) bits.push('说明：' + x.wodenbase_note);
+    if (x.state_write_error) bits.push('状态文件写入失败：' + x.state_write_error);
+    return bits.join('\n');
+  }
+  function logBadge(lk) {
+    return '<span class="tag ' + lk.cls + '">' + esc(lk.label) + '</span>';
+  }
+  function renderLogTable(tbodyId, limit) {
+    const tbody = $(tbodyId);
+    if (!tbody) return;
+    const rows = lastLogs.slice().reverse().filter(x =>
+      x.kind === 'read_diff' || x.kind === 'wodenbase_missing' ||
+      x.kind === 'write_failed' || x.kind === 'stopped').slice(0, limit);
+    if (!rows.length) {
+      const msg = lastLogsError ? ('日志不可用：' + lastLogsError) : '暂无差异或停止事件';
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-inline">' + esc(msg) + '</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(x => {
+      const idx = lastLogs.indexOf(x);
+      const lk = logKindMeta(x);
+      const sql = shortSql(x.sql, 160);
+      return '<tr class="clickable-row" data-log-idx="' + idx + '" tabindex="0">' +
+        '<td class="mono muted">' + esc(formatTimeShort(x.ts)) + '</td>' +
+        '<td>' + logBadge(lk) + '</td>' +
+        '<td><div class="sql-cell">' + esc(logSummary(x)) + '</div>' +
+        (sql ? '<span class="mini-sql">' + esc(sql) + '</span>' : '') + '</td>' +
+        '<td class="num">' + esc(statusLine(x.mysql, x.kind === 'write_failed')) + '</td>' +
+        '<td class="num">' + esc(statusLine(x.wodenbase, x.kind === 'write_failed')) + '</td>' +
+        '</tr>';
+    }).join('');
+    tbody.querySelectorAll('[data-log-idx]').forEach(row => {
+      const open = () => showLogDetail(Number(row.dataset.logIdx));
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    });
+  }
+  function showLogDetail(idx) {
+    const x = lastLogs[idx];
+    if (!x) return;
+    const lk = logKindMeta(x);
+    const fields = [
+      { label: '时间', value: formatTime(x.ts) },
+      { label: '类型', value: lk.label }
+    ];
+    if (x.connection_id != null) fields.push({ label: '连接 ID', value: x.connection_id });
+    if (x.replica_engine) fields.push({ label: '从库引擎', value: x.replica_engine });
+    if (x.mysql_elapsed_ms != null) fields.push({ label: 'MySQL 耗时', value: formatMs(x.mysql_elapsed_ms) });
+    if (x.wodenbase_elapsed_ms != null) fields.push({ label: '从库耗时', value: formatMs(x.wodenbase_elapsed_ms) });
+    openDrawer({
+      title: '日志详情',
+      sub: x.kind || '事件',
+      badge: logBadge(lk),
+      fields: fields,
+      summary: logSummary(x),
+      sql: x.sql || '',
+      error: logErrorText(x),
+      raw: x
+    });
+  }
+  function renderLogTables() {
+    renderLogTable('overviewLogBody', 10);
+    renderLogTable('controlLogBody', 20);
+  }
+
+  // ---------- status ----------
+  let actionBusy = false;
+  function stateInfo(s) {
+    if (!s) return { kind: 'loading', label: '连接中', orb: 'ok', tagCls: 'neutral', tagText: '-', pillCls: '', pillText: '连接中…' };
+    if (s.failed) return { kind: 'failed', label: '已锁定', orb: 'stopped', tagCls: 'danger', tagText: 'LATCHED', pillCls: 'danger', pillText: '从库已锁定' };
+    if (s.mirror_enabled === false) return { kind: 'paused', label: '对比已暂停', orb: 'paused', tagCls: 'warn', tagText: 'PAUSED', pillCls: 'warn', pillText: '对比已暂停' };
+    return { kind: 'ok', label: '正常', orb: 'ok', tagCls: 'ok', tagText: 'HEALTHY', pillCls: '', pillText: '代理运行中' };
+  }
+  function renderPill(cls, text) {
+    const pill = $('healthPill');
+    pill.className = 'live-pill' + (cls ? ' ' + cls : '');
+    $('healthPillText').textContent = text;
+  }
+  function renderStatusError(message) {
+    renderPill('danger', '控制台连接失败');
+    $('sidebarDot').className = 'status-dot danger';
+    $('sidebarFootText').textContent = '连接失败';
+    $('controlNavBadge').textContent = '异常';
+  }
+  function renderOverviewBanner(s) {
+    const info = stateInfo(s);
+    const el = $('overviewBanner');
+    const st = (s && s.stats) || {};
+    const icon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
+    let cls = 'banner info';
+    let title = '正在连接代理状态…';
+    let text = '读取 /api/status';
+    let action = '';
+    if (s) {
+      if (info.kind === 'failed') {
+        cls = 'banner danger';
+        title = '从库支路已锁定：' + reasonCn(s.reason);
+        text = '停止时间 ' + formatTime(s.stopped_at) + (s.last_sql ? ' · 最后 SQL：' + shortSql(s.last_sql, 120) : '') + '。主库业务继续可用。';
+        action = '<button class="btn primary" data-banner-action="resume">清错误状态并继续</button>';
+      } else if (info.kind === 'paused') {
+        cls = 'banner warn';
+        title = '从库对比已暂停';
+        text = '当前所有 SQL 只走 MySQL 主库；可随时恢复从库对比。';
+        action = '<button class="btn primary" data-banner-action="mirror-resume">启动/继续对比</button>';
+      } else {
+        cls = 'banner ok';
+        title = '代理运行正常';
+        text = '模式 ' + (s.mode || '-') + ' · 主库 ' + (s.primary_engine || '-') +
+          ' · 从库 ' + (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '') +
+          ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
+        action = '<button class="btn" data-banner-action="control">前往代理控制</button>';
+      }
+    }
+    el.className = cls;
+    el.innerHTML = '<div class="b-ico">' + icon + '</div>' +
+      '<div class="b-body"><strong id="overviewBannerTitle">' + esc(title) + '</strong><p id="overviewBannerText">' + esc(text) + '</p></div>' +
+      (action ? '<div class="b-actions">' + action + '</div>' : '');
+    el.querySelectorAll('[data-banner-action]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const a = btn.dataset.bannerAction;
+        if (a === 'resume') doAction('/api/resume', '已清除错误状态');
+        else if (a === 'mirror-resume') doAction('/api/mirror/resume', '从库对比已恢复');
+        else if (a === 'control') go('control');
+      });
+    });
+    if (s) {
+      $('kpiConnections').textContent = fmtNum(st.connections);
+      $('kpiReadsEqual').textContent = fmtNum(st.reads_equal);
+      $('kpiReadsDiff').textContent = fmtNum(st.reads_diff);
+      $('kpiWritesFailed').textContent = fmtNum(st.writes_failed);
+      $('kpiPrimaryOnly').textContent = fmtNum(st.primary_only);
+      $('kpiReadsEqualSub').textContent = '从库查询失败 ' + fmtNum(st.reads_missing);
+      $('kpiReadsDiffTag').className = 'tag ' + ((st.reads_diff || 0) > 0 ? 'danger' : 'neutral');
+      $('kpiReadsDiffTag').textContent = (st.reads_diff || 0) > 0 ? '存在差异' : '无差异';
+      $('kpiWritesFailedTag').className = 'tag ' + ((st.writes_failed || 0) > 0 ? 'danger' : 'neutral');
+      $('kpiWritesFailedTag').textContent = (st.writes_failed || 0) > 0 ? '存在失败' : '无失败';
+      $('kpiWritesEqualSub').textContent = '一致写 ' + fmtNum(st.writes_equal);
+      $('kpiUnsupportedSub').textContent = '不支持 ' + fmtNum(st.unsupported);
+      $('kpiState').textContent = info.label;
+      $('kpiStateMode').textContent = '模式 ' + (s.mode || '-');
+      const stateTag = $('kpiStateTag');
+      stateTag.className = 'tag ' + info.tagCls;
+      stateTag.textContent = info.kind === 'failed' ? '已锁定' : (info.kind === 'paused' ? '已暂停' : '正常');
+      $('kpiStateSub').textContent = 'target_db ' + (s.target_db || '-');
+    }
+  }
+  function renderSyncHealth(s) {
+    const list = $('syncHealthList');
+    if (!s) {
+      list.innerHTML = '<div class="setting-row"><div class="s-label">加载中…</div></div>';
+      return;
+    }
+    const info = stateInfo(s);
+    const tag = $('syncHealthTag');
+    tag.className = 'tag ' + info.tagCls;
+    tag.textContent = info.tagText;
+    const engine = esc(s.replica_engine || '-') + (s.experimental ? ' <span class="tag warn">实验性</span>' : ' <span class="tag ok">已验证</span>');
+    const authUsers = (s.auth && Array.isArray(s.auth.proxy_users)) ? s.auth.proxy_users.join(', ') : '-';
+    list.innerHTML = [
+      infoRow('运行状态', '<span class="tag ' + info.tagCls + '">' + esc(info.label) + '</span>'),
+      infoRow('模式', '<span class="mono">' + esc(s.mode || '-') + '</span>'),
+      infoRow('主库引擎', '<span class="mono">' + esc(s.primary_engine || '-') + '</span>'),
+      infoRow('从库引擎', '<span class="mono">' + engine + '</span>'),
+      infoRow('target_db', '<span class="mono">' + esc(s.target_db || '-') + '</span>'),
+      infoRow('代理监听', '<span class="mono">' + esc(s.listen || '-') + '</span>'),
+      infoRow('主库连接', '<span class="mono">' + esc(s.primary || '-') + '</span>'),
+      infoRow('从库连接', '<span class="mono">' + esc(s.replica || s.mirror || '-') + '</span>'),
+      infoRow('锁定原因', '<span class="mono">' + esc(s.failed ? reasonCn(s.reason) : '-') + '</span>'),
+      infoRow('最后 SQL', '<span class="mono">' + esc(s.last_sql ? shortSql(s.last_sql, 90) : '-') + '</span>'),
+      infoRow('日志文件', '<span class="mono">' + esc(s.log_file || '-') + '</span>'),
+      infoRow('代理用户', '<span class="mono">' + esc(authUsers || '-') + '</span>')
+    ].join('');
+  }
+  function renderControl(s) {
+    const info = stateInfo(s);
+    const orb = $('controlOrb');
+    if (orb) orb.className = 'state-orb ' + info.orb;
+    const title = $('controlTitle');
+    if (title) title.textContent = info.kind === 'failed' ? '从库支路已锁定' : (info.kind === 'paused' ? '从库对比已暂停' : (info.kind === 'ok' ? '代理运行中' : '正在加载状态…'));
+    const sub = $('controlSub');
+    if (sub && s) {
+      sub.textContent = 'MySQL 主库作为唯一权威，从库异步对比 · 引擎 ' + (s.replica_engine || '-') +
+        (s.experimental ? '（实验性）' : '') + ' · target_db ' + (s.target_db || '-');
+    }
+    const tag = $('controlTag');
+    if (tag) { tag.className = 'tag ' + info.tagCls; tag.textContent = info.tagText; }
+
+    const banner = $('controlBanner');
+    if (banner) {
+      if (!s) {
+        banner.className = 'banner info';
+        $('controlBannerTitle').textContent = '正在加载状态…';
+        $('controlBannerText').textContent = '读取 /api/status';
+      } else if (info.kind === 'failed') {
+        banner.className = 'banner danger';
+        $('controlBannerTitle').textContent = '从库支路已锁定：' + reasonCn(s.reason);
+        $('controlBannerText').textContent = '停止时间 ' + formatTime(s.stopped_at) + (s.last_sql ? ' · ' + shortSql(s.last_sql, 120) : '');
+      } else if (info.kind === 'paused') {
+        banner.className = 'banner warn';
+        $('controlBannerTitle').textContent = '从库对比已暂停';
+        $('controlBannerText').textContent = '所有 SQL 只走 MySQL 主库；点击“启动/继续”可恢复对比。';
+      } else {
+        banner.className = 'banner ok';
+        $('controlBannerTitle').textContent = '代理运行正常';
+        $('controlBannerText').textContent = 'MySQL 主库权威，从库异步对比正常。';
+      }
+    }
+
+    if (s) {
+      $('ctrlListen').textContent = s.listen || '-';
+      $('ctrlTarget').textContent = s.target_db || '-';
+      $('ctrlMode').textContent = s.mode || '-';
+      $('ctrlReplicaEngine').textContent = (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '（已验证）');
+      $('ctrlReason').textContent = s.failed ? reasonCn(s.reason) : '-';
+      $('mirrorSwitch').setAttribute('aria-checked', String(s.mirror_enabled !== false));
+      $('mirrorSwitch').disabled = actionBusy;
+      $('mismatchSwitch').setAttribute('aria-checked', String(s.stop_on_mismatch !== false));
+      $('mismatchSwitch').disabled = actionBusy;
+      $('pauseProxy').disabled = actionBusy || info.kind === 'paused' || info.kind === 'failed';
+      $('resumeMirror').disabled = actionBusy || info.kind === 'ok';
+      $('resumeProxy').disabled = actionBusy || info.kind === 'ok';
+      $('mismatchToggle').disabled = actionBusy;
+      $('testMirrorBtn').disabled = actionBusy;
+      $('mismatchToggle').textContent = s.stop_on_mismatch === false ? '恢复：差异时停止' : '差异不停止（继续采集）';
+      $('primaryTag').textContent = s.primary_engine || '-';
+      $('primaryTag').className = 'tag ok';
+      $('replicaTag').textContent = s.experimental ? '实验性' : '已验证';
+      $('replicaTag').className = 'tag ' + (s.experimental ? 'warn' : 'ok');
+      $('primaryInfoList').innerHTML = [
+        infoRow('连接', '<span class="mono">' + esc(s.primary || '-') + '</span>'),
+        infoRow('引擎', '<span class="mono">' + esc(s.primary_engine || '-') + '</span>'),
+        infoRow('target_db', '<span class="mono">' + esc(s.target_db || '-') + '</span>'),
+        infoRow('代理监听', '<span class="mono">' + esc(s.listen || '-') + '</span>'),
+        infoRow('运行模式', '<span class="mono">' + esc(s.mode || '-') + '</span>')
+      ].join('');
+      $('replicaInfoList').innerHTML = [
+        infoRow('连接', '<span class="mono">' + esc(s.replica || s.mirror || '-') + '</span>'),
+        infoRow('引擎', '<span class="mono">' + esc(s.replica_engine || '-') + '</span>'),
+        infoRow('对比开关', '<span class="tag ' + (s.mirror_enabled === false ? 'warn' : 'ok') + '">' + (s.mirror_enabled === false ? '已暂停' : '运行中') + '</span>'),
+        infoRow('差异时停止', '<span class="mono">' + (s.stop_on_mismatch === false ? '否' : '是') + '</span>'),
+        infoRow('失败锁定', '<span class="tag ' + (s.failed ? 'danger' : 'ok') + '">' + (s.failed ? '是' : '否') + '</span>')
+      ].join('');
+    }
+    const badge = $('controlNavBadge');
+    if (badge) badge.textContent = info.kind === 'failed' ? '锁定' : (info.kind === 'paused' ? '暂停' : (info.kind === 'ok' ? '运行' : '-'));
+  }
+  function renderStatusAll() {
+    const s = lastStatus;
+    const info = stateInfo(s);
+    renderPill(info.pillCls, info.pillText);
+    const dot = $('sidebarDot');
+    dot.className = 'status-dot' + (info.kind === 'failed' || info.kind === 'paused' ? ' ' + (info.kind === 'failed' ? 'danger' : 'warn') : '');
+    $('sidebarFootText').textContent = s
+      ? ('MySQL 主库' + (s.failed ? '锁定' : (s.mirror_enabled === false ? '暂停' : '正常')) +
+         ' · 从库 ' + (s.replica_engine || '-') + (info.kind === 'failed' ? ' · ' + reasonCn(s.reason) : ''))
+      : '连接中…';
+    renderOverviewBanner(s);
+    renderSyncHealth(s);
+    renderControl(s);
+  }
+  async function refreshStatusLogs() {
+    try {
+      const [s, l] = await Promise.all([api('/api/status'), api('/api/logs?limit=300')]);
+      lastStatus = s;
+      lastLogs = parseLogs(l);
+      renderStatusAll();
+      renderLogTables();
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      renderStatusError(e.message);
+      if (currentPage === 'overview') {
+        $('overviewLogBody').innerHTML = '<tr><td colspan="5" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+      }
+    }
+  }
+
+  // ---------- control actions ----------
+  function setActionMsg(text, cls) {
+    const el = $('actionMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'action-msg' + (cls ? ' ' + cls : '');
+  }
+  async function doAction(path, okText) {
+    if (actionBusy) return;
+    actionBusy = true;
+    renderStatusAll();
+    setActionMsg('处理中…', '');
+    try {
+      const r = await api(path, { method: 'POST' });
+      if (r && r.ok === false) throw new Error(r.error || '操作失败');
+      const msg = (r && r.message) || okText || '完成';
+      setActionMsg(msg, 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      const msg = '失败：' + e.message;
+      setActionMsg(msg, 'err');
+      toast(msg);
+    } finally {
+      actionBusy = false;
+      await refreshStatusLogs();
+    }
+  }
+  async function testMirror() {
+    if (actionBusy) return;
+    actionBusy = true;
+    renderStatusAll();
+    setActionMsg('正在测试从库连接…', '');
+    try {
+      const r = await api('/api/mirror/test', { method: 'POST' });
+      if (r && r.ok) {
+        const msg = r.message || '从库连接正常';
+        setActionMsg(msg, 'ok');
+        toast(msg);
+      } else {
+        const msg = '从库连接失败：' + ((r && r.error) || '未知错误');
+        setActionMsg(msg, 'err');
+        toast(msg);
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setActionMsg('测试请求失败：' + e.message, 'err');
+      toast('测试请求失败：' + e.message);
+    } finally {
+      actionBusy = false;
+      renderStatusAll();
+    }
+  }
+  function toggleMirror() {
+    if (actionBusy || !lastStatus) return;
+    if (lastStatus.mirror_enabled === false) doAction('/api/mirror/resume', '从库对比已恢复');
+    else doAction('/api/mirror/pause', '从库对比已暂停');
+  }
+  function toggleMismatch() {
+    if (actionBusy || !lastStatus) return;
+    if (lastStatus.stop_on_mismatch === false) doAction('/api/mismatch/stop', '已恢复差异自动锁定');
+    else doAction('/api/mismatch/continue', '已切换为差异继续采集');
+  }
+
+  // ---------- overview analytics donut ----------
+  const KIND_COLORS = {
+    SELECT: 'var(--accent)',
+    UPDATE: 'var(--info)',
+    INSERT: 'var(--warn)',
+    DELETE: 'var(--danger)',
+    DDL: 'var(--faint)',
+    OTHER: 'var(--muted)'
+  };
+  const KIND_ORDER = ['SELECT', 'UPDATE', 'INSERT', 'DELETE', 'DDL', 'OTHER'];
+  function gradientFrom(entries, total) {
+    if (!total) return 'var(--surface-3)';
+    let acc = 0;
+    const stops = [];
+    entries.forEach(e => {
+      if (!e.value) return;
+      const start = acc;
+      acc += e.value * 100 / total;
+      stops.push(e.color + ' ' + start.toFixed(2) + '% ' + acc.toFixed(2) + '%');
+    });
+    if (!stops.length) return 'var(--surface-3)';
+    return 'conic-gradient(' + stops.join(', ') + ')';
+  }
+  function renderKindDonut(a) {
+    const el = $('overviewKindDonut');
+    const sub = $('overviewKindSub');
+    if (!el) return;
+    const total = Number(a && a.total) || 0;
+    const kc = (a && a.kind_counts) || {};
+    if (sub) sub.textContent = '今日 · 共 ' + fmtNum(total) + ' 条';
+    const entries = KIND_ORDER.map(k => ({ key: k, value: Number(kc[k]) || 0, color: KIND_COLORS[k] }));
+    const top = entries.slice().sort((x, y) => y.value - x.value)[0];
+    const pct = total > 0 && top ? Math.round(top.value * 100 / total) : 0;
+    const legend = entries.map(e =>
+      '<div class="donut-item"><i class="donut-key" style="background:' + e.color + '"></i>' +
+      esc(e.key) + '<b>' + fmtNum(e.value) + '</b></div>'
+    ).join('');
+    el.innerHTML = '<div class="donut" style="background:' + gradientFrom(entries, total) + '">' +
+      '<div class="donut-center"><strong>' + (total ? pct + '%' : '0%') + '</strong><span>' +
+      (total ? esc(top.key) : '无数据') + '</span></div></div>' +
+      '<div class="donut-legend">' +
+      (total ? legend : '<div class="empty-inline">今日暂无 SQL 记录</div>') + '</div>';
+  }
+  async function loadOverviewAnalysis() {
+    try {
+      const a = await api('/api/analysis?range=today');
+      renderKindDonut(a);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      const el = $('overviewKindDonut');
+      if (el) el.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  // ---------- navigation ----------
+  function go(page) {
+    if (pageKeys.indexOf(page) < 0) page = 'overview';
+    currentPage = page;
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('is-active', n.dataset.page === page));
+    document.querySelectorAll('.page').forEach(p => p.classList.toggle('is-active', p.id === 'page-' + page));
+    $('pageTitle').textContent = titles[page][0];
+    $('pageSubtitle').textContent = titles[page][1];
+    try { localStorage.setItem('dp-page', page); } catch (e) {}
+    if (location.hash !== '#' + page) {
+      try { history.replaceState(null, '', '#' + page); } catch (e) {}
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    refreshStatusLogs();
+    if (page === 'overview') loadOverviewAnalysis();
+    else if (page === 'data') loadData();
+    else if (page === 'analytics') loadAnalysis();
+    else if (page === 'settings') loadSettings();
+  }
+
+  // ---------- data list ----------
+  let dataOffset = 0;
+  let dataTotal = 0;
+  let dataLimit = 50;
+  let currentRecords = [];
+
+  function dataQuery(includePage) {
+    const p = new URLSearchParams();
+    if (includePage) {
+      p.set('limit', String(dataLimit));
+      p.set('offset', String(dataOffset));
+    }
+    const kind = $('kindFilter').value;
+    const tables = $('tableFilter').value;
+    const status = $('statusFilter').value;
+    const duration = $('durationFilter').value;
+    const q = $('sqlSearch').value.trim();
+    if (kind) p.set('kind', kind);
+    if (tables) p.set('tables', tables);
+    if (status) p.set('status', status);
+    if (duration) p.set('duration', duration);
+    if (q) p.set('q', q);
+    return p.toString();
+  }
+  function compactCount(n) {
+    const v = Number(n) || 0;
+    if (v >= 1000000) return (v / 1000000).toFixed(1) + 'm';
+    if (v >= 10000) return (v / 1000).toFixed(1) + 'k';
+    return fmtNum(v);
+  }
+  function setChipActive(name) {
+    document.querySelectorAll('#quickFilters .chip').forEach(c => c.classList.toggle('is-active', c.dataset.filter === name));
+  }
+  function chipForCurrent() {
+    const status = $('statusFilter').value;
+    const duration = $('durationFilter').value;
+    const tables = $('tableFilter').value;
+    const kind = $('kindFilter').value;
+    const q = $('sqlSearch').value.trim();
+    if (kind || q) return '';
+    if (status === 'success') return 'success';
+    if (status === 'error') return 'error';
+    if (status === 'inconsistent') return 'diff';
+    if (status === 'row_order') return 'order';
+    if (duration === 'lt1') return 'fast';
+    if (duration === '1') return 'slow';
+    if (tables === 'multi') return 'multi';
+    if (!status && !duration && !tables) return 'all';
+    return '';
+  }
+  function applyQuickChip(filter) {
+    $('kindFilter').value = '';
+    $('tableFilter').value = '';
+    $('statusFilter').value = '';
+    $('durationFilter').value = '';
+    $('sqlSearch').value = '';
+    if (filter === 'success') $('statusFilter').value = 'success';
+    else if (filter === 'error') $('statusFilter').value = 'error';
+    else if (filter === 'diff') $('statusFilter').value = 'inconsistent';
+    else if (filter === 'order') $('statusFilter').value = 'row_order';
+    else if (filter === 'fast') $('durationFilter').value = 'lt1';
+    else if (filter === 'slow') $('durationFilter').value = '1';
+    else if (filter === 'multi') $('tableFilter').value = 'multi';
+    setChipActive(filter || 'all');
+    dataOffset = 0;
+    loadData();
+  }
+  function renderDataTable(data) {
+    const tbody = $('dataBody');
+    const rows = data.records || [];
+    currentRecords = rows;
+    if (data.store_unavailable) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-inline">SQLite 存储不可用</td></tr>';
+    } else if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-inline">没有匹配记录</td></tr>';
+    } else {
+      tbody.innerHTML = rows.map((r, i) => {
+        const err = r.error ? '<div class="row-sub" style="color:var(--danger)">' + esc(shortSql(r.error, 120)) + '</div>' : '';
+        const slow = Number(r.mysql_ms) >= 1000 ? ' style="color:var(--danger)"' : '';
+        const tableLabel = Number(r.table_count) > 1 ? '多表' : '单表';
+        return '<tr class="clickable-row" data-record-idx="' + i + '" tabindex="0">' +
+          '<td class="mono muted">' + esc(formatTimeShort(r.ts)) + '</td>' +
+          '<td>' + kindTag(r.kind) + '</td>' +
+          '<td><div class="sql-cell">' + esc(shortSql(r.sql, 280)) + '</div>' + err +
+          '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + '</div></td>' +
+          '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
+          '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
+          '<td class="num">' + esc(formatMs(r.replica_ms)) + '</td>' +
+          '<td>' + statusTag(r.status) + '</td>' +
+          '<td class="num">' + esc(fmtNum(r.affected_rows)) + '</td>' +
+          '</tr>';
+      }).join('');
+      tbody.querySelectorAll('[data-record-idx]').forEach(row => {
+        const open = () => {
+          const r = currentRecords[Number(row.dataset.recordIdx)];
+          if (r) showRecordDetail(r);
+        };
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+      });
+    }
+    const from = dataTotal === 0 ? 0 : dataOffset + 1;
+    const to = Math.min(dataOffset + rows.length, dataTotal);
+    $('dataPageInfo').textContent = '共 ' + fmtNum(dataTotal) + ' 条 · 当前显示第 ' + from + '–' + to + ' 条';
+    $('dataPageNum').textContent = String(Math.floor(dataOffset / Math.max(1, dataLimit)) + 1);
+    $('dataPrev').disabled = dataOffset <= 0;
+    $('dataNext').disabled = dataOffset + dataLimit >= dataTotal;
+    const qs = dataQuery(false);
+    $('exportCsv').href = '/api/sql/export.csv' + (qs ? '?' + qs : '');
+    const badge = $('sqlNavBadge');
+    if (badge) badge.textContent = data.store_unavailable ? '-' : compactCount(dataTotal);
+  }
+  async function loadData() {
+    try {
+      const data = await api('/api/sql?' + dataQuery(true));
+      dataTotal = Number(data.total) || 0;
+      dataLimit = Number(data.limit) || dataLimit || 50;
+      renderDataTable(data);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('dataBody').innerHTML = '<tr><td colspan="8" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+      $('dataPageInfo').textContent = '加载失败';
+    }
+  }
+  function showRecordDetail(r) {
+    openDrawer({
+      title: 'SQL 详情',
+      sub: '#' + r.id + ' · ' + (r.replica_engine || '-'),
+      badge: statusTag(r.status),
+      fields: [
+        { label: '时间', value: formatTime(r.ts) },
+        { label: '类型', value: r.kind },
+        { label: '状态', html: statusTag(r.status) },
+        { label: '连接 ID', value: r.connection_id },
+        { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
+        { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
+        { label: '从库耗时', value: formatMs(r.replica_ms) },
+        { label: '影响行数', value: r.affected_rows }
+      ],
+      sql: r.sql || '',
+      error: r.error || '',
+      raw: r
+    });
+  }
+
+  // ---------- analytics ----------
+  let currentTopSlow = [];
+  function rangeLabel(range) {
+    if (range === 'today') return '今天';
+    if (range === '24h') return '最近 24 小时';
+    return '全部';
+  }
+  function renderBars(el, entries, total) {
+    if (!el) return;
+    if (!total) {
+      el.innerHTML = '<div class="empty-inline">暂无数据</div>';
+      return;
+    }
+    el.innerHTML = entries.map(e => {
+      const pct = total > 0 ? e.value * 100 / total : 0;
+      const width = total > 0 ? Math.min(100, pct) : 0;
+      const pctText = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(pct >= 10 ? 0 : 1);
+      return '<div class="bar-row"><span>' + esc(e.label) + '</span>' +
+        '<div class="bar-track"><div class="bar-fill ' + (e.cls || '') + '" style="width:' + width.toFixed(2) + '%"></div></div>' +
+        '<b>' + fmtNum(e.value) + ' (' + pctText + '%)</b></div>';
+    }).join('');
+  }
+  function renderAnalytics(a) {
+    const total = Number(a.total) || 0;
+    const sc = a.status_counts || {};
+    const kc = a.kind_counts || {};
+    const db = a.duration_buckets || {};
+    const single = Number(a.single_table) || 0;
+    const multi = Number(a.multi_table) || 0;
+    const slow = (Number(db.s1_5) || 0) + (Number(db.s5_10) || 0) + (Number(db.gte10s) || 0);
+    const pct = (n) => total > 0 ? Math.round(n * 1000 / total) / 10 : 0;
+    $('aTotal').textContent = fmtNum(total);
+    $('aP95Kpi').textContent = fmtNum(a.p95_ms);
+    $('aP50Foot').textContent = 'P50 ' + fmtNum(a.p50_ms) + ' ms';
+    $('aSlowKpi').textContent = fmtNum(slow);
+    $('aSlowFoot').textContent = '占比 ' + pct(slow) + '%';
+    $('aMultiPctKpi').textContent = total > 0 ? String(Math.round(multi * 100 / total)) : '0';
+    $('aMultiFoot').textContent = fmtNum(multi) + ' 条';
+    const label = rangeLabel(a.range);
+    $('aRangeLabel').textContent = label;
+    $('aRangeShort').textContent = label;
+    $('aP50').textContent = fmtNum(a.p50_ms) + ' ms';
+    $('aP95').textContent = fmtNum(a.p95_ms) + ' ms';
+    $('aMax').textContent = fmtNum(a.max_ms) + ' ms';
+    $('aSlowCount').textContent = fmtNum(slow);
+    $('aSingle').textContent = fmtNum(single);
+    $('aMulti').textContent = fmtNum(multi);
+    $('aDropped').textContent = fmtNum(a.dropped_queue);
+
+    renderBars($('aStatusBars'), [
+      { label: '成功', value: Number(sc.success) || 0, cls: 'ok' },
+      { label: '不一致', value: Number(sc.inconsistent) || 0, cls: 'danger' },
+      { label: '排序差异', value: Number(sc.row_order) || 0, cls: 'warn' },
+      { label: '错误', value: Number(sc.error) || 0, cls: 'danger' }
+    ], total);
+    renderBars($('aKindBars'), [
+      { label: 'SELECT', value: Number(kc.SELECT) || 0, cls: '' },
+      { label: 'UPDATE', value: Number(kc.UPDATE) || 0, cls: 'info' },
+      { label: 'INSERT', value: Number(kc.INSERT) || 0, cls: 'warn' },
+      { label: 'DELETE', value: Number(kc.DELETE) || 0, cls: 'danger' },
+      { label: 'DDL', value: Number(kc.DDL) || 0, cls: 'info' },
+      { label: 'OTHER', value: Number(kc.OTHER) || 0, cls: '' }
+    ], total);
+    renderBars($('aDurationBars'), [
+      { label: '<100ms', value: Number(db.lt100ms) || 0, cls: '' },
+      { label: '100ms–1s', value: Number(db.ms100_1s) || 0, cls: 'info' },
+      { label: '1–5s', value: Number(db.s1_5) || 0, cls: 'warn' },
+      { label: '5–10s', value: Number(db.s5_10) || 0, cls: 'warn' },
+      { label: '≥10s', value: Number(db.gte10s) || 0, cls: 'danger' }
+    ], total);
+
+    const denom = single + multi;
+    const singlePct = denom > 0 ? single * 100 / denom : 0;
+    const donut = $('aTableDonut');
+    if (donut) {
+      donut.style.background = denom > 0
+        ? 'conic-gradient(var(--accent) 0 ' + singlePct.toFixed(2) + '%, var(--info) ' + singlePct.toFixed(2) + '% 100%)'
+        : 'var(--surface-3)';
+      $('aSinglePct').textContent = denom > 0 ? Math.round(singlePct) + '%' : '0%';
+    }
+    $('aTableLegend').innerHTML = denom > 0
+      ? '<div class="donut-item"><i class="donut-key" style="background:var(--accent)"></i>单表查询<b>' + fmtNum(single) + '</b></div>' +
+        '<div class="donut-item"><i class="donut-key" style="background:var(--info)"></i>多表查询<b>' + fmtNum(multi) + '</b></div>'
+      : '<div class="empty-inline">暂无数据</div>';
+
+    const top = Array.isArray(a.top_slow) ? a.top_slow : [];
+    currentTopSlow = top;
+    const topBody = $('aTopBody');
+    if (!top.length) {
+      topBody.innerHTML = '<tr><td colspan="4" class="empty-inline">暂无数据</td></tr>';
+    } else {
+      topBody.innerHTML = top.map((r, i) => {
+        const heat = r.status === 'success' ? 'cool' : (r.status === 'row_order' ? 'warm' : 'hot');
+        return '<tr class="clickable-row" data-top-idx="' + i + '" tabindex="0">' +
+          '<td>' + kindTag(r.kind) + ' <span class="mono">' + esc(shortSql(r.sql, 90)) + '</span></td>' +
+          '<td class="mono">' + esc(sqlTable(r.sql)) + '</td>' +
+          '<td class="num"' + (Number(r.mysql_ms) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
+          '<td><span class="heat ' + heat + '">' + esc(statusCn(r.status)) + '</span></td>' +
+          '</tr>';
+      }).join('');
+      topBody.querySelectorAll('[data-top-idx]').forEach(row => {
+        const open = () => {
+          const r = currentTopSlow[Number(row.dataset.topIdx)];
+          if (r) showRecordDetail(r);
+        };
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+      });
+    }
+  }
+  async function loadAnalysis() {
+    const range = $('aRange').value || 'all';
+    try {
+      const a = await api('/api/analysis?range=' + encodeURIComponent(range));
+      renderAnalytics(a);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      ['aStatusBars', 'aKindBars', 'aDurationBars'].forEach(id => {
+        const el = $(id);
+        if (el) el.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+      });
+      $('aTopBody').innerHTML = '<tr><td colspan="4" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+    }
+  }
+
+  // ---------- settings: config ----------
+  const CONFIG_FIELD_DEFS = [
+    { name: 'mode', label: '运行模式 (mode)', type: 'select', options: ['mirror_test', 'read_write_split', 'failover'] },
+    { name: 'listen_host', label: '代理监听地址 (listen_host)' },
+    { name: 'listen_port', label: '代理监听端口 (listen_port)', type: 'number' },
+    { name: 'web_host', label: '控制台监听地址 (web_host)' },
+    { name: 'web_port', label: '控制台监听端口 (web_port)', type: 'number' },
+    { name: 'primary_engine', label: '主库引擎 (primary_engine)', type: 'select', options: ['mysql'] },
+    { name: 'replica_engine', label: '从库引擎 (replica_engine)', type: 'select', options: ['mysql', 'mariadb', 'wodenbase'] },
+    { name: 'primary_host', label: '主库地址 (primary_host)' },
+    { name: 'primary_port', label: '主库端口 (primary_port)', type: 'number' },
+    { name: 'primary_user', label: '主库用户 (primary_user)' },
+    { name: 'primary_db', label: '主库库名 (primary_db)' },
+    { name: 'replica_host', label: '从库地址 (replica_host)' },
+    { name: 'replica_port', label: '从库端口 (replica_port)', type: 'number' },
+    { name: 'replica_user', label: '从库用户 (replica_user)' },
+    { name: 'replica_db', label: '从库库名 (replica_db)' }
+  ];
+  let cfgData = null;
+  let cfgBusy = false;
+  function setFormMsg(text, cls) {
+    const el = $('cfgMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'form-msg' + (cls ? ' ' + cls : '');
+  }
+  function renderConfig(cfg) {
+    cfgData = cfg;
+    const fields = (cfg && cfg.fields) || {};
+    $('cfgFile').textContent = cfg && cfg.config_file
+      ? ('配置文件：' + cfg.config_file)
+      : '尚未写入配置文件（保存后会创建 proxy.ini）';
+    const editable = {};
+    const html = [];
+    CONFIG_FIELD_DEFS.forEach(def => {
+      const f = fields[def.name];
+      if (!f) return;
+      editable[def.name] = true;
+      const val = String(f.value === undefined || f.value === null ? '' : f.value);
+      const source = f.source || 'default';
+      let control;
+      if (def.type === 'select') {
+        control = '<select data-field="' + esc(def.name) + '">' +
+          def.options.map(o => '<option value="' + esc(o) + '"' + (val === o ? ' selected' : '') + '>' + esc(o) + '</option>').join('') +
+          '</select>';
+      } else {
+        control = '<input data-field="' + esc(def.name) + '" type="' + esc(def.type || 'text') + '" value="' + esc(val) + '" autocomplete="off" />';
+      }
+      html.push('<label class="form-field"><span>' + esc(def.label) +
+        ' <span class="src-badge">' + esc(source) + '</span></span>' + control + '</label>');
+    });
+    $('cfgForm').innerHTML = html.join('') || '<div class="empty-inline">没有可编辑字段</div>';
+    const ro = [];
+    Object.keys(fields).forEach(name => {
+      if (editable[name]) return;
+      if (name.toLowerCase().indexOf('password') >= 0 || name.toLowerCase().indexOf('secret') >= 0) return;
+      const f = fields[name] || {};
+      ro.push(infoRow(name, '<span class="mono">' + esc(String(f.value)) + '</span> <span class="src-badge">' + esc(f.source || 'default') + '</span>'));
+    });
+    $('cfgReadonly').innerHTML = ro.join('') || '<div class="setting-row"><div class="s-label">无只读字段</div></div>';
+  }
+  async function loadConfig() {
+    const notice = $('cfgNotice');
+    if (notice) notice.style.display = 'none';
+    setFormMsg('', '');
+    try {
+      const cfg = await api('/api/config');
+      renderConfig(cfg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setFormMsg('读取配置失败：' + e.message, 'err');
+      $('cfgForm').innerHTML = '<div class="empty-inline">读取配置失败</div>';
+      $('cfgReadonly').innerHTML = '';
+    }
+  }
+  async function saveConfig() {
+    if (cfgBusy || !cfgData) return;
+    const fields = {};
+    const orig = cfgData.fields || {};
+    document.querySelectorAll('#cfgForm [data-field]').forEach(el => {
+      const name = el.dataset.field;
+      if (name && name.toLowerCase().indexOf('password') >= 0) return;
+      const val = el.value;
+      if (orig[name] && String(orig[name].value) !== String(val)) fields[name] = val;
+    });
+    if (!Object.keys(fields).length) {
+      setFormMsg('没有修改任何字段', '');
+      return;
+    }
+    cfgBusy = true;
+    $('cfgSave').disabled = true;
+    setFormMsg('保存中…', '');
+    try {
+      const r = await api('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: fields })
+      });
+      if (r && r.ok === false) throw new Error(r.error || '保存失败');
+      const file = (r && r.config_file) || cfgData.config_file;
+      if (file) {
+        cfgData.config_file = file;
+        $('cfgFile').textContent = '配置文件：' + file;
+      }
+      Object.keys(fields).forEach(name => {
+        if (cfgData.fields && cfgData.fields[name]) cfgData.fields[name].value = fields[name];
+      });
+      const notice = $('cfgNotice');
+      if (notice) {
+        notice.style.display = '';
+        notice.className = 'notice ok';
+        notice.textContent = r && r.restart_required
+          ? '配置已写入 ' + (file || '配置文件') + '，需要重启 uvdbproxy 后生效。'
+          : ((r && r.message) || '配置已保存');
+      }
+      setFormMsg((r && r.message) || '配置已保存' + (r && r.restart_required ? '，需要重启生效' : ''), 'ok');
+      toast('配置已保存');
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setFormMsg('保存失败：' + e.message, 'err');
+      const notice = $('cfgNotice');
+      if (notice) {
+        notice.style.display = '';
+        notice.className = 'notice err';
+        notice.textContent = '保存失败：' + e.message;
+      }
+    } finally {
+      cfgBusy = false;
+      $('cfgSave').disabled = false;
+    }
+  }
+
+  // ---------- settings: replica maintenance ----------
+  let replicaBusy = false;
+  let replicaTables = [];
+  function setReplicaBusy(busy) {
+    replicaBusy = busy;
+    ['replicaRefreshTables', 'replicaCompare', 'replicaResyncAll'].forEach(id => {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    });
+    document.querySelectorAll('#replicaTableList button').forEach(btn => { btn.disabled = busy; });
+  }
+  function renderReplicaTables() {
+    const host = $('replicaTableList');
+    if (!replicaTables.length) {
+      host.innerHTML = '<div class="empty-inline">target_db 没有可列出的表</div>';
+      return;
+    }
+    host.innerHTML = replicaTables.map((t, i) => {
+      const exists = t.replica !== false;
+      return '<div class="replica-row">' +
+        '<strong class="r-name">' + esc(t.name) + '</strong>' +
+        '<span class="r-meta"><span class="tag ok">主库</span>' +
+        '<span class="tag ' + (exists ? 'ok' : 'warn') + '">' + (exists ? '从库已存在' : '从库缺失') + '</span></span>' +
+        '<span class="r-actions">' +
+        '<button class="btn" data-compare-idx="' + i + '">比对</button>' +
+        '<button class="btn danger" data-resync-idx="' + i + '">重新同步</button>' +
+        '</span></div>';
+    }).join('');
+    host.querySelectorAll('[data-compare-idx]').forEach(btn => btn.addEventListener('click', () => {
+      const t = replicaTables[Number(btn.dataset.compareIdx)];
+      if (t) compareReplicaTable(t.name);
+    }));
+    host.querySelectorAll('[data-resync-idx]').forEach(btn => btn.addEventListener('click', () => {
+      const t = replicaTables[Number(btn.dataset.resyncIdx)];
+      if (t) resyncTable(t.name);
+    }));
+  }
+  async function loadReplicaTables(showStatus) {
+    if (replicaBusy) return;
+    try {
+      const r = await requestJson('/api/replica/tables', { method: 'GET' });
+      const data = r.data || {};
+      if (!data.ok) {
+        const msg = data.error || ('HTTP ' + r.status);
+        $('replicaTableList').innerHTML = '<div class="empty-inline">读取表列表失败：' + esc(msg) + '</div>';
+        $('replicaMsg').textContent = '读取表列表失败：' + msg;
+        return;
+      }
+      replicaTables = Array.isArray(data.tables) ? data.tables : [];
+      renderReplicaTables();
+      if (showStatus !== false) {
+        const missing = replicaTables.filter(t => t.replica === false).length;
+        $('replicaMsg').textContent = '共 ' + replicaTables.length + ' 个表' + (missing ? '（从库缺失 ' + missing + ' 个）' : '');
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('replicaTableList').innerHTML = '<div class="empty-inline">加载表失败：' + esc(e.message) + '</div>';
+      $('replicaMsg').textContent = '加载表失败：' + e.message;
+    }
+  }
+  function renderCompareItem(t) {
+    const flag = t.error ? { cls: 'danger', label: '错误' } : (t.equal ? { cls: 'ok', label: '一致' } : { cls: 'warn', label: '不一致' });
+    const bits = [];
+    bits.push('主库 ' + (t.primary_rows != null ? t.primary_rows : '-') + ' 行 / 从库 ' + (t.replica_rows != null ? t.replica_rows : '-') + ' 行');
+    if (t.checksum_available) bits.push('checksum ' + (t.primary_checksum || '-') + ' / ' + (t.replica_checksum || '-'));
+    else bits.push(t.checksum_note || 'checksum 不可用');
+    if (t.replica_exists === false) bits.push('从库表不存在');
+    if (t.error) bits.push('错误：' + t.error);
+    return '<div class="result-item"><div class="r-head"><strong>' + esc(t.table) + '</strong>' +
+      '<span class="tag ' + flag.cls + '">' + flag.label + '</span></div>' +
+      '<div class="r-detail">' + esc(bits.join(' · ')) + '</div></div>';
+  }
+  function renderCompareResult(data) {
+    const tables = Array.isArray(data && data.tables) ? data.tables : [];
+    if (!tables.length) return '<div class="empty-inline">没有可比对的表</div>';
+    return tables.map(renderCompareItem).join('');
+  }
+  function renderResyncResult(data) {
+    const tables = Array.isArray(data && data.tables) ? data.tables : [];
+    if (!tables.length) {
+      return '<div class="notice err">' + esc((data && data.error) || '没有可重新同步的表') + '</div>';
+    }
+    return tables.map(t => {
+      const detail = [];
+      detail.push('已复制 ' + (t.rows_copied != null ? t.rows_copied : 0) + ' 行');
+      if (t.error) detail.push('错误：' + t.error);
+      if (t.compare) {
+        const c = t.compare;
+        detail.push('复比：' + (c.error ? ('错误 ' + c.error) : (c.equal ? '一致' : '不一致')));
+      }
+      return '<div class="result-item"><div class="r-head"><strong>' + esc(t.table) + '</strong>' +
+        '<span class="tag ' + (t.ok ? 'ok' : 'danger') + '">' + (t.ok ? '成功' : '失败') + '</span></div>' +
+        '<div class="r-detail">' + esc(detail.join(' · ')) + '</div></div>';
+    }).join('');
+  }
+  async function replicaPost(path, body, busyText, kind) {
+    if (replicaBusy) return;
+    setReplicaBusy(true);
+    $('replicaMsg').textContent = busyText;
+    $('replicaResult').innerHTML = '';
+    try {
+      const r = await requestJson(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = r.data || { ok: false, error: 'HTTP ' + r.status };
+      if (kind === 'compare') {
+        if (data.ok) {
+          const tables = Array.isArray(data.tables) ? data.tables : [];
+          $('replicaMsg').textContent = '比对完成，共 ' + tables.length + ' 个表';
+          $('replicaResult').innerHTML = renderCompareResult(data);
+        } else {
+          $('replicaMsg').textContent = '比对失败：' + (data.error || ('HTTP ' + r.status));
+          $('replicaResult').innerHTML = '<div class="notice err">' + esc(data.error || ('HTTP ' + r.status)) + '</div>';
+        }
+      } else {
+        if (data.ok) {
+          $('replicaMsg').textContent = '重新同步完成';
+        } else if (Array.isArray(data.tables) && data.tables.length) {
+          $('replicaMsg').textContent = '重新同步存在失败，请查看结果';
+        } else {
+          $('replicaMsg').textContent = '重新同步失败：' + (data.error || ('HTTP ' + r.status));
+        }
+        if (Array.isArray(data.tables) && data.tables.length) {
+          $('replicaResult').innerHTML = renderResyncResult(data);
+        } else {
+          $('replicaResult').innerHTML = '<div class="notice err">' + esc(data.error || '重新同步失败') + '</div>';
+        }
+        setReplicaBusy(false);
+        await loadReplicaTables(false);
+        return;
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('replicaMsg').textContent = '请求失败：' + e.message;
+      $('replicaResult').innerHTML = '<div class="notice err">' + esc(e.message) + '</div>';
+    } finally {
+      setReplicaBusy(false);
+    }
+  }
+  function compareReplicaTable(name) {
+    const body = name ? { table: name } : {};
+    replicaPost('/api/replica/recompare', body, name ? ('正在比对表 ' + name + '…') : '正在比对从库…', 'compare');
+  }
+  function resyncTable(name) {
+    if (!name) return;
+    if (!confirm('确认重新同步表 ' + name + '？\n将从主库读取表结构并覆盖从库数据，从库上的该表会被 DROP 后重建。')) return;
+    replicaPost('/api/replica/resync', { table: name, confirm: true }, '正在重新同步表 ' + name + '…', 'resync');
+  }
+  function resyncAllTables() {
+    if (!confirm('确认重新同步全部表？\n将从主库读取表结构并覆盖从库数据，从库上的对应表会被 DROP 后重建。')) return;
+    replicaPost('/api/replica/resync', { all: true, confirm: true }, '正在重新同步全部表…', 'resync');
+  }
+
+  function loadSettings() {
+    loadConfig();
+    loadReplicaTables(true);
+  }
+
+  // ---------- wiring ----------
+  document.querySelectorAll('.nav-item').forEach(n => n.addEventListener('click', () => go(n.dataset.page)));
+  document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
+
+  $('pauseProxy').addEventListener('click', () => doAction('/api/mirror/pause', '从库对比已暂停'));
+  $('resumeMirror').addEventListener('click', () => doAction('/api/mirror/resume', '从库对比已恢复'));
+  $('resumeProxy').addEventListener('click', () => doAction('/api/resume', '已清除错误状态'));
+  $('mismatchToggle').addEventListener('click', toggleMismatch);
+  $('mirrorSwitch').addEventListener('click', toggleMirror);
+  $('mismatchSwitch').addEventListener('click', toggleMismatch);
+  $('testMirrorBtn').addEventListener('click', testMirror);
+
+  let qTimer = null;
+  $('sqlSearch').addEventListener('input', () => {
+    clearTimeout(qTimer);
+    qTimer = setTimeout(() => {
+      dataOffset = 0;
+      setChipActive(chipForCurrent());
+      loadData();
+    }, 250);
+  });
+  ['kindFilter', 'tableFilter', 'statusFilter', 'durationFilter'].forEach(id => {
+    $(id).addEventListener('change', () => {
+      dataOffset = 0;
+      setChipActive(chipForCurrent());
+      loadData();
+    });
+  });
+  document.querySelectorAll('#quickFilters .chip').forEach(chip => {
+    chip.addEventListener('click', () => applyQuickChip(chip.dataset.filter));
+  });
+  $('dataReset').addEventListener('click', () => applyQuickChip('all'));
+  $('dataRefresh').addEventListener('click', () => { dataOffset = 0; loadData(); });
+  $('dataPrev').addEventListener('click', () => {
+    dataOffset = Math.max(0, dataOffset - dataLimit);
+    loadData();
+  });
+  $('dataNext').addEventListener('click', () => {
+    if (dataOffset + dataLimit < dataTotal) {
+      dataOffset += dataLimit;
+      loadData();
+    }
+  });
+
+  $('analysisRefresh').addEventListener('click', loadAnalysis);
+  $('aRange').addEventListener('change', loadAnalysis);
+
+  $('cfgReload').addEventListener('click', loadConfig);
+  $('cfgSave').addEventListener('click', saveConfig);
+
+  $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
+  $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
+  $('replicaResyncAll').addEventListener('click', resyncAllTables);
+
+  $('refreshBtn').addEventListener('click', () => {
+    if (currentPage === 'overview') {
+      refreshStatusLogs();
+      loadOverviewAnalysis();
+    } else if (currentPage === 'control') {
+      refreshStatusLogs();
+    } else if (currentPage === 'data') {
+      dataOffset = 0;
+      loadData();
+    } else if (currentPage === 'analytics') {
+      loadAnalysis();
+    } else if (currentPage === 'settings') {
+      loadSettings();
+    }
+    toast('已刷新');
+  });
+
+  let savedPage = 'overview';
+  try { savedPage = localStorage.getItem('dp-page') || 'overview'; } catch (e) {}
+  if (location.hash) savedPage = location.hash.slice(1);
+  if (pageKeys.indexOf(savedPage) < 0) savedPage = 'overview';
+  go(savedPage);
+  setInterval(() => { if (!document.hidden) refreshStatusLogs(); }, 5000);
+})();
+
+</script>
+</body>
+</html>

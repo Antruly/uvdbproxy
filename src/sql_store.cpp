@@ -717,6 +717,13 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
         }
       }
     }
+    if (filter.table_scope == "multi") {
+      if (!w.sql.empty()) w.sql += " AND ";
+      w.sql += "table_count > 1";
+    } else if (filter.table_scope == "single") {
+      if (!w.sql.empty()) w.sql += " AND ";
+      w.sql += "table_count <= 1";
+    }
     if (!filter.q.empty()) {
       add("instr(lower(sql), lower(?)) > 0", filter.q);
     }

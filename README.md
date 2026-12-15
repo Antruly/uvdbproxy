@@ -123,12 +123,12 @@ MySQL 代理：127.0.0.1:3307
 - 配置、管理员哈希、代理用户和差异日志默认放在 `--data-dir`。
 - 0.1.0 把 SQL 差异/失败写入 `proxy-diff.jsonl`；所有经过代理的语句（含成功）写入
   `<data_dir>/sql-timing.sqlite3`（有界内存队列 + 后台线程批量事务写入，队列满时丢弃最旧记录并计数）。
-- 控制台提供「数据列表」「数据分析」「设置」标签页，对应接口为 `/api/sql`、`/api/analysis`、`/api/config`。
+- 控制台提供「概览」「代理控制」「数据列表」「数据分析」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`。
+- 0.1.0 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
 - 从库同步支路目前沿用基线的同步转发实现；独立 worker/有界队列在后续实现。
 - 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；持久化 outbox 在后续版本实现。
 - 显式事务（`START TRANSACTION`/`COMMIT`/`ROLLBACK`）会按顺序镜像到从库，事务内读只走主库；`SAVEPOINT`/`ROLLBACK TO` 与 `SET autocommit=0` 暂不支持。
 - 失败恢复：`POST /api/replica/recompare` 重新比对表、`POST /api/replica/resync` 从主库重建从库表（只写从库，需 `confirm=true`，主库只读），完成后 `POST /api/resume` 恢复镜像。
-- 0.1.0 的控制台是旧版内嵌页面；新前端设计稿尚未合入。
 
 ## 开发
 

@@ -116,6 +116,18 @@ add_library(uvdbproxy_core STATIC
   src/sql_store.cpp
 )
 
+set(CONSOLE_HTML "${CMAKE_CURRENT_SOURCE_DIR}/web/console.html")
+set(CONSOLE_HTML_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/console_html.cpp")
+add_custom_command(
+  OUTPUT "${CONSOLE_HTML_CPP}"
+  COMMAND "${CMAKE_COMMAND}"
+          "-DINPUT=${CONSOLE_HTML}"
+          "-DOUTPUT=${CONSOLE_HTML_CPP}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_html.cmake"
+  DEPENDS "${CONSOLE_HTML}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_html.cmake"
+  COMMENT "Embedding web/console.html"
+  VERBATIM)
+
 add_executable(uvdbproxy
   src/main.cpp
   src/auth_pages.cpp
@@ -125,6 +137,7 @@ add_executable(uvdbproxy
   src/upstream.cpp
   src/state.cpp
   src/proxy.cpp
+  "${CONSOLE_HTML_CPP}"
 )
 
 target_include_directories(uvdbproxy PRIVATE
