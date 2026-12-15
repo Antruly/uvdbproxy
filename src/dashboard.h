@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -80,6 +81,16 @@ class Dashboard {
                         uvcpp::uvcpp_http_response& resp);
   void route_config_put(uvcpp::uvcpp_http_request& req,
                         uvcpp::uvcpp_http_response& resp);
+  void route_users_list(uvcpp::uvcpp_http_request& req,
+                        uvcpp::uvcpp_http_response& resp);
+  void route_users_add(uvcpp::uvcpp_http_request& req,
+                       uvcpp::uvcpp_http_response& resp);
+  void route_users_update(uvcpp::uvcpp_http_request& req,
+                          uvcpp::uvcpp_http_response& resp);
+  void route_users_delete(uvcpp::uvcpp_http_request& req,
+                          uvcpp::uvcpp_http_response& resp);
+  void route_db_test(uvcpp::uvcpp_http_request& req,
+                     uvcpp::uvcpp_http_response& resp);
   void route_logs(uvcpp::uvcpp_http_request& req,
                   uvcpp::uvcpp_http_response& resp);
   void route_failure(uvcpp::uvcpp_http_request& req,
@@ -98,6 +109,14 @@ class Dashboard {
                             uvcpp::uvcpp_http_response& resp);
   void route_replica_recompare(uvcpp::uvcpp_http_request& req,
                                uvcpp::uvcpp_http_response& resp);
+  void route_replica_compare_start(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp);
+  void route_replica_compare_status(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp);
+  void route_replica_compare_pause(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp);
+  void route_replica_compare_stop(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
   void route_replica_resync(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
   void route_sql(uvcpp::uvcpp_http_request& req,
@@ -123,6 +142,18 @@ class Dashboard {
   std::unique_ptr<uvcpp::uvcpp_timer> ws_timer_;
   bool ws_timer_active_ = false;
   std::vector<uvcpp::uvcpp_ws_connection*> ws_clients_;
+  // Async replica comparison job state (single job at a time).
+  std::mutex compare_mu_;
+  std::atomic<bool> compare_paused_{false};
+  std::atomic<bool> compare_cancel_{false};
+  bool compare_active_ = false;
+  std::string compare_phase_ = "idle";
+  std::string compare_current_;
+  int compare_total_ = 0;
+  int compare_done_ = 0;
+  std::vector<std::string> compare_entries_;
+  std::string compare_final_body_;
+  std::string compare_error_;
 };
 
 }  // namespace mdp

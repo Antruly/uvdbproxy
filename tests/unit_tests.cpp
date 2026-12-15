@@ -158,7 +158,7 @@ void test_auth_store() {
   CHECK(!store.initialized());
   CHECK(!store.create("", "correct-horse-battery", "app", "longenough", "root",
                       &err));
-  CHECK(!store.create("admin", "correct-horse-battery", "app", "short", "root",
+  CHECK(!store.create("admin", "correct-horse-battery", "", "proxypass1", "root",
                       &err));
 
   CHECK(store.create("admin", "correct-horse-battery", "app", "proxypass1",
@@ -194,6 +194,18 @@ void test_auth_store() {
   CHECK(reloaded.initialized());
   CHECK(reloaded.verify_admin("admin", "correct-horse-battery"));
   CHECK(reloaded.find_proxy_user("app", &user));
+  CHECK(user.allow_ddl);
+  CHECK(reloaded.add_proxy_user("reader", "1", "root", false, &err));
+  ProxyUser reader;
+  CHECK(reloaded.find_proxy_user("reader", &reader));
+  CHECK(!reader.allow_ddl);
+  CHECK(!reloaded.add_proxy_user("reader", "x", "root", true, &err));
+  CHECK(reloaded.update_proxy_user("reader", "", true, &err));
+  CHECK(reloaded.find_proxy_user("reader", &reader));
+  CHECK(reader.allow_ddl);
+  CHECK(reloaded.update_proxy_user("reader", "2", false, &err));
+  CHECK(reloaded.remove_proxy_user("reader", &err));
+  CHECK(!reloaded.find_proxy_user("reader", &reader));
 
   // A world-readable file is refused.
   CHECK_EQ(chmod((dir + "/auth.json").c_str(), 0644), 0);
@@ -270,7 +282,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.0") != std::string::npos);
+                       "in 0.2.1") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -520,13 +532,14 @@ void test_json() {
 void test_password_rules() {
   CHECK(validate_admin_password("short").find("12") != std::string::npos);
   CHECK(validate_admin_password("123456789012").empty());
-  CHECK(validate_proxy_password("1234567").find("8") != std::string::npos);
-  CHECK(validate_proxy_password("12345678").empty());
+  // Proxy passwords intentionally have no length/complexity floor.
+  CHECK(validate_proxy_password("1").empty());
+  CHECK(validate_proxy_password("1234567").empty());
+  CHECK(validate_proxy_password("\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6"
+                                 "\x96\x87").empty());
+  CHECK(!validate_proxy_password("").empty());
   CHECK(validate_admin_username("").find("不能为空") != std::string::npos);
   CHECK(validate_proxy_username("app").empty());
-  // A 6-character Chinese password is 6 code points, below the proxy floor.
-  CHECK(!validate_proxy_password("\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6"
-                                 "\x96\x87").empty());
 }
 
 void test_paths() {

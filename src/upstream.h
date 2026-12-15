@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <mysql/mysql.h>
 
@@ -17,6 +18,14 @@
 #define MDP_HAVE_MYSQL_HEADER 1
 
 namespace mdp {
+
+// Tests an upstream MySQL-compatible endpoint with the supplied host/port/
+// user/password without selecting a database, then lists databases visible to
+// that account. Passwords must never be included in *err or logs.
+bool list_databases(const std::string& host, int port,
+                    const std::string& user, const std::string& password,
+                    std::vector<std::string>* out, std::string* err);
+
 
 // Cooperative cancellation for a blocking libmysqlclient call. The loop thread
 // calls request() when a statement no longer needs its result (mirror read past

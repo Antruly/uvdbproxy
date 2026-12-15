@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.0 example configuration
+# uvdbproxy 0.2.1 example configuration
 # Copy to proxy.ini and edit. Prefer environment variables for secrets in
 # production; never commit real passwords.
 
@@ -8,7 +8,7 @@ listen_port = 3307
 web_host = 127.0.0.1
 web_port = 3308
 mode = mirror_test
-# Only `mysql` is validated in 0.2.0. `mariadb` and `wodenbase` are
+# Only `mysql` is validated in 0.2.1. `mariadb` and `wodenbase` are
 # experimental MySQL-protocol replica engines; they must be selected
 # explicitly and are not silently treated as mysql.
 primary_engine = mysql
@@ -25,7 +25,7 @@ user = root
 password = change-me
 db = appdb
 # Optional: disabled (default) or required. "required" encrypts the
-# connection but does not verify the server certificate in 0.2.0.
+# connection but does not verify the server certificate in 0.2.1.
 # tls = disabled   # disabled | required | verify_ca | verify_identity
 # tls_ca = /path/to/ca.pem
 

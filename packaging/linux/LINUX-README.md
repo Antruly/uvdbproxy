@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.0 Linux x64 quick start
+# uvdbproxy 0.2.1 Linux x64 quick start
 
 1. Extract the zip to a writable directory, e.g. `/opt/uvdbproxy`.
 2. Start:
@@ -16,7 +16,7 @@
    complete (expected security behavior).
 4. Log in at `http://127.0.0.1:3308/login`, open 「设置」, fill in the
    primary (MySQL 8) and replica connection fields including their passwords
-   (passwords are write-only), save, then restart `uvdbproxy` so the new
+   (passwords show/hide in password fields), save, then restart `uvdbproxy` so the new
    `proxy.ini` takes effect.
 5. MySQL clients connect to `127.0.0.1:3307` with the **proxy account** you
    created in step 3 (not the upstream MySQL account).
@@ -34,4 +34,4 @@ Notes for this build:
 - Built on Ubuntu 22.04 (glibc 2.35) for Linux x86_64 compatibility; older
   glibc systems may not run it.
 - `replica_engine=mariadb` / `wodenbase` are experimental; only `mysql` is fully
-  validated in 0.2.0.
+  validated in 0.2.1.

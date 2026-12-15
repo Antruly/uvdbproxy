@@ -488,6 +488,7 @@
   .sql-full { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; line-height: 1.55; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px; padding: 12px; margin: 0; max-height: 320px; overflow: auto; }
   .cfg-section { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; background: var(--surface); }
   .cfg-section.general { border-left: 4px solid var(--muted); }
+  .cfg-section.proxy { border-left: 4px solid var(--info); }
   .cfg-section.primary { border-left: 4px solid var(--accent); }
   .cfg-section.replica { border-left: 4px solid var(--warn); }
   .cfg-section-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 14px; }
@@ -980,7 +981,7 @@
 
         <article class="card" style="margin-bottom:14px">
           <div class="card-head">
-            <div><h2>配置编辑</h2><p>按「通用 / 主库 / 从库」分组；上游密码不会显示，也不能在此修改；保存后写入配置文件，需要重启生效</p></div>
+            <div><h2>配置编辑</h2><p>按「通用 / 主库 / 从库」分组；主从密码可点击显示/隐藏并修改；主库与从库都支持「测试连接」并下拉选择数据库；保存后写入配置文件，需要重启生效</p></div>
             <div class="head-actions">
               <button class="btn" id="cfgReload">重新读取</button>
               <button class="btn primary" id="cfgSave">保存配置</button>
@@ -992,6 +993,25 @@
             <div class="muted" style="font-size:11px;margin-top:16px;color:var(--faint)">只读字段</div>
             <div class="settings-list" id="cfgReadonly" style="padding-left:0;padding-right:0"></div>
             <div class="form-msg" id="cfgMsg"></div>
+          </div>
+        </article>
+
+        <article class="card" style="margin-bottom:14px">
+          <div class="card-head">
+            <div><h2>代理访问用户</h2><p>支持多个 MySQL 代理账号；每个账号可单独配置 DDL 权限（CREATE / ALTER / DROP / TRUNCATE / RENAME）</p></div>
+            <div class="head-actions">
+              <button class="btn" id="usersReload">刷新</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="form-grid">
+              <label class="form-field"><span>新用户名</span><input id="userNewName" maxlength="64" autocomplete="off" /></label>
+              <label class="form-field"><span>密码（不限长度，可简单）</span><input id="userNewPass" type="password" autocomplete="off" /></label>
+              <label class="form-field"><span>DDL 权限</span><select id="userNewDdl"><option value="1">允许 DDL</option><option value="0">禁止 DDL</option></select></label>
+              <div style="display:flex;align-items:flex-end"><button class="btn primary" id="userAdd">添加代理用户</button></div>
+            </div>
+            <div class="form-msg" id="usersMsg"></div>
+            <div class="settings-list" id="usersList" style="padding-left:0;padding-right:0"></div>
           </div>
         </article>
 
@@ -1007,6 +1027,20 @@
           <div class="card-pad">
             <div class="muted" id="replicaMsg" style="font-size:12px">加载中…</div>
             <div class="replica-list" id="replicaTableList"></div>
+            <div id="compareProgressWrap" style="display:none;margin:14px 0;padding:12px;border:1px solid var(--border);border-radius:10px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                <div><strong id="compareStateLabel">比对进度</strong> <span class="muted" id="compareProgressText" style="font-size:12px"></span></div>
+                <div style="display:flex;gap:8px">
+                  <button class="btn" id="comparePause">暂停</button>
+                  <button class="btn danger" id="compareStop">停止</button>
+                  <button class="btn" id="compareDetailsToggle">查看详情</button>
+                </div>
+              </div>
+              <div style="height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:10px">
+                <div id="compareBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s"></div>
+              </div>
+              <div id="compareDetails" style="display:none;margin-top:10px;max-height:260px;overflow:auto"></div>
+            </div>
             <div class="result-list" id="replicaResult"></div>
           </div>
         </article>
@@ -2117,7 +2151,7 @@
     { name: 'primary_host', label: '主库地址 (primary_host)' },
     { name: 'primary_port', label: '主库端口 (primary_port)', type: 'number' },
     { name: 'primary_user', label: '主库用户 (primary_user)' },
-    { name: 'primary_password', label: '主库密码 (primary_password，留空不修改)', type: 'password', writeOnly: true },
+    { name: 'primary_password', label: '主库密码 (primary_password)', type: 'password' },
     { name: 'primary_db', label: '主库库名 (primary_db)' },
     { name: 'primary_tls', label: '主库 TLS (primary_tls)', type: 'select', options: ['disabled', 'required', 'verify_ca', 'verify_identity'] },
     { name: 'primary_tls_ca', label: '主库 CA 文件 (primary_tls_ca)' },
@@ -2126,16 +2160,17 @@
     { name: 'replica_host', label: '从库地址 (replica_host)' },
     { name: 'replica_port', label: '从库端口 (replica_port)', type: 'number' },
     { name: 'replica_user', label: '从库用户 (replica_user)' },
-    { name: 'replica_password', label: '从库密码 (replica_password，留空不修改)', type: 'password', writeOnly: true },
+    { name: 'replica_password', label: '从库密码 (replica_password)', type: 'password' },
     { name: 'replica_db', label: '从库库名 (replica_db)' },
     { name: 'replica_tls', label: '从库 TLS (replica_tls)', type: 'select', options: ['disabled', 'required', 'verify_ca', 'verify_identity'] },
     { name: 'replica_tls_ca', label: '从库 CA 文件 (replica_tls_ca)' },
     { name: 'replica_sql_mode', label: '从库 sql_mode (replica_sql_mode)' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'general', title: '通用设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.0 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.1 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
-    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' }
+    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
+    { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
   ];
   let cfgData = null;
   let cfgBusy = false;
@@ -2159,11 +2194,11 @@
       const fieldsHtml = [];
       section.fields.forEach(name => {
         const def = defsByName[name];
-        const f = fields[name] || (def && def.writeOnly ? { value: '', source: 'write-only' } : null);
+        const f = fields[name];
         if (!def || !f) return;
         editable[name] = true;
-        const val = def.writeOnly ? '' : String(f.value === undefined || f.value === null ? '' : f.value);
-        const source = def.writeOnly ? 'write-only' : (f.source || 'default');
+        const val = String(f.value === undefined || f.value === null ? '' : f.value);
+        const source = f.source || 'default';
         let control;
         if (def.type === 'select') {
           control = '<select data-field="' + esc(name) + '">' +
@@ -2173,18 +2208,49 @@
           const extra = def.writeOnly
             ? ' placeholder="留空表示不修改" autocomplete="new-password"'
             : ' autocomplete="off"';
-          control = '<input data-field="' + esc(name) + '" type="' + esc(def.type || 'text') + '" value="' + esc(val) + '"' + extra + ' />';
+          if (def.type === 'password') {
+            control = '<div style="display:flex;gap:6px;align-items:center"><input data-field="' + esc(name) + '" type="password" value="' + esc(val) + '" autocomplete="off" /><button type="button" class="btn" data-pw-toggle="1" style="padding:5px 9px;font-size:12px">显示</button></div>';
+          } else if (name.endsWith('_db')) {
+            const side = name.slice(0, -3);
+            control = '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><input data-field="' + esc(name) + '" type="text" value="' + esc(val) + '" autocomplete="off" /><select data-db-picker="' + esc(side) + '" style="width:auto;min-width:160px"><option value="">测试连接后选择数据库</option>' + (val ? '<option value="' + esc(val) + '" selected>' + esc(val) + '</option>' : '') + '</select></div>';
+          } else {
+            control = '<input data-field="' + esc(name) + '" type="' + esc(def.type || 'text') + '" value="' + esc(val) + '" autocomplete="off" />';
+          }
         }
         fieldsHtml.push('<label class="form-field"><span>' + esc(def.label) +
           ' <span class="src-badge">' + esc(source) + '</span></span>' + control + '</label>');
       });
       if (!fieldsHtml.length) return;
+      const canTest = section.key === 'primary' || section.key === 'replica';
       html.push('<div class="cfg-section ' + esc(section.key) + '">' +
         '<div class="cfg-section-head"><span class="tag ' + esc(section.tagCls) + ' cfg-role">' + esc(section.tag) + '</span>' +
-        '<div><h3>' + esc(section.title) + '</h3><p>' + esc(section.desc) + '</p></div></div>' +
-        '<div class="form-grid">' + fieldsHtml.join('') + '</div></div>');
+        '<div><h3>' + esc(section.title) + '</h3><p>' + esc(section.desc) + '</p></div>' +
+        (canTest ? '<button type="button" class="btn" data-test-db="' + esc(section.key) + '">测试连接</button>' : '') +
+        '</div>' +
+        '<div class="form-grid">' + fieldsHtml.join('') + '</div>' +
+        (canTest ? '<div class="form-msg" data-test-msg="' + esc(section.key) + '"></div>' : '') +
+        '</div>');
     });
     $('cfgForm').innerHTML = html.join('') || '<div class="empty-inline">没有可编辑字段</div>';
+    document.querySelectorAll('#cfgForm [data-pw-toggle]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const inp = btn.parentElement.querySelector('input');
+        if (!inp) return;
+        const reveal = inp.type === 'password';
+        inp.type = reveal ? 'text' : 'password';
+        btn.textContent = reveal ? '隐藏' : '显示';
+      });
+    });
+    document.querySelectorAll('#cfgForm [data-test-db]').forEach(btn => {
+      btn.addEventListener('click', () => testConnection(btn.dataset.testDb));
+    });
+    document.querySelectorAll('#cfgForm [data-db-picker]').forEach(sel => {
+      sel.addEventListener('change', () => {
+        if (!sel.value) return;
+        const dbInput = document.querySelector('#cfgForm [data-field="' + sel.dataset.dbPicker + '_db"]');
+        if (dbInput) dbInput.value = sel.value;
+      });
+    });
     const ro = [];
     Object.keys(fields).forEach(name => {
       if (editable[name]) return;
@@ -2193,6 +2259,38 @@
       ro.push(infoRow(name, '<span class="mono">' + esc(String(f.value)) + '</span> <span class="src-badge">' + esc(f.source || 'default') + '</span>'));
     });
     $('cfgReadonly').innerHTML = ro.join('') || '<div class="setting-row"><div class="s-label">无只读字段</div></div>';
+  }
+  async function testConnection(side) {
+    const msgEl = document.querySelector('#cfgForm [data-test-msg="' + side + '"]');
+    const getVal = (n) => {
+      const el = document.querySelector('#cfgForm [data-field="' + side + '_' + n + '"]');
+      return el ? el.value : '';
+    };
+    const host = getVal('host').trim();
+    const port = parseInt(getVal('port'), 10);
+    const user = getVal('user').trim();
+    const password = getVal('password');
+    if (msgEl) { msgEl.textContent = '测试中…'; msgEl.className = 'form-msg'; }
+    try {
+      const r = await api('/api/db/test', { method: 'POST', body: JSON.stringify({ host, port, user, password }) });
+      if (!r.ok) {
+        if (msgEl) { msgEl.textContent = '连接失败：' + (r.error || '未知错误'); msgEl.className = 'form-msg err'; }
+        return;
+      }
+      const picker = document.querySelector('#cfgForm [data-db-picker="' + side + '"]');
+      const dbInput = document.querySelector('#cfgForm [data-field="' + side + '_db"]');
+      const current = dbInput ? dbInput.value : '';
+      if (picker) {
+        picker.innerHTML = '<option value="">选择数据库…</option>' +
+          r.databases.map(d => '<option value="' + esc(d) + '"' + (d === current ? ' selected' : '') + '>' + esc(d) + '</option>').join('');
+      }
+      if (msgEl) {
+        msgEl.textContent = '连接成功，共 ' + r.databases.length + ' 个数据库，请在下方下拉框选择';
+        msgEl.className = 'form-msg ok';
+      }
+    } catch (e) {
+      if (msgEl) { msgEl.textContent = '测试失败：' + e.message; msgEl.className = 'form-msg err'; }
+    }
   }
   async function loadConfig() {
     const notice = $('cfgNotice');
@@ -2215,10 +2313,6 @@
     document.querySelectorAll('#cfgForm [data-field]').forEach(el => {
       const name = el.dataset.field;
       const val = el.value;
-      if (name && name.toLowerCase().indexOf('password') >= 0) {
-        if (val !== '') fields[name] = val;
-        return;
-      }
       if (orig[name] && String(orig[name].value) !== String(val)) fields[name] = val;
     });
     if (!Object.keys(fields).length) {
@@ -2409,10 +2503,108 @@
       setReplicaBusy(false);
     }
   }
-  function compareReplicaTable(name) {
-    const body = name ? { table: name } : {};
-    replicaPost('/api/replica/recompare', body, name ? ('正在比对表 ' + name + '…') : '正在比对从库…', 'compare');
+  let compareJobRunning = false;
+  let comparePollTimer = null;
+  let comparePaused = false;
+  const COMPARE_PHASE_LABELS = {
+    idle: '空闲', running: '比对中', paused: '已暂停', stopping: '停止中',
+    completed: '比对完成', cancelled: '已停止', error: '比对出错'
+  };
+  function renderCompareEntries(entries) {
+    if (!Array.isArray(entries) || !entries.length) {
+      return '<div class="empty-inline">暂无已完成表的比对结果</div>';
+    }
+    return entries.map(e => renderCompareItem(e)).join('');
   }
+  function updateCompareProgress(d) {
+    const wrap = $('compareProgressWrap');
+    if (!wrap) return;
+    wrap.style.display = '';
+    comparePaused = !!d.paused;
+    const phase = d.phase || (d.active ? 'running' : 'idle');
+    const total = Number(d.total) || 0;
+    const done = Number(d.done) || 0;
+    const pct = total > 0 ? Math.min(100, Math.round(done * 100 / total))
+                          : (phase === 'completed' ? 100 : 0);
+    $('compareBar').style.width = pct + '%';
+    $('compareStateLabel').textContent = COMPARE_PHASE_LABELS[phase] || phase;
+    let text = total > 0 ? (done + ' / ' + total + ' 表') : '';
+    if (d.current) text += ' · 当前：' + d.current;
+    $('compareProgressText').textContent = text;
+    const pauseBtn = $('comparePause');
+    if (pauseBtn) {
+      pauseBtn.textContent = comparePaused ? '继续' : '暂停';
+      pauseBtn.disabled = !d.active && phase !== 'paused';
+    }
+    const stopBtn = $('compareStop');
+    if (stopBtn) stopBtn.disabled = !d.active;
+    $('compareEntries').innerHTML = renderCompareEntries(d.entries || []);
+  }
+  async function pollCompareStatus() {
+    try {
+      const r = await requestJson('/api/replica/compare/status', { method: 'GET' });
+      const d = r.data || {};
+      updateCompareProgress(d);
+      if (d.active) {
+        comparePollTimer = setTimeout(pollCompareStatus, 500);
+        return;
+      }
+      compareJobRunning = false;
+      setReplicaBusy(false);
+      if (d.result) {
+        const tables = Array.isArray(d.result.tables) ? d.result.tables : [];
+        if (d.result.ok) {
+          const cancelled = d.phase === 'cancelled' || d.result.cancelled;
+          $('replicaMsg').textContent = cancelled
+            ? ('比对已停止，已完成 ' + tables.length + ' 个表')
+            : ('比对完成，共 ' + tables.length + ' 个表');
+        } else {
+          $('replicaMsg').textContent = '比对失败：' + (d.result.error || d.phase || '');
+        }
+        $('replicaResult').innerHTML = renderCompareResult(d.result);
+      }
+      await loadReplicaTables(false);
+    } catch (e) {
+      compareJobRunning = false;
+      setReplicaBusy(false);
+      if (e.message !== 'unauthorized') $('replicaMsg').textContent = '读取比对进度失败：' + e.message;
+    }
+  }
+  async function startCompare(name) {
+    if (compareJobRunning) return;
+    const body = name ? { table: name } : {};
+    compareJobRunning = true;
+    comparePaused = false;
+    setReplicaBusy(true);
+    $('replicaMsg').textContent = name ? ('正在比对表 ' + name + '…') : '正在比对从库…';
+    $('replicaResult').innerHTML = '';
+    $('compareProgressWrap').style.display = '';
+    $('compareDetails').style.display = 'none';
+    $('compareDetailsToggle').textContent = '查看详情';
+    $('compareEntries').innerHTML = '<div class="empty-inline">准备中…</div>';
+    $('compareBar').style.width = '0%';
+    $('compareStateLabel').textContent = '比对中';
+    $('compareProgressText').textContent = '';
+    try {
+      const r = await requestJson('/api/replica/compare/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      });
+      const d = r.data || {};
+      if (!d.ok) {
+        compareJobRunning = false;
+        setReplicaBusy(false);
+        $('replicaMsg').textContent = '比对失败：' + (d.error || ('HTTP ' + r.status));
+        return;
+      }
+      updateCompareProgress(d);
+      comparePollTimer = setTimeout(pollCompareStatus, 300);
+    } catch (e) {
+      compareJobRunning = false;
+      setReplicaBusy(false);
+      if (e.message !== 'unauthorized') $('replicaMsg').textContent = '启动比对失败：' + e.message;
+    }
+  }
+  function compareReplicaTable(name) { startCompare(name); }
   function resyncTable(name) {
     if (!name) return;
     if (!confirm('确认重新同步表 ' + name + '？\n将从主库读取表结构并覆盖从库数据，从库上的该表会被 DROP 后重建。')) return;
@@ -2423,8 +2615,74 @@
     replicaPost('/api/replica/resync', { all: true, confirm: true }, '正在重新同步全部表…', 'resync');
   }
 
+  let usersData = [];
+  async function loadUsers() {
+    try {
+      const r = await api('/api/users');
+      usersData = r.users || [];
+      renderUsers();
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      const el = $('usersMsg');
+      if (el) el.textContent = '读取代理用户失败：' + e.message;
+    }
+  }
+  function renderUsers() {
+    const box = $('usersList');
+    if (!box) return;
+    if (!usersData.length) {
+      box.innerHTML = '<div class="setting-row"><div class="s-label">暂无代理用户</div></div>';
+      return;
+    }
+    box.innerHTML = usersData.map(u =>
+      '<div class="setting-row" data-user="' + esc(u.username) + '">' +
+        '<div class="s-label"><strong>' + esc(u.username) + '</strong><span>上游账号：' + esc(u.upstream_user || '-') + '</span></div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+          '<select data-user-ddl style="width:auto"><option value="1"' + (u.allow_ddl ? ' selected' : '') + '>允许 DDL</option><option value="0"' + (!u.allow_ddl ? ' selected' : '') + '>禁止 DDL</option></select>' +
+          '<input data-user-pass type="password" placeholder="新密码（留空不改）" style="width:170px" autocomplete="off" />' +
+          '<button class="btn" data-user-save>保存</button>' +
+          '<button class="btn danger" data-user-del>删除</button>' +
+        '</div>' +
+      '</div>').join('');
+  }
+  async function addUser() {
+    const msg = $('usersMsg');
+    const username = $('userNewName').value.trim();
+    const password = $('userNewPass').value;
+    const allow = $('userNewDdl').value === '1';
+    if (!username) { msg.textContent = '请输入用户名'; return; }
+    msg.textContent = '添加中…';
+    try {
+      const r = await api('/api/users', { method: 'POST', body: JSON.stringify({ username, password, allow_ddl: allow }) });
+      msg.textContent = r.message || '已添加';
+      $('userNewName').value = ''; $('userNewPass').value = '';
+      await loadUsers();
+    } catch (e) { msg.textContent = '添加失败：' + e.message; }
+  }
+  async function saveUser(row) {
+    const username = row.dataset.user;
+    const password = row.querySelector('[data-user-pass]').value;
+    const allow = row.querySelector('[data-user-ddl]').value === '1';
+    const msg = $('usersMsg');
+    try {
+      const r = await api('/api/users', { method: 'PUT', body: JSON.stringify({ username, password, allow_ddl: allow }) });
+      msg.textContent = r.message || '已更新';
+      await loadUsers();
+    } catch (e) { msg.textContent = '更新失败：' + e.message; }
+  }
+  async function deleteUser(row) {
+    const username = row.dataset.user;
+    if (!confirm('确认删除代理用户 ' + username + '？')) return;
+    const msg = $('usersMsg');
+    try {
+      const r = await api('/api/users/delete', { method: 'POST', body: JSON.stringify({ username }) });
+      msg.textContent = r.message || '已删除';
+      await loadUsers();
+    } catch (e) { msg.textContent = '删除失败：' + e.message; }
+  }
   function loadSettings() {
     loadConfig();
+    loadUsers();
     loadReplicaTables(true);
   }
 
@@ -2477,6 +2735,36 @@
 
   $('cfgReload').addEventListener('click', loadConfig);
   $('cfgSave').addEventListener('click', saveConfig);
+  $('usersReload').addEventListener('click', loadUsers);
+  $('userAdd').addEventListener('click', addUser);
+  $('comparePause').addEventListener('click', async () => {
+    try {
+      await requestJson('/api/replica/compare/pause', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused: !comparePaused })
+      });
+    } catch (e) { if (e.message !== 'unauthorized') toast('暂停/继续失败'); }
+  });
+  $('compareStop').addEventListener('click', async () => {
+    if (!confirm('确认停止当前比对任务？已完成表的比对结果会保留。')) return;
+    try {
+      await requestJson('/api/replica/compare/stop', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+      });
+    } catch (e) { if (e.message !== 'unauthorized') toast('停止失败'); }
+  });
+  $('compareDetailsToggle').addEventListener('click', () => {
+    const el = $('compareDetails');
+    const show = el.style.display === 'none';
+    el.style.display = show ? '' : 'none';
+    $('compareDetailsToggle').textContent = show ? '收起详情' : '查看详情';
+  });
+  $('usersList').addEventListener('click', (ev) => {
+    const row = ev.target.closest('[data-user]');
+    if (!row) return;
+    if (ev.target.closest('[data-user-save]')) saveUser(row);
+    else if (ev.target.closest('[data-user-del]')) deleteUser(row);
+  });
 
   $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));

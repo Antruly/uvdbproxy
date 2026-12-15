@@ -779,12 +779,12 @@ void ClientSession::handle_handshake_response(const std::string& payload,
     if (ctx_->auth_ready() && ctx_->auth() != nullptr) {
       ProxyUser user;
       if (ctx_->auth()->find_proxy_user(pending_username_, &user) &&
-          !response.empty() &&
           verify_mysql_native_password(user.native_password_hash, scramble_,
                                        response)) {
         allowed = true;
         authenticated_ = true;
         authenticated_user_ = pending_username_;
+        allow_ddl_ = user.allow_ddl;
       }
     }
     if (!allowed) {
@@ -827,7 +827,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.0 only speaks mysql_native_password. A client that asks for another
+  // 0.2.1 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -862,12 +862,12 @@ void ClientSession::handle_handshake_response(const std::string& payload,
     // match a configured account.
     if (ctx_->auth() != nullptr &&
         ctx_->auth()->find_proxy_user(hs.username, &user) &&
-        !hs.auth_response.empty() &&
         verify_mysql_native_password(user.native_password_hash, scramble_,
                                      hs.auth_response)) {
       allowed = true;
       authenticated_ = true;
       authenticated_user_ = hs.username;
+      allow_ddl_ = user.allow_ddl;
     }
   }
 
@@ -936,7 +936,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.0; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.1; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1048,7 +1048,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.0");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.1");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1061,7 +1061,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.0");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.1");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1072,7 +1072,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.0 "
+                "this command is not supported by uvdbproxy 0.2.1 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1107,6 +1107,16 @@ void ClientSession::start_command() {
   queue_.pop_front();
   if (cmd_.multi) cmd_.seq = multi_seq_;
   in_command_ = true;
+  auto current_allow_ddl = [this]() {
+    bool allow = allow_ddl_;
+    if (ctx_->auth() != nullptr) {
+      ProxyUser u;
+      if (ctx_->auth()->find_proxy_user(authenticated_user_, &u)) {
+        allow = u.allow_ddl;
+      }
+    }
+    return allow;
+  };
   cmd_start_ms_ = now_ms();
   primary_result_ = QueryResult();
   write_primary_ = QueryResult();
@@ -1137,12 +1147,22 @@ void ClientSession::start_command() {
       cmd_is_read_ = false;
       start_mysql("USE `" + cmd_.sql + "`");
       return;
-    case QueuedCommand::Kind::kPrepare:
+    case QueuedCommand::Kind::kPrepare: {
       cmd_class_.kind = StatementKind::kPrimaryOnly;
       cmd_class_.first_keyword = "PREPARE";
       cmd_is_read_ = false;
+      const ClassifiedStatement pc = classify_sql(cmd_.sql);
+      if (is_ddl_keyword(pc.first_keyword) && !current_allow_ddl()) {
+        const std::string msg =
+            "DDL is not allowed for proxy user '" + authenticated_user_ + "'";
+        emit_sql_record(cmd_.sql, "error", 0, 0, 0, msg);
+        write_err(cmd_.seq, 1142, "42000", msg);
+        finish_command();
+        return;
+      }
       start_mysql_prepare(cmd_.sql, cmd_.stmt_id, cmd_.num_params);
       return;
+    }
     case QueuedCommand::Kind::kQuery:
       break;
   }
@@ -1153,6 +1173,14 @@ void ClientSession::start_command() {
   binary_result_ = cmd_.binary_result;
 
   const std::string& first_kw = cmd_class_.first_keyword;
+  if (is_ddl_keyword(first_kw) && !current_allow_ddl()) {
+    const std::string msg =
+        "DDL is not allowed for proxy user '" + authenticated_user_ + "'";
+    emit_sql_record(cmd_.sql, "error", 0, 0, 0, msg);
+    write_err(cmd_.seq, 1142, "42000", msg);
+    finish_command();
+    return;
+  }
   const bool tx_start = first_kw == "BEGIN" ||
                         (first_kw == "START" &&
                          cmd_.sql.find("TRANSACTION") != std::string::npos);

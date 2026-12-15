@@ -581,4 +581,50 @@ void DiffLogger::write_line(const std::string& json_line) {
   out_.flush();  // keep a crash from losing the last difference record
 }
 
+bool list_databases(const std::string& host, int port,
+                    const std::string& user, const std::string& password,
+                    std::vector<std::string>* out, std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (host.empty() || user.empty() || port < 1 || port > 65535) {
+    *err = "host、port、user 不能为空且端口必须在 1-65535";
+    return false;
+  }
+  MYSQL* m = mysql_init(nullptr);
+  if (m == nullptr) {
+    *err = "mysql_init failed";
+    return false;
+  }
+  unsigned int timeout = 5;
+  mysql_options(m, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+  mysql_options(m, MYSQL_OPT_READ_TIMEOUT, &timeout);
+  mysql_options(m, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+  mysql_options(m, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+  if (mysql_real_connect(m, host.c_str(), user.c_str(), password.c_str(),
+                         nullptr, static_cast<unsigned int>(port), nullptr,
+                         0) == nullptr) {
+    *err = std::string("连接失败: ") + mysql_error(m);
+    mysql_close(m);
+    return false;
+  }
+  if (mysql_query(m, "SHOW DATABASES") != 0) {
+    *err = std::string("读取数据库列表失败: ") + mysql_error(m);
+    mysql_close(m);
+    return false;
+  }
+  MYSQL_RES* res = mysql_store_result(m);
+  if (res == nullptr) {
+    *err = std::string("读取数据库列表失败: ") + mysql_error(m);
+    mysql_close(m);
+    return false;
+  }
+  MYSQL_ROW row;
+  while ((row = mysql_fetch_row(res)) != nullptr) {
+    if (row[0] != nullptr) out->push_back(row[0]);
+  }
+  mysql_free_result(res);
+  mysql_close(m);
+  return true;
+}
+
 }  // namespace mdp

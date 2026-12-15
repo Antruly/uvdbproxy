@@ -54,10 +54,14 @@ const char kSetupBody[] = R"HTML(<h1>初始化 uvdbproxy</h1>
   <label for="proxyUser">代理用户名</label>
   <input id="proxyUser" name="proxy_username" type="text" required maxlength="64" autocomplete="username">
   <label for="proxyPass">代理密码</label>
-  <input id="proxyPass" name="proxy_password" type="password" required minlength="8" autocomplete="new-password">
-  <div class="hint">至少 8 个字符；只会保存 MySQL 原生密码哈希</div>
+  <input id="proxyPass" name="proxy_password" type="password" required autocomplete="new-password">
+  <div class="hint">不设长度/复杂度规则；只保存 MySQL 原生密码哈希</div>
   <label for="proxyPass2">确认代理密码</label>
-  <input id="proxyPass2" name="proxy_password_confirm" type="password" required minlength="8" autocomplete="new-password">
+  <input id="proxyPass2" name="proxy_password_confirm" type="password" required autocomplete="new-password">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:16px">
+    <input id="allowDdl" type="checkbox" checked style="width:auto">
+    <span>允许该代理用户执行 DDL（CREATE / ALTER / DROP / TRUNCATE / RENAME）</span>
+  </label>
   <button id="submitBtn" type="submit">创建并进入控制台</button>
   <div id="msg" class="alert" role="alert" aria-live="polite"></div>
 </form>
@@ -76,7 +80,8 @@ $('setupForm').addEventListener('submit', async (e) => {
     admin_password_confirm: $('adminPass2').value,
     proxy_username: $('proxyUser').value,
     proxy_password: $('proxyPass').value,
-    proxy_password_confirm: $('proxyPass2').value
+    proxy_password_confirm: $('proxyPass2').value,
+    allow_ddl: $('allowDdl').checked
   };
   if (body.admin_password !== body.admin_password_confirm) { show('两次管理员密码不一致'); return; }
   if (body.proxy_password !== body.proxy_password_confirm) { show('两次代理密码不一致'); return; }

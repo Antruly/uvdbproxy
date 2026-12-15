@@ -1,6 +1,8 @@
 #include "replica_ops.h"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cerrno>
 #include <cstdlib>
 #include <mutex>
@@ -562,6 +564,14 @@ int replica_handle_tables(const Config& cfg, std::string* body) {
 int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
                              const std::string& requested_table,
                              std::string* body) {
+  return replica_handle_recompare_ex(cfg, logger, requested_table, body,
+                                     nullptr);
+}
+
+int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
+                                const std::string& requested_table,
+                                std::string* body,
+                                const ReplicaCompareControl* control) {
   std::lock_guard<std::mutex> lock(g_replica_ops_mu);
   UpstreamConnection primary;
   UpstreamConnection replica;
@@ -599,10 +609,33 @@ int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
     targets = ptables;
   }
 
+  const int total = static_cast<int>(targets.size());
+  if (control && control->on_progress) {
+    control->on_progress("start", 0, total, "", "");
+  }
   std::ostringstream os;
   os << "{\"ok\":true,\"tables\":[";
   bool first = true;
+  int done = 0;
+  bool cancelled = false;
   for (const std::string& table : targets) {
+    if (control && control->cancelled && control->cancelled->load()) {
+      cancelled = true;
+      break;
+    }
+    if (control && control->paused) {
+      while (control->paused->load() &&
+             !(control->cancelled && control->cancelled->load())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (control->cancelled && control->cancelled->load()) {
+        cancelled = true;
+        break;
+      }
+    }
+    if (control && control->on_progress) {
+      control->on_progress("table_start", done, total, table, "");
+    }
     CompareEntry e;
     if (!replica_connected) {
       e.table = table;
@@ -618,10 +651,28 @@ int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
     }
     if (!first) os << ",";
     first = false;
-    os << compare_entry_json(e);
+    const std::string entry = compare_entry_json(e);
+    os << entry;
+    ++done;
+    if (control && control->on_progress) {
+      control->on_progress("table_done", done, total, table, entry);
+    }
   }
   os << "]}";
+  if (cancelled) {
+    std::string out = os.str();
+    out.replace(0, std::string("{\"ok\":true").size(), "{\"ok\":false");
+    out.insert(out.size() - 1, ",\"cancelled\":true");
+    *body = out;
+    if (control && control->on_progress) {
+      control->on_progress("cancelled", done, total, "", "");
+    }
+    return 200;
+  }
   *body = os.str();
+  if (control && control->on_progress) {
+    control->on_progress("done", done, total, "", "");
+  }
   return 200;
 }
 

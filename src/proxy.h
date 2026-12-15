@@ -349,6 +349,7 @@ class ClientSession {
   std::string peer_ip_;
   bool authenticated_ = false;
   std::string authenticated_user_;
+  bool allow_ddl_ = true;
   // 20-byte scramble advertised in the handshake. A fresh one is generated per
   // connection; an auth switch hands out a second one.
   std::string scramble_;

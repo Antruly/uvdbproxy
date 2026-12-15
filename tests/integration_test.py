@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.0.
+"""Integration tests for uvdbproxy 0.2.1.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -413,12 +413,6 @@ def test_console(binary, tmp):
     check("12" in json.loads(body).get("error", ""),
           "short password message names the minimum")
 
-    st, _, body = proxy.setup(proxy_password="short",
-                              proxy_password_confirm="short")
-    check(st == 400, "short proxy password is rejected")
-    check("8" in json.loads(body).get("error", ""),
-          "short proxy password message names the minimum")
-
     st, _, body = proxy.setup(admin_password_confirm="different-long-pass")
     check(st == 400, "mismatched admin confirmation is rejected")
 
@@ -442,6 +436,8 @@ def test_console(binary, tmp):
         check(len(base64.b64decode(
             data["proxy_users"][0]["native_password_hash"])) == 20,
             "proxy hash is 20 bytes (double SHA1)")
+        check(data["proxy_users"][0].get("allow_ddl") is True,
+              "first proxy user allows DDL by default")
 
     st, _, _ = proxy.setup()
     check(st == 409, "second setup returns 409")
@@ -526,7 +522,7 @@ def test_console(binary, tmp):
     st, _, body = proxy.http("PUT", "/api/config",
                              {"fields": {"primary_port": 18791}},
                              cookie=cookie)
-    check(st == 400 and b"\xe4\xb8\x8d\xe8\x83\xbd\xe6\x8c\x87\xe5\x90\x91\xe5\x90\x8c" in body,
+    check(st == 400 and "同一个地址和端口" in json.loads(body).get("error", ""),
           "primary and replica same host+port is rejected")
     st, _, body = proxy.http("PUT", "/api/config",
                              {"fields": {"primary_port": proxy.port}},
@@ -537,18 +533,46 @@ def test_console(binary, tmp):
                              cookie=cookie)
     check(st == 400, "listen_port == web_port is rejected")
 
-    # Upstream passwords are write-only: accepted when set, never echoed.
+    # Upstream passwords are editable and viewable (password field in UI),
+    # but only behind the admin session; PUT response does not echo them.
     st, _, body = proxy.http("PUT", "/api/config",
                              {"fields": {"primary_password": "hunter2"}},
                              cookie=cookie)
     check(st == 200 and json.loads(body).get("ok") is True,
-          "config editor accepts write-only upstream password")
+          "config editor accepts upstream password")
     check(b"hunter2" not in body, "password is not echoed by PUT")
     ini_text = open(ini).read()
     check("PROXY_PRIMARY_PASSWORD=hunter2" in ini_text,
           "upstream password is written to proxy.ini")
     st, _, cfg_body = proxy.http("GET", "/api/config", cookie=cookie)
-    check(b"hunter2" not in cfg_body, "config GET never echoes upstream password")
+    cfg_json = json.loads(cfg_body)
+    check("primary_password" in cfg_json["fields"] and
+          isinstance(cfg_json["fields"]["primary_password"]["value"], str),
+          "config GET exposes primary_password field only to the admin session")
+
+    # Multiple proxy users + per-user DDL permission API.
+    st, _, body = proxy.http("GET", "/api/users", cookie=cookie)
+    users = json.loads(body).get("users", [])
+    check(st == 200 and len(users) == 1 and users[0]["username"] == "app" and
+          users[0]["allow_ddl"] is True, "initial proxy user listed with DDL allowed")
+    st, _, body = proxy.http("POST", "/api/users",
+                             {"username": "reader", "password": "1",
+                              "allow_ddl": False}, cookie=cookie)
+    check(st == 200 and json.loads(body).get("ok") is True,
+          "add second proxy user with simple password")
+    st, _, body = proxy.http("PUT", "/api/users",
+                             {"username": "reader", "password": "",
+                              "allow_ddl": True}, cookie=cookie)
+    check(st == 200, "update proxy user DDL permission")
+    st, _, body = proxy.http("GET", "/api/users", cookie=cookie)
+    reader = [u for u in json.loads(body).get("users", []) if u["username"] == "reader"]
+    check(reader and reader[0]["allow_ddl"] is True, "proxy user DDL permission persisted")
+    st, _, body = proxy.http("POST", "/api/users/delete",
+                             {"username": "reader"}, cookie=cookie)
+    check(st == 200, "delete proxy user")
+    st, _, body = proxy.http("POST", "/api/users/delete",
+                             {"username": "app"}, cookie=cookie)
+    check(st == 400, "cannot delete the last proxy user")
 
     st, headers, _ = proxy.http("POST", "/api/logout", {}, cookie=cookie)
     check(st == 200, "logout succeeds")
@@ -602,6 +626,41 @@ def test_mysql_auth(binary, tmp):
     st, _ = mysql_connect(proxy2.port, "app", "proxypass1")
     check(st == "ok", "proxy still answers after malformed handshakes")
 
+    # A second proxy user with a very simple password and DDL disabled.
+    st, headers, _ = proxy2.login()
+    check(st == 200, "admin login for proxy user management")
+    ck = proxy2.cookie_from(headers)
+    st, _, body = proxy2.http("POST", "/api/users",
+                              {"username": "limited", "password": "1",
+                               "allow_ddl": False}, cookie=ck)
+    check(st == 200, "create limited proxy user via API")
+    st, _ = mysql_connect(proxy2.port, "limited", "1")
+    check(st == "ok", "simple 1-character proxy password is accepted")
+    ok, res = mysql_query(proxy2.port, "limited", "1",
+                          "CREATE TABLE ddl_denied (id INT)")
+    check(not ok and "1142" in str(res),
+          "proxy user without DDL permission gets 1142 on CREATE (%s)" % (res,))
+    ok, res = mysql_query(proxy2.port, "limited", "1",
+                          "ALTER TABLE ddl_denied ADD COLUMN x INT")
+    check(not ok and "1142" in str(res),
+          "proxy user without DDL permission gets 1142 on ALTER (%s)" % (res,))
+
+    # Separate data dir: setup accepts a simple proxy password.
+    simple = Proxy(binary, os.path.join(tmp, "simple_proxy_auth"))
+    check(simple.start(), "simple-password proxy starts")
+    if simple.proc:
+        st, _, body = simple.setup(proxy_password="***",
+                                   proxy_password_confirm="***")
+        check(st == 200 and json.loads(body).get("ok") is True,
+              "setup accepts simple proxy password")
+        simple.stop()
+        simple2 = Proxy(binary, simple.data_dir)
+        check(simple2.start(), "simple-password proxy restarts")
+        if simple2.proc:
+            st, _ = mysql_connect(simple2.port, "app", "***")
+            check(st == "ok", "simple proxy password login works")
+            simple2.stop()
+
     out = proxy2.output()
     check("proxypass1" not in out, "correct proxy password not logged")
     check("wrongpass" not in out, "wrong proxy password not logged")
@@ -637,7 +696,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.0" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.1" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.

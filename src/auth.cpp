@@ -95,12 +95,12 @@ std::string validate_proxy_username(const std::string& name) {
 }
 
 std::string validate_proxy_password(const std::string& password) {
+  // Deliberately no complexity/minimum-length rule: real deployments often
+  // use short simple proxy passwords. Only reject empty/invalid input and
+  // keep a sane upper bound.
   if (password.empty()) return "代理密码不能为空";
   const std::size_t len = utf8_length(password);
   if (len == 0) return "代理密码必须是有效的 UTF-8";
-  if (len < kProxyPasswordMinLength) {
-    return "代理密码至少需要 8 个字符";
-  }
   if (len > 1024) return "代理密码不能超过 1024 个字符";
   return "";
 }
@@ -140,6 +140,94 @@ bool AuthStore::find_proxy_user(const std::string& username,
   return false;
 }
 
+bool AuthStore::add_proxy_user(const std::string& username,
+                               const std::string& password,
+                               const std::string& upstream_user,
+                               bool allow_ddl, std::string* err) {
+  std::string msg = validate_proxy_username(username);
+  if (!msg.empty()) { *err = msg; return false; }
+  msg = validate_proxy_password(password);
+  if (!msg.empty()) { *err = msg; return false; }
+  if (upstream_user.empty()) { *err = "上游用户名不能为空"; return false; }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!initialized_) {
+    *err = "尚未初始化，请先完成 /setup";
+    return false;
+  }
+  for (const ProxyUser& u : proxy_users_) {
+    if (u.username == username) {
+      *err = "代理用户 '" + username + "' 已存在";
+      return false;
+    }
+  }
+  ProxyUser proxy;
+  proxy.username = username;
+  proxy.native_password_hash = mysql_native_password_hash(password);
+  proxy.upstream_user = upstream_user;
+  proxy.allow_ddl = allow_ddl;
+  proxy_users_.push_back(proxy);
+  if (!persist_locked(err)) {
+    proxy_users_.pop_back();
+    return false;
+  }
+  return true;
+}
+
+bool AuthStore::update_proxy_user(const std::string& username,
+                                  const std::string& password, bool allow_ddl,
+                                  std::string* err) {
+  std::string msg;
+  if (!password.empty()) {
+    msg = validate_proxy_password(password);
+    if (!msg.empty()) { *err = msg; return false; }
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  for (ProxyUser& u : proxy_users_) {
+    if (u.username != username) continue;
+    ProxyUser old = u;
+    u.allow_ddl = allow_ddl;
+    if (!password.empty()) {
+      u.native_password_hash = mysql_native_password_hash(password);
+    }
+    if (!persist_locked(err)) {
+      u = old;
+      return false;
+    }
+    return true;
+  }
+  *err = "代理用户 '" + username + "' 不存在";
+  return false;
+}
+
+bool AuthStore::remove_proxy_user(const std::string& username,
+                                  std::string* err) {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (std::size_t i = 0; i < proxy_users_.size(); ++i) {
+    if (proxy_users_[i].username != username) continue;
+    if (proxy_users_.size() <= 1) {
+      *err = "至少需要保留一个代理用户";
+      return false;
+    }
+    ProxyUser removed = proxy_users_[i];
+    proxy_users_.erase(proxy_users_.begin() + static_cast<long>(i));
+    if (!persist_locked(err)) {
+      proxy_users_.insert(proxy_users_.begin() + static_cast<long>(i), removed);
+      return false;
+    }
+    return true;
+  }
+  *err = "代理用户 '" + username + "' 不存在";
+  return false;
+}
+
+bool AuthStore::list_proxy_users(std::vector<ProxyUser>* out) const {
+  if (out == nullptr) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  *out = proxy_users_;
+  return true;
+}
+
 bool AuthStore::verify_admin(const std::string& username,
                              const std::string& password) {
   AdminCredential admin;
@@ -176,7 +264,8 @@ bool AuthStore::create(const std::string& admin_username,
                        const std::string& admin_password,
                        const std::string& proxy_username,
                        const std::string& proxy_password,
-                       const std::string& upstream_user, std::string* err) {
+                       const std::string& upstream_user, std::string* err,
+                       bool allow_ddl) {
   std::string msg = validate_admin_username(admin_username);
   if (!msg.empty()) {
     *err = msg;
@@ -225,6 +314,7 @@ bool AuthStore::create(const std::string& admin_username,
   proxy.username = proxy_username;
   proxy.native_password_hash = mysql_native_password_hash(proxy_password);
   proxy.upstream_user = upstream_user;
+  proxy.allow_ddl = allow_ddl;
 
   if (!ensure_directory(data_dir_, err)) return false;
 
@@ -259,8 +349,10 @@ bool AuthStore::persist_locked(std::string* err) {
     body += "      \"native_password_hash\": " +
             json_quote_local(base64_encode(u.native_password_hash)) + ",\n";
     body += "      \"upstream_user\": " +
-            json_quote_local(u.upstream_user) + "\n";
-    body += "    }";
+            json_quote_local(u.upstream_user) + ",\n";
+    body += "      \"allow_ddl\": ";
+    body += u.allow_ddl ? "true" : "false";
+    body += "\n    }";
     if (i + 1 < proxy_users_.size()) body += ",";
     body += "\n";
   }
@@ -347,6 +439,9 @@ bool AuthStore::load(std::string* err) {
       user.username = u.string_or("username", "");
       const std::string nh = u.string_or("native_password_hash", "");
       user.upstream_user = u.string_or("upstream_user", "");
+      const JsonValue* ddl_v = u.find("allow_ddl");
+      user.allow_ddl =
+          (ddl_v != nullptr && ddl_v->is_bool()) ? ddl_v->boolean : true;
       if (user.username.empty() || nh.empty()) {
         *err = "auth file " + path_ + " has an incomplete proxy user";
         return false;

@@ -424,6 +424,57 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     }
     route_config_put(req, resp);
   });
+  server_->post("/api/db/test", [this](uvcpp::uvcpp_http_request& req,
+                                       uvcpp::uvcpp_http_response& resp,
+                                       uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    if (!origin_rejection(req).empty()) {
+      send_json(resp, 403, "{\"ok\":false,\"error\":\"请求来源校验失败\"}", "");
+      return;
+    }
+    route_db_test(req, resp);
+  });
+  server_->get("/api/users", [this](uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp,
+                                   uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_users_list(req, resp);
+  });
+  server_->post("/api/users", [this](uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp,
+                                    uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    if (!origin_rejection(req).empty()) {
+      send_json(resp, 403, "{\"ok\":false,\"error\":\"\xe8\xaf\xb7\xe6\xb1\x82\xe6\x9d\xa5\xe6\xba\x90\xe6\xa0\xa1\xe9\xaa\x8c\xe5\xa4\xb1\xe8\xb4\xa5\"}", "");
+      return;
+    }
+    route_users_add(req, resp);
+  });
+  server_->put("/api/users", [this](uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp,
+                                    uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    if (!origin_rejection(req).empty()) {
+      send_json(resp, 403, "{\"ok\":false,\"error\":\"\xe8\xaf\xb7\xe6\xb1\x82\xe6\x9d\xa5\xe6\xba\x90\xe6\xa0\xa1\xe9\xaa\x8c\xe5\xa4\xb1\xe8\xb4\xa5\"}", "");
+      return;
+    }
+    route_users_update(req, resp);
+  });
+  server_->post("/api/users/delete", [this](uvcpp::uvcpp_http_request& req,
+                                          uvcpp::uvcpp_http_response& resp,
+                                          uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    if (!origin_rejection(req).empty()) {
+      send_json(resp, 403, "{\"ok\":false,\"error\":\"\xe8\xaf\xb7\xe6\xb1\x82\xe6\x9d\xa5\xe6\xba\x90\xe6\xa0\xa1\xe9\xaa\x8c\xe5\xa4\xb1\xe8\xb4\xa5\"}", "");
+      return;
+    }
+    route_users_delete(req, resp);
+  });
   server_->get("/api/logs", [this](uvcpp::uvcpp_http_request& req,
                                   uvcpp::uvcpp_http_response& resp,
                                   uvcpp::uvcpp_tcp_client*) {
@@ -519,6 +570,35 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     std::string user;
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_replica_tables(req, resp);
+  });
+  server_->post("/api/replica/compare/start", [this, post_guard](
+                                                 uvcpp::uvcpp_http_request& req,
+                                                 uvcpp::uvcpp_http_response& resp,
+                                                 uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_compare_start(req, resp);
+  });
+  server_->get("/api/replica/compare/status", [this](
+                                                uvcpp::uvcpp_http_request& req,
+                                                uvcpp::uvcpp_http_response& resp,
+                                                uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_replica_compare_status(req, resp);
+  });
+  server_->post("/api/replica/compare/pause", [this, post_guard](
+                                                 uvcpp::uvcpp_http_request& req,
+                                                 uvcpp::uvcpp_http_response& resp,
+                                                 uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_compare_pause(req, resp);
+  });
+  server_->post("/api/replica/compare/stop", [this, post_guard](
+                                                uvcpp::uvcpp_http_request& req,
+                                                uvcpp::uvcpp_http_response& resp,
+                                                uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_compare_stop(req, resp);
   });
   server_->post("/api/replica/recompare", [this, post_guard](
                                              uvcpp::uvcpp_http_request& req,
@@ -631,14 +711,24 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.0 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.1 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
 
+  bool allow_ddl = true;
+  if (const JsonValue* ddl_v = body.find("allow_ddl")) {
+    if (!ddl_v->is_bool()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"allow_ddl \xe5\xbf\x85\xe9\xa1\xbb\xe6\x98\xaf\xe5\xb8\x83\xe5\xb0\x94\xe5\x80\xbc\"}", "");
+      return;
+    }
+    allow_ddl = ddl_v->boolean;
+  }
+
   std::string err;
   if (!auth_->create(admin_user, admin_password, proxy_user, proxy_password,
-                     upstream_user, &err)) {
+                     upstream_user, &err, allow_ddl)) {
     // A concurrent setup that lost the race is a conflict, not bad input.
     if (auth_->initialized()) {
       send_json(resp, 409, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
@@ -767,7 +857,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.0 console and any existing
+  // `mirror` is kept as an alias so the 0.2.1 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -862,12 +952,12 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_str("primary_host", cfg.primary.host, lookup("primary"));
   add_int("primary_port", cfg.primary.port, lookup("primary"));
   add_str("primary_user", cfg.primary.user, lookup("primary"));
-  add_str("primary_password", "", "write-only");
+  add_str("primary_password", cfg.primary.password, lookup("primary"));
   add_str("primary_db", cfg.primary.db, lookup("primary"));
   add_str("replica_host", cfg.mirror.host, lookup("replica"));
   add_int("replica_port", cfg.mirror.port, lookup("replica"));
   add_str("replica_user", cfg.mirror.user, lookup("replica"));
-  add_str("replica_password", "", "write-only");
+  add_str("replica_password", cfg.mirror.password, lookup("replica"));
   add_str("replica_db", cfg.mirror.db, lookup("replica"));
   add_str("primary_tls", cfg.primary.tls_mode, lookup("primary"));
   add_str("primary_tls_ca", cfg.primary.tls_ca, lookup("primary"));
@@ -1008,9 +1098,8 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     }
     if (member.first == "primary_password" ||
         member.first == "replica_password") {
-      // Write-only: blank means keep the existing password. Never echo it
-      // back, but allow an authenticated admin to set it from the console.
-      if (value.empty()) continue;
+      // Upstream passwords are visible/editable only behind the admin
+      // session; an empty value explicitly clears the stored password.
       if (value.size() > 4096) {
         send_json(resp, 400,
                   "{\"ok\":false,\"error\":\"密码过长\"}", "");
@@ -1038,7 +1127,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.0 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.1 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "primary_tls" || member.first == "replica_tls") {
@@ -1051,7 +1140,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.0 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.1 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1143,6 +1232,149 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
                 json_quote(path) +
                 ",\"message\":\"配置已写入，重启生效\"}",
             "");
+}
+
+void Dashboard::route_users_list(uvcpp::uvcpp_http_request&,
+                                  uvcpp::uvcpp_http_response& resp) {
+  std::vector<ProxyUser> users;
+  if (auth_ == nullptr || !auth_->list_proxy_users(&users)) {
+    send_json(resp, 500, "{\"ok\":false,\"error\":\"认证存储不可用\"}", "");
+    return;
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"users\":[";
+  for (std::size_t i = 0; i < users.size(); ++i) {
+    if (i) os << ",";
+    os << "{\"username\":" << json_quote(users[i].username)
+       << ",\"upstream_user\":" << json_quote(users[i].upstream_user)
+       << ",\"allow_ddl\":" << (users[i].allow_ddl ? "true" : "false")
+       << "}";
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_users_add(uvcpp::uvcpp_http_request& req,
+                                uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const std::string username = body.string_or("username", "");
+  const std::string password = body.string_or("password", "");
+  bool allow_ddl = true;
+  if (const JsonValue* ddl_v = body.find("allow_ddl")) {
+    if (!ddl_v->is_bool()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"allow_ddl \xe5\xbf\x85\xe9\xa1\xbb\xe6\x98\xaf\xe5\xb8\x83\xe5\xb0\x94\xe5\x80\xbc\"}", "");
+      return;
+    }
+    allow_ddl = ddl_v->boolean;
+  }
+  std::string err;
+  if (auth_ == nullptr ||
+      !auth_->add_proxy_user(username, password, cfg_.primary.user, allow_ddl,
+                             &err)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  send_json(resp, 200,
+            "{\"ok\":true,\"message\":\"代理用户已添加\"}", "");
+}
+
+void Dashboard::route_users_update(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const std::string username = body.string_or("username", "");
+  const std::string password = body.string_or("password", "");
+  bool allow_ddl = true;
+  bool has_allow = false;
+  if (const JsonValue* ddl_v = body.find("allow_ddl")) {
+    if (!ddl_v->is_bool()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"allow_ddl \xe5\xbf\x85\xe9\xa1\xbb\xe6\x98\xaf\xe5\xb8\x83\xe5\xb0\x94\xe5\x80\xbc\"}", "");
+      return;
+    }
+    allow_ddl = ddl_v->boolean;
+    has_allow = true;
+  }
+  if (auth_ == nullptr) {
+    send_json(resp, 500, "{\"ok\":false,\"error\":\"认证存储不可用\"}", "");
+    return;
+  }
+  if (!has_allow) {
+    std::vector<ProxyUser> users;
+    auth_->list_proxy_users(&users);
+    bool found = false;
+    for (const ProxyUser& u : users) {
+      if (u.username == username) { allow_ddl = u.allow_ddl; found = true; break; }
+    }
+    if (!found) {
+      send_json(resp, 404,
+                "{\"ok\":false,\"error\":\"代理用户不存在\"}", "");
+      return;
+    }
+  }
+  std::string err;
+  if (!auth_->update_proxy_user(username, password, allow_ddl, &err)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  send_json(resp, 200,
+            "{\"ok\":true,\"message\":\"代理用户已更新\"}", "");
+}
+
+void Dashboard::route_users_delete(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const std::string username = body.string_or("username", "");
+  std::string err;
+  if (auth_ == nullptr || !auth_->remove_proxy_user(username, &err)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  send_json(resp, 200,
+            "{\"ok\":true,\"message\":\"代理用户已删除\"}", "");
+}
+
+void Dashboard::route_db_test(uvcpp::uvcpp_http_request& req,
+                              uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  const std::string host = body.string_or("host", "");
+  const std::string user = body.string_or("user", "");
+  const std::string password = body.string_or("password", "");
+  int port = 0;
+  if (const JsonValue* pv = body.find("port")) {
+    if (pv->is_number()) {
+      port = static_cast<int>(pv->number);
+    } else if (pv->is_string()) {
+      port = std::atoi(pv->text.c_str());
+    }
+  }
+  if (host.empty() || user.empty() || port < 1 || port > 65535) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"请填写有效的 host、端口和用户\"}", "");
+    return;
+  }
+  std::vector<std::string> databases;
+  std::string err;
+  if (!list_databases(host, port, user, password, &databases, &err)) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"databases\":[";
+  for (std::size_t i = 0; i < databases.size(); ++i) {
+    if (i) os << ",";
+    os << json_quote(databases[i]);
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1532,169 @@ void Dashboard::route_replica_recompare(uvcpp::uvcpp_http_request& req,
   const int status = replica_handle_recompare(ctx_->cfg(), ctx_->logger(),
                                                table, &out);
   send_json(resp, status, out, "");
+}
+
+void Dashboard::route_replica_compare_start(uvcpp::uvcpp_http_request& req,
+                                            uvcpp::uvcpp_http_response& resp) {
+  std::string table;
+  const std::string raw = req.body.to_string();
+  if (!raw.empty()) {
+    JsonValue body;
+    std::string perr;
+    if (!json_parse(raw, &body, &perr) || !body.is_object()) {
+      send_json(resp, 400, "{\"ok\":false,\"error\":\"请求格式无效\"}", "");
+      return;
+    }
+    const JsonValue* t = body.find("table");
+    if (t != nullptr) {
+      if (!t->is_string()) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"table 必须是字符串\"}", "");
+        return;
+      }
+      table = t->text;
+      if (table.empty()) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"table 不能为空\"}", "");
+        return;
+      }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(compare_mu_);
+    if (compare_active_) {
+      send_json(resp, 409,
+                "{\"ok\":false,\"error\":\"已有比对任务在运行，请等待完成或先停止\"}",
+                "");
+      return;
+    }
+    compare_active_ = true;
+    compare_paused_ = false;
+    compare_cancel_ = false;
+    compare_phase_ = "running";
+    compare_current_.clear();
+    compare_total_ = 0;
+    compare_done_ = 0;
+    compare_entries_.clear();
+    compare_final_body_.clear();
+    compare_error_.clear();
+  }
+  std::thread([this, table]() {
+    ReplicaCompareControl ctl;
+    ctl.paused = &compare_paused_;
+    ctl.cancelled = &compare_cancel_;
+    ctl.on_progress = [this](const std::string& phase, int done, int total,
+                             const std::string& cur,
+                             const std::string& entry_json) {
+      std::lock_guard<std::mutex> lock(compare_mu_);
+      if (!cur.empty()) compare_current_ = cur;
+      compare_done_ = done;
+      compare_total_ = total;
+      if (phase == "table_start") compare_phase_ = "running";
+      else if (phase == "table_done") compare_phase_ = "running";
+      if (!entry_json.empty()) compare_entries_.push_back(entry_json);
+    };
+    std::string body;
+    int status = 200;
+    try {
+      status = replica_handle_recompare_ex(ctx_->cfg(), ctx_->logger(), table,
+                                           &body, &ctl);
+    } catch (...) {
+      body = "{\"ok\":false,\"error\":\"compare worker exception\"}";
+      status = 500;
+    }
+    std::lock_guard<std::mutex> lock(compare_mu_);
+    compare_active_ = false;
+    compare_final_body_ = body;
+    if (compare_cancel_.load()) {
+      compare_phase_ = "cancelled";
+    } else if (status == 200) {
+      compare_phase_ = "completed";
+    } else {
+      compare_phase_ = "error";
+      compare_error_ = "HTTP " + std::to_string(status);
+    }
+    compare_current_.clear();
+  }).detach();
+  std::lock_guard<std::mutex> lock(compare_mu_);
+  std::ostringstream os;
+  os << "{\"ok\":true,\"active\":true,\"phase\":\"running\",\"paused\":false"
+     << ",\"total\":0,\"done\":0,\"entries\":[]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_replica_compare_status(uvcpp::uvcpp_http_request&,
+                                             uvcpp::uvcpp_http_response& resp) {
+  std::lock_guard<std::mutex> lock(compare_mu_);
+  std::ostringstream os;
+  os << "{\"ok\":true,\"active\":" << (compare_active_ ? "true" : "false")
+     << ",\"phase\":" << json_quote(compare_phase_)
+     << ",\"paused\":" << (compare_paused_.load() ? "true" : "false")
+     << ",\"total\":" << compare_total_
+     << ",\"done\":" << compare_done_
+     << ",\"current\":" << json_quote(compare_current_)
+     << ",\"entries\":[";
+  for (std::size_t i = 0; i < compare_entries_.size(); ++i) {
+    if (i) os << ",";
+    os << compare_entries_[i];
+  }
+  os << "]";
+  if (!compare_final_body_.empty()) {
+    os << ",\"result\":" << compare_final_body_;
+  } else {
+    os << ",\"result\":null";
+  }
+  if (!compare_error_.empty()) {
+    os << ",\"error\":" << json_quote(compare_error_);
+  }
+  os << "}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_replica_compare_pause(uvcpp::uvcpp_http_request& req,
+                                            uvcpp::uvcpp_http_response& resp) {
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  bool pause = false;
+  bool has = false;
+  if (const JsonValue* pv = body.find("paused")) {
+    if (!pv->is_bool()) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"paused 必须是布尔值\"}", "");
+      return;
+    }
+    pause = pv->boolean;
+    has = true;
+  }
+  std::lock_guard<std::mutex> lock(compare_mu_);
+  if (!compare_active_) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"当前没有运行中的比对任务\"}", "");
+    return;
+  }
+  if (!has) pause = !compare_paused_.load();
+  compare_paused_ = pause;
+  compare_phase_ = pause ? "paused" : "running";
+  std::ostringstream os;
+  os << "{\"ok\":true,\"paused\":" << (pause ? "true" : "false")
+     << ",\"phase\":" << json_quote(compare_phase_) << "}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_replica_compare_stop(uvcpp::uvcpp_http_request&,
+                                           uvcpp::uvcpp_http_response& resp) {
+  std::lock_guard<std::mutex> lock(compare_mu_);
+  if (!compare_active_) {
+    send_json(resp, 200,
+              "{\"ok\":true,\"active\":false,\"message\":\"没有运行中的比对任务\"}",
+              "");
+    return;
+  }
+  compare_cancel_ = true;
+  compare_paused_ = false;
+  compare_phase_ = "stopping";
+  send_json(resp, 200,
+            "{\"ok\":true,\"active\":true,\"phase\":\"stopping\"}", "");
 }
 
 void Dashboard::route_replica_resync(uvcpp::uvcpp_http_request& req,

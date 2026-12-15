@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <string>
 
 #include "config.h"
@@ -19,8 +21,21 @@ bool replica_same_target(const Config& cfg);
 //
 // Return value is the HTTP status to send; *body is a complete JSON document.
 int replica_handle_tables(const Config& cfg, std::string* body);
+struct ReplicaCompareControl {
+  std::atomic<bool>* paused = nullptr;
+  std::atomic<bool>* cancelled = nullptr;
+  // phase: "start" | "table_start" | "table_done" | "done" | "cancelled".
+  // result_json is non-empty for table_done.
+  std::function<void(const std::string& phase, int done, int total,
+                     const std::string& table,
+                     const std::string& result_json)> on_progress;
+};
+
 int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
                              const std::string& table, std::string* body);
+int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
+                                const std::string& table, std::string* body,
+                                const ReplicaCompareControl* control);
 int replica_handle_resync(const Config& cfg, DiffLogger* logger,
                           const std::string& table, bool all,
                           std::string* body);
