@@ -74,7 +74,7 @@ jobs:
             -DCMAKE_INSTALL_RPATH='$ORIGIN/lib'
           cmake --build build -j"$(nproc)"
           readelf -d build/uvdbproxy | grep -F '$ORIGIN/lib'
-          ./build/uvdbproxy --help | head -3
+          LD_LIBRARY_PATH=/opt/uvcpp/lib ./build/uvdbproxy --help | head -3
 
       - name: 打包 Linux zip
         run: |
