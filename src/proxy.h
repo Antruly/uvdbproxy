@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <utility>
 #include <vector>
 #include <memory>
@@ -204,6 +205,15 @@ struct QueuedCommand {
   uint8_t seq = 1;  // first response sequence byte (request seq + 1)
   bool multi = false;       // part of a COM_QUERY batch
   bool multi_more = false;  // another result set follows this one
+  bool binary_result = false;  // COM_STMT_EXECUTE response uses binary rows
+};
+
+struct PreparedStmt {
+  std::string sql;
+  uint16_t num_params = 0;
+  std::vector<uint16_t> last_types;
+  std::vector<std::string> long_data;
+  std::vector<bool> long_set;
 };
 
 // One mirror unit of work. Reads compare full result sets; writes compare
@@ -303,6 +313,7 @@ class ClientSession {
   void send_bytes(const std::string& bytes);
   void write_next();
   void write_frame(uint8_t seq, PacketOut& pkt);
+  void send_prepare_ok(uint8_t seq, uint32_t stmt_id, uint16_t num_params);
   void write_ok(uint8_t seq, const QueryResult& source);
   void write_err(uint8_t seq, uint16_t code, const std::string& state,
                  const std::string& message);
@@ -380,6 +391,9 @@ class ClientSession {
   ClassifiedStatement cmd_class_;
   StatementRoute cmd_route_;
   bool cmd_is_read_ = false;
+  bool binary_result_ = false;
+  std::map<uint32_t, PreparedStmt> prepared_;
+  uint32_t next_stmt_id_ = 1;
   uint64_t token_seq_ = 0;
   uint64_t cmd_start_ms_ = 0;
   uint8_t multi_seq_ = 1;

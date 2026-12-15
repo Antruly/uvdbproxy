@@ -136,6 +136,7 @@ add_executable(uvdbproxy
   src/replica_ops.cpp
   src/on_update.cpp
   src/tx_outbox.cpp
+  src/prepared.cpp
   src/upstream.cpp
   src/state.cpp
   src/proxy.cpp

@@ -16,6 +16,7 @@
 #include "crypto.h"
 #include "fsutil.h"
 #include "on_update.h"
+#include "prepared.h"
 
 namespace mdp {
 namespace {
@@ -934,16 +935,110 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
                 "COM_FIELD_LIST is not supported by uvdbproxy 0.1.0; use "
                 "SHOW COLUMNS FROM ...");
       return;
-    case kComStmtPrepare:
-    case kComStmtExecute:
-    case kComStmtSendLongData:
-    case kComStmtClose:
-    case kComStmtReset:
+    case kComStmtPrepare: {
+      uint16_t params = 0;
+      if (!count_prepared_params(payload, &params)) {
+        write_err(answer_seq, 1064, "42000", "malformed prepared statement");
+        return;
+      }
+      PreparedStmt st;
+      st.sql = payload;
+      st.num_params = params;
+      st.long_data.resize(params);
+      st.long_set.assign(params, false);
+      const uint32_t id = next_stmt_id_++;
+      prepared_[id] = st;
+      send_prepare_ok(answer_seq, id, params);
+      return;
+    }
+    case kComStmtExecute: {
+      if (payload.size() < 4) {
+        write_err(answer_seq, 1210, "HY000", "malformed COM_STMT_EXECUTE");
+        return;
+      }
+      const uint32_t id = static_cast<uint32_t>(
+          static_cast<unsigned char>(payload[0])) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[1])) << 8) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[2])) << 16) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[3])) << 24);
+      auto it = prepared_.find(id);
+      if (it == prepared_.end()) {
+        write_err(answer_seq, 1243, "HY000",
+                  "Unknown prepared statement handler given to mysqld_stmt_execute");
+        return;
+      }
+      std::string rewritten, perr;
+      if (!build_prepared_execute_sql(it->second.sql, payload,
+                                      it->second.num_params,
+                                      &it->second.last_types,
+                                      &it->second.long_data,
+                                      &it->second.long_set, &rewritten, &perr)) {
+        ctx_->stats().unsupported++;
+        write_err(answer_seq, 1210, "HY000",
+                  "Incorrect arguments to EXECUTE: " + perr);
+        return;
+      }
+      for (std::size_t i = 0; i < it->second.long_set.size(); ++i) {
+        it->second.long_data[i].clear();
+        it->second.long_set[i] = false;
+      }
+      QueuedCommand q;
+      q.kind = QueuedCommand::Kind::kQuery;
+      q.sql = rewritten;
+      q.seq = answer_seq;
+      q.binary_result = true;
+      enqueue(q);
+      return;
+    }
+    case kComStmtSendLongData: {
+      if (payload.size() < 6) return;  // protocol says no response
+      const uint32_t id = static_cast<uint32_t>(
+          static_cast<unsigned char>(payload[0])) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[1])) << 8) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[2])) << 16) |
+          (static_cast<uint32_t>(static_cast<unsigned char>(payload[3])) << 24);
+      const uint16_t param = static_cast<uint16_t>(
+          static_cast<unsigned char>(payload[4]) |
+          (static_cast<uint16_t>(static_cast<unsigned char>(payload[5])) << 8));
+      auto it = prepared_.find(id);
+      if (it == prepared_.end() || param >= it->second.num_params) return;
+      it->second.long_data[param].append(payload.data() + 6, payload.size() - 6);
+      it->second.long_set[param] = true;
+      return;
+    }
+    case kComStmtClose: {
+      if (payload.size() >= 4) {
+        const uint32_t id = static_cast<uint32_t>(
+            static_cast<unsigned char>(payload[0])) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[1])) << 8) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[2])) << 16) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[3])) << 24);
+        prepared_.erase(id);
+      }
+      return;
+    }
+    case kComStmtReset: {
+      if (payload.size() >= 4) {
+        const uint32_t id = static_cast<uint32_t>(
+            static_cast<unsigned char>(payload[0])) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[1])) << 8) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[2])) << 16) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(payload[3])) << 24);
+        auto it = prepared_.find(id);
+        if (it != prepared_.end()) {
+          for (std::size_t i = 0; i < it->second.long_data.size(); ++i) {
+            it->second.long_data[i].clear();
+            it->second.long_set[i] = false;
+          }
+        }
+      }
+      write_ok(answer_seq, QueryResult());
+      return;
+    }
     case kComStmtFetch:
       ctx_->stats().unsupported++;
-      write_err(answer_seq, 1295, "HY000",
-                "prepared statements (binary protocol) are not supported by "
-                "uvdbproxy 0.1.0; use text-protocol COM_QUERY");
+      write_err(answer_seq, 1235, "42000",
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.1.0");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1039,6 +1134,7 @@ void ClientSession::start_command() {
   cmd_class_ = classify_sql(cmd_.sql);
   cmd_route_ = route_statement(cmd_.sql, current_db_, ctx_->cfg().target_db);
   cmd_is_read_ = cmd_class_.kind == StatementKind::kRead;
+  binary_result_ = cmd_.binary_result;
 
   const std::string& first_kw = cmd_class_.first_keyword;
   const bool tx_start = first_kw == "BEGIN" ||
@@ -2085,6 +2181,35 @@ void ClientSession::write_next() {
   }
 }
 
+void ClientSession::send_prepare_ok(uint8_t seq, uint32_t stmt_id,
+                                    uint16_t num_params) {
+  std::string out;
+  uint8_t s = seq;
+  PacketOut pkt;
+  pkt.u8(0x00);
+  pkt.u32le(stmt_id);
+  pkt.u16le(0);  // num_columns: emulated execute sends metadata with rows
+  pkt.u16le(num_params);
+  pkt.u8(0);
+  pkt.u16le(0);
+  frame_packet(s++, pkt, &out, nullptr);
+  if (num_params > 0) {
+    for (uint16_t i = 0; i < num_params; ++i) {
+      ColumnDef c;
+      c.name = "?";
+      c.org_name = "?";
+      c.type = 253;  // VAR_STRING; clients bind by their own types
+      c.charset = 63;  // binary
+      c.length = 0;
+      build_column_def(&pkt, c);
+      frame_packet(s++, pkt, &out, nullptr);
+    }
+    build_eof(&pkt, 0, kServerStatusAutocommit);
+    frame_packet(s++, pkt, &out, nullptr);
+  }
+  send_bytes(out);
+}
+
 void ClientSession::write_frame(uint8_t seq, PacketOut& pkt) {
   std::string framed;
   if (!frame_packet(seq, pkt, &framed, nullptr)) {
@@ -2105,7 +2230,10 @@ void ClientSession::send_result(uint8_t seq, const QueryResult& r) {
     adjusted.status_flags |= kServerStatusMoreResultsExists;
   }
   std::string framed;
-  if (!append_query_response(adjusted, seq, &framed)) {
+  const bool ok = binary_result_ && !adjusted.columns.empty()
+                      ? append_binary_query_response(adjusted, seq, &framed)
+                      : append_query_response(adjusted, seq, &framed);
+  if (!ok) {
     write_err(seq, 1153, "08S01",
               "response exceeds the 16 MiB single-packet limit");
     return;

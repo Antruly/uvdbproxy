@@ -1,5 +1,7 @@
 #include "mysql_proto.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace mdp {
@@ -414,6 +416,236 @@ bool append_query_response(const QueryResult& r, uint8_t first_seq,
   if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
   for (const Row& row : r.rows) {
     build_row(&pkt, row);
+    if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
+  }
+  build_eof(&pkt, 0, r.status_flags);
+  if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
+  out->append(scratch);
+  return true;
+}
+
+
+namespace {
+
+enum : uint8_t {
+  kBinstmtDecimal = 0,
+  kBinstmtTiny = 1,
+  kBinstmtShort = 2,
+  kBinstmtLong = 3,
+  kBinstmtFloat = 4,
+  kBinstmtDouble = 5,
+  kBinstmtNull = 6,
+  kBinstmtTimestamp = 7,
+  kBinstmtLonglong = 8,
+  kBinstmtInt24 = 9,
+  kBinstmtDate = 10,
+  kBinstmtTime = 11,
+  kBinstmtDatetime = 12,
+  kBinstmtYear = 13,
+  kBinstmtNewdate = 14,
+  kBinstmtVarchar = 15,
+  kBinstmtBit = 16,
+  kBinstmtNewdecimal = 246,
+  kBinstmtEnum = 247,
+  kBinstmtSet = 248,
+  kBinstmtTinyBlob = 249,
+  kBinstmtMediumBlob = 250,
+  kBinstmtLongBlob = 251,
+  kBinstmtBlob = 252,
+  kBinstmtVarString = 253,
+  kBinstmtString = 254,
+  kBinstmtGeometry = 255,
+};
+
+void bin_u(PacketOut* out, uint64_t v, int bytes) {
+  for (int i = 0; i < bytes; ++i) {
+    out->u8(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+  }
+}
+
+int parse_int_text(const std::string& s, bool unsigned_flag,
+                   uint64_t* u, int64_t* si) {
+  if (unsigned_flag) {
+    char* end = nullptr;
+    *u = std::strtoull(s.c_str(), &end, 10);
+    return end != s.c_str() ? 0 : -1;
+  }
+  char* end = nullptr;
+  *si = std::strtoll(s.c_str(), &end, 10);
+  *u = static_cast<uint64_t>(*si);
+  return end != s.c_str() ? 0 : -1;
+}
+
+void build_binary_row(PacketOut* out, const Row& row,
+                      const std::vector<ColumnDef>& cols) {
+  out->clear();
+  out->u8(0x00);
+  const std::size_t n = cols.size();
+  const std::size_t bitmap_bytes = (n + 7 + 2) / 8;
+  std::string bitmap(bitmap_bytes, '\0');
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i >= row.cells.size() || row.cells[i].is_null) {
+      const std::size_t bit = i + 2;
+      bitmap[bit / 8] = static_cast<char>(
+          static_cast<unsigned char>(bitmap[bit / 8]) | (1u << (bit % 8)));
+    }
+  }
+  out->bytes(bitmap.data(), bitmap.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i >= row.cells.size() || row.cells[i].is_null) continue;
+    const std::string& v = row.cells[i].value;
+    const ColumnDef& c = cols[i];
+    const bool uns = (c.flags & 0x20) != 0;
+    switch (c.type) {
+      case kBinstmtTiny: {
+        uint64_t u = 0; int64_t si = 0;
+        parse_int_text(v, uns, &u, &si);
+        bin_u(out, u, 1);
+        break;
+      }
+      case kBinstmtShort:
+      case kBinstmtYear: {
+        uint64_t u = 0; int64_t si = 0;
+        parse_int_text(v, uns, &u, &si);
+        bin_u(out, u, 2);
+        break;
+      }
+      case kBinstmtLong:
+      case kBinstmtInt24: {
+        uint64_t u = 0; int64_t si = 0;
+        parse_int_text(v, uns, &u, &si);
+        bin_u(out, u, 4);
+        break;
+      }
+      case kBinstmtLonglong: {
+        uint64_t u = 0; int64_t si = 0;
+        parse_int_text(v, uns, &u, &si);
+        bin_u(out, u, 8);
+        break;
+      }
+      case kBinstmtFloat: {
+        const float f = std::strtof(v.c_str(), nullptr);
+        unsigned char b[4];
+        std::memcpy(b, &f, 4);
+        out->bytes(b, 4);
+        break;
+      }
+      case kBinstmtDouble: {
+        const double d = std::strtod(v.c_str(), nullptr);
+        unsigned char b[8];
+        std::memcpy(b, &d, 8);
+        out->bytes(b, 8);
+        break;
+      }
+      case kBinstmtDate:
+      case kBinstmtNewdate: {
+        int y = 0, m = 0, d = 0;
+        if (std::sscanf(v.c_str(), "%d-%d-%d", &y, &m, &d) == 3 &&
+            (y || m || d)) {
+          out->u8(4);
+          out->u16le(static_cast<uint16_t>(y));
+          out->u8(static_cast<uint8_t>(m));
+          out->u8(static_cast<uint8_t>(d));
+        } else {
+          out->u8(0);
+        }
+        break;
+      }
+      case kBinstmtDatetime:
+      case kBinstmtTimestamp: {
+        int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0, us = 0;
+        const int n = std::sscanf(v.c_str(), "%d-%d-%d %d:%d:%d.%d",
+                                 &y, &mo, &d, &h, &mi, &s, &us);
+        if (n < 3 || (y == 0 && mo == 0 && d == 0)) {
+          out->u8(0);
+        } else if (us != 0) {
+          out->u8(11);
+          out->u16le(static_cast<uint16_t>(y));
+          out->u8(static_cast<uint8_t>(mo));
+          out->u8(static_cast<uint8_t>(d));
+          out->u8(static_cast<uint8_t>(h));
+          out->u8(static_cast<uint8_t>(mi));
+          out->u8(static_cast<uint8_t>(s));
+          out->u32le(static_cast<uint32_t>(us));
+        } else if (h || mi || s) {
+          out->u8(7);
+          out->u16le(static_cast<uint16_t>(y));
+          out->u8(static_cast<uint8_t>(mo));
+          out->u8(static_cast<uint8_t>(d));
+          out->u8(static_cast<uint8_t>(h));
+          out->u8(static_cast<uint8_t>(mi));
+          out->u8(static_cast<uint8_t>(s));
+        } else {
+          out->u8(4);
+          out->u16le(static_cast<uint16_t>(y));
+          out->u8(static_cast<uint8_t>(mo));
+          out->u8(static_cast<uint8_t>(d));
+        }
+        break;
+      }
+      case kBinstmtTime: {
+        int neg = 0, h = 0, mi = 0, s = 0, us = 0;
+        const char* p = v.c_str();
+        if (*p == '-') { neg = 1; ++p; }
+        std::sscanf(p, "%d:%d:%d.%d", &h, &mi, &s, &us);
+        const uint32_t days = static_cast<uint32_t>(h / 24);
+        const uint8_t hour = static_cast<uint8_t>(h % 24);
+        if (us != 0) {
+          out->u8(12);
+          out->u8(static_cast<uint8_t>(neg));
+          out->u32le(days);
+          out->u8(hour);
+          out->u8(static_cast<uint8_t>(mi));
+          out->u8(static_cast<uint8_t>(s));
+          out->u32le(static_cast<uint32_t>(us));
+        } else {
+          out->u8(8);
+          out->u8(static_cast<uint8_t>(neg));
+          out->u32le(days);
+          out->u8(hour);
+          out->u8(static_cast<uint8_t>(mi));
+          out->u8(static_cast<uint8_t>(s));
+        }
+        break;
+      }
+      default: {
+        // Strings/decimal/blob/json: binary protocol uses a length-encoded
+        // string. This is also a safe fallback for unhandled types.
+        out->lenenc_str(v);
+        break;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool append_binary_query_response(const QueryResult& r, uint8_t first_seq,
+                                  std::string* out) {
+  PacketOut pkt;
+  if (!r.ok) {
+    build_err(&pkt, r.error_code, r.sqlstate, r.error_message);
+    frame_packet(first_seq, pkt, out, nullptr);
+    return true;
+  }
+  if (r.columns.empty()) {
+    build_ok(&pkt, r.affected_rows, r.last_insert_id, r.status_flags);
+    frame_packet(first_seq, pkt, out, nullptr);
+    return true;
+  }
+  std::string scratch;
+  uint8_t seq = first_seq;
+  pkt.clear();
+  pkt.lenenc_int(r.columns.size());
+  if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
+  for (const ColumnDef& c : r.columns) {
+    build_column_def(&pkt, c);
+    if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
+  }
+  build_eof(&pkt, 0, r.status_flags);
+  if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
+  for (const Row& row : r.rows) {
+    build_binary_row(&pkt, row, r.columns);
     if (!frame_packet(seq++, pkt, &scratch, nullptr)) return false;
   }
   build_eof(&pkt, 0, r.status_flags);

@@ -262,5 +262,8 @@ void build_row(PacketOut* out, const Row& row);
 // in that case `out` is left untouched so the caller can send an ERR instead.
 bool append_query_response(const QueryResult& r, uint8_t first_seq,
                            std::string* out);
+// Binary-protocol result for COM_STMT_EXECUTE (column defs + binary rows).
+bool append_binary_query_response(const QueryResult& r, uint8_t first_seq,
+                                  std::string* out);
 
 }  // namespace mdp

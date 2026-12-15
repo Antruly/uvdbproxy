@@ -273,6 +273,19 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
   std::ostringstream mode_key;
   mode_key << prefix << "_SQL_MODE";
   b->session_sql_mode = env_or_sourced(mode_key.str().c_str(), "").value;
+  std::ostringstream tls_key;
+  tls_key << prefix << "_TLS";
+  const std::string tls = lower(env_or_sourced(tls_key.str().c_str(), "disabled").value);
+  if (tls == "required" || tls == "1" || tls == "true" || tls == "on") {
+    b->tls_required = true;
+  } else if (tls == "disabled" || tls == "0" || tls == "false" ||
+             tls == "off" || tls.empty()) {
+    b->tls_required = false;
+  } else {
+    *err = "invalid value for " + tls_key.str() +
+           ": expected disabled or required";
+    return false;
+  }
 
   if (b->host.empty()) {
     *err = host_key.str() + " must not be empty";

@@ -11,7 +11,8 @@
 namespace mdp {
 namespace {
 
-void apply_connection_options(MYSQL* m, const Config& cfg) {
+void apply_connection_options(MYSQL* m, const Config& cfg,
+                              const BackendConfig& b) {
   unsigned int ct = static_cast<unsigned int>(cfg.connect_timeout_sec);
   unsigned int rt = static_cast<unsigned int>(
       (cfg.read_background_ms + 999) / 1000 > 0
@@ -23,7 +24,8 @@ void apply_connection_options(MYSQL* m, const Config& cfg) {
   mysql_options(m, MYSQL_OPT_WRITE_TIMEOUT, &wt);
   mysql_options(m, MYSQL_SET_CHARSET_NAME, "utf8mb4");
 #if defined(MYSQL_OPT_SSL_MODE)
-  unsigned int ssl_mode = SSL_MODE_DISABLED;
+  unsigned int ssl_mode =
+      b.tls_required ? SSL_MODE_REQUIRED : SSL_MODE_DISABLED;
   mysql_options(m, MYSQL_OPT_SSL_MODE, &ssl_mode);
 #endif
 }
@@ -35,7 +37,7 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
     *err = "mysql_init failed (out of memory?)";
     return nullptr;
   }
-  apply_connection_options(m, cfg);
+  apply_connection_options(m, cfg, b);
   const char* db = b.db.empty() ? nullptr : b.db.c_str();
   const unsigned long client_flags =
       multi_statements ? CLIENT_MULTI_STATEMENTS : 0;

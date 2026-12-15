@@ -24,6 +24,9 @@ port = 3306
 user = root
 password = change-me
 db = appdb
+# Optional: disabled (default) or required. "required" encrypts the
+# connection but does not verify the server certificate in 0.1.0.
+# tls = disabled
 
 [mirror]
 engine = mysql
@@ -32,3 +35,4 @@ port = 3307
 user = root
 password = change-me
 db = appdb
+# tls = disabled

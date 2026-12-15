@@ -370,7 +370,7 @@ bool is_schema_identifier(const SqlToken& t) {
 bool is_table_context(const std::string& keyword) {
   static const char* const kContext[] = {
       "FROM",   "JOIN",    "UPDATE", "INTO",   "TABLE",  "TABLES",
-      "DESC",   "DESCRIBE", "ON",     "RENAME", "TRUNCATE", "ALTER"};
+      "DESC",   "DESCRIBE", "RENAME", "TRUNCATE", "ALTER"};
   return keyword_in(keyword, kContext,
                     sizeof(kContext) / sizeof(kContext[0]));
 }

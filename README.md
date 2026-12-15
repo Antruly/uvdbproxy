@@ -114,7 +114,8 @@ MySQL 代理：127.0.0.1:3307
 - 首次启动必须设置管理员账号密码。
 - MySQL 客户端连接代理必须使用代理访问账号，不能接受任意用户名/密码。
 - 默认仅回环监听。
-- 上游 MySQL TLS 尚未实现（后续 0.1.x）；当前上游连接沿用基线配置，远程部署需自行加网络隔离。
+- 上游连接可选 TLS：`PROXY_PRIMARY_TLS=required` / `PROXY_MIRROR_TLS=required`（默认 `disabled`）。
+  当前只做传输加密（`SSL_MODE_REQUIRED`），不校验证书链；证书校验（CA/主机名）仍待后续。
 - 凭据只保存在服务端 `0600` 文件中，日志和控制台不回显明文。
 - 详细边界见 [`SECURITY.md`](SECURITY.md)。
 
@@ -125,9 +126,14 @@ MySQL 代理：127.0.0.1:3307
   `<data_dir>/sql-timing.sqlite3`（有界内存队列 + 后台线程批量事务写入，队列满时丢弃最旧记录并计数）。
 - 控制台提供「概览」「代理控制」「数据列表」「数据分析」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`。
 - 0.1.0 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
-- 从库同步支路目前沿用基线的同步转发实现；独立 worker/有界队列在后续实现。
-- 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；持久化 outbox 在后续版本实现。
-- 显式事务（`START TRANSACTION`/`COMMIT`/`ROLLBACK`）会按顺序镜像到从库，事务内读只走主库；`SAVEPOINT`/`ROLLBACK TO` 与 `SET autocommit=0` 暂不支持。
+- 事务写入先进入内存缓冲；COMMIT/DDL 提交前写入持久化 outbox（`tx-outbox.sqlite3`，0600/WAL），
+  主库成功后标记 committed 并按顺序重放到从库；启动时自动恢复 committed 记录。
+- 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
+- 显式事务、`SAVEPOINT`/`ROLLBACK TO`、`SET autocommit=0` 均已支持（代理内存缓冲，COMMIT 时按顺序重放；事务内读只走主库）。
+- 预处理语句（COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA）提供兼容模式支持：
+  代理把参数代入 SQL 走主库，并以二进制结果协议返回；PREPARE 阶段暂不返回结果集列元数据（部分客户端可能要求）。
+- 已弃用/拒绝/与代理无关的命令（COM_FIELD_LIST、COM_PROCESS_INFO/KILL、COM_REFRESH、
+  COM_CREATE_DB/DROP_DB、COM_DEBUG、COM_SHUTDOWN、COM_SLEEP、COM_CONNECT/TIME/DELAYED_INSERT 等）统一返回 ERR。
 - 失败恢复：`POST /api/replica/recompare` 重新比对表、`POST /api/replica/resync` 从主库重建从库表（只写从库，需 `confirm=true`，主库只读），完成后 `POST /api/resume` 恢复镜像。
 
 ## 开发
