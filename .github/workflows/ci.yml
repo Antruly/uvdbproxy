@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config libuv1-dev \
-            libmariadb-dev libsqlite3-dev libssl-dev
+            libmysqlclient-dev libsqlite3-dev libssl-dev
 
       - name: 构建并安装 libuvcpp
         run: |
