@@ -78,7 +78,7 @@ DROP TABLE on Wodenbase -> 主库写入成功并锁定 -> resync -> 两边一致
 不一致锁定 / 重比对 / 重同步 / 缺表恢复: 24 checks, 0 failures
 数据类型 / JSON / ENUM / BLOB / UPSERT / DDL 演进 / 300 行 / resync all: 33 checks, 0 failures
 Wodenbase 停机重启恢复: 17 checks, 0 failures
-合计: 93 checks, 0 failures
+合计: 93 checks, 0 failures（基础/扩展矩阵）；加上 ON UPDATE 11 项与大数据/并发 17 项，共 121 checks, 0 failures
 ```
 
 注意：Wodenbase 的 `CHECKSUM TABLE` 与 MySQL 不同；当前比较逻辑已改为逐行值比较，
@@ -153,8 +153,8 @@ ON UPDATE 时间同步测试: 11 checks, 0 failures（修复后）
 
 ## 已知边界
 
-- Wodenbase 目前只验证 MySQL 协议/常规 SQL 子集；MySQL 特有 DDL、触发器、存储过程、
-  特殊数据类型/字符集没有逐项做矩阵测试。
+- Wodenbase 目前验证了常规 SQL、JSON/ENUM/SET/BLOB、外键、基础触发器和存储过程调用；
+  复杂 DDL/触发器组合、特殊字符集、存储过程内部写入等仍未做完整矩阵测试。
 - `recompare`/`resync` 的逐行比较会把整表读入内存；大表需要后续改成流式/分批哈希。
 - Wodenbase 以 debug 构建（1.3GB）启动测试，性能不是本轮评估目标。
 - 其他 MySQL 协议兼容库（MariaDB 等）未在本轮测试。
