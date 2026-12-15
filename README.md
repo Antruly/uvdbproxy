@@ -109,6 +109,14 @@ MySQL 代理：127.0.0.1:3307
 
 只有显式配置 `--listen-host 0.0.0.0 --allow-remote`（或 `UVDBPROXY_ALLOW_REMOTE=1`）才会监听所有地址；否则拒绝启动。
 
+## 控制台设置分组与刷新方式
+
+- 「设置」页的配置编辑按 **通用设置 / 主库设置（MySQL 8，权威）/ 从库设置（同步测试与对比）**
+  分组显示，字段带来源标签（default / cli / env / file），降低把主从参数写反的概率；
+- 0.1.0 的运行模式下拉只提供 `mirror_test`，读写分离/容灾尚未实现的模式不再在界面中提供；
+- 前端当前使用 **5 秒 HTTP 轮询**（`/api/status` + `/api/logs`）刷新状态与日志，**尚未使用 WebSocket**；
+  `libuvcpp` 的 HTTP server 具备 WebSocket 升级能力，后续可改为服务端推送。
+
 ## 从库异常后的恢复流程
 
 主库正常、从库报错被锁定（`failed=true`）或对比被暂停（`mirror_enabled=false`）时，
