@@ -22,6 +22,7 @@
   （逐行值比较，兼容 MySQL 与 Wodenbase 不同 checksum 实现）
   （只读主库、只写从库、需确认；主从同 host:port+db 时拒绝）
 - 显式事务按顺序镜像到从库（BEGIN/writes/COMMIT/ROLLBACK）；事务内读只走主库
+- 单表带 WHERE 的 UPDATE：主库 ON UPDATE 时间回读后显式写入从库 SQL（MariaDB/Wodenbase 不会生成不同时间）
 - 修复：从库写连接在语句后保持复用，事务 ROLLBACK 能同时回滚从库；从库读连接不再借用写连接
 
 尚未实现，计划在 0.1.x 后续完成：

@@ -167,6 +167,9 @@ class WorkItem {
   QueryResult result;
   bool connect_failed = false;
   std::string connect_error;
+  // Optional post-primary rewrite for ON UPDATE CURRENT_TIMESTAMP columns.
+  bool rewrite_on_update = false;
+  std::string mirror_sql;
 
   // Session dispatch.
   ClientSession* session = nullptr;
@@ -357,6 +360,8 @@ class ClientSession {
   uint64_t primary_read_ms_ = 0;
   QueryResult write_primary_;
   uint64_t write_primary_ms_ = 0;
+  // Set when the primary worker produced an ON UPDATE-rewritten mirror SQL.
+  std::string pending_mirror_sql_;
 
   std::shared_ptr<MirrorJob> read_job_;
   std::shared_ptr<MirrorJob> write_job_;

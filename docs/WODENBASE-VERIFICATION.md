@@ -84,6 +84,73 @@ Wodenbase 停机重启恢复: 17 checks, 0 failures
 注意：Wodenbase 的 `CHECKSUM TABLE` 与 MySQL 不同；当前比较逻辑已改为逐行值比较，
 checksum 仅作为参考字段。`CHECKSUM` 字段不相同不代表数据不一致。
 
+
+## ON UPDATE 时间同步（2026-12-16 补充）
+
+测试表：
+
+```sql
+CREATE TABLE wb_on (
+  id INT PRIMARY KEY,
+  v VARCHAR(32),
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  created_at DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
+  updated_dt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+CREATE TABLE wb_on6 (
+  id INT PRIMARY KEY,
+  v VARCHAR(16),
+  ts TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+);
+```
+
+发现：代理未处理 ON UPDATE 时，MySQL 与 Wodenbase 各自执行 `ON UPDATE CURRENT_TIMESTAMP`，
+`TIMESTAMP(6)` 会产生约 40ms 的差异（例如 MySQL `...36.657499`，Wodenbase `...36.698045`），
+随后读取对比触发 `read_diff` 并锁定从库。
+
+修复：在 MySQL 主库 UPDATE 成功后，代理读取主库 ON UPDATE 列的实际值，并把显式赋值追加到
+发给 Wodenbase 的 UPDATE SQL；显式在 SET 中赋值的列不会被覆盖。修复后实测：
+
+```text
+before fix: ts6 MySQL=2026-12-16 03:20:36.657499
+            ts6 Wodenbase=2026-12-16 03:20:36.698045  -> 不一致并被锁定
+
+after fix:  updated_at/updated_dt: MySQL=2026-12-16 03:23:28
+                                 Wodenbase=2026-12-16 03:23:28
+            ts6 TIMESTAMP(6):     MySQL=2026-12-16 03:24:03.637830
+                                 Wodenbase=2026-12-16 03:24:03.637830
+            显式更新时间:        MySQL/Wodenbase 都是 2020-01-01 00:00:00
+```
+
+当前实现只改写**带 WHERE 的单表 UPDATE**；`ON UPDATE` 列如果在 SET 中已显式赋值则不覆盖。
+`UPDATE` 无 WHERE、带 ORDER BY/LIMIT、别名/多表 UPDATE 仍未改写。另一个独立观察：
+INSERT 的 `DEFAULT CURRENT_TIMESTAMP` 如果跨秒执行，两边仍可能相差 1 秒（本次实测 insert 时
+看到 `updated_at` 26 vs 27）；这不属于 ON UPDATE 改写路径，后续需要在写入后统一回填或采用
+其他机制。
+
+## 其他未覆盖项实测结果
+
+- **外键**：Wodenbase 与 MySQL 都拒绝违反外键的 INSERT 和删除被引用父行，行为一致；通过代理的
+  `CREATE TABLE ... FOREIGN KEY`、插入、删除均正常。
+- **触发器**：`CREATE TRIGGER ... AFTER INSERT` 能同步到 Wodenbase，插入源表时两边 audit 表
+  结果一致。
+- **存储过程**：`CREATE PROCEDURE` / `CALL` 走主库（primary-only），主库返回 42；不从库执行，
+  行为符合当前路由设计。
+- **SAVEPOINT / ROLLBACK TO**：主库正确回到 savepoint，Wodenbase 未回滚（当前未镜像 savepoint），
+  读取对比会锁定从库；属于已知不支持项。
+- **SET autocommit=0**：主库 ROLLBACK 后 Wodenbase 保留已镜像行，会触发差异锁定；属于已知不支持项。
+- **大数据**：单条 INSERT 2000 行（0.12s）、100KB/500KB LONGTEXT、2160 行表 resync（0.21s）
+  两边一致；8 个并发客户端 × 20 次 INSERT（160 次）全部成功，最终 2160 行一致。
+- **数据类型/DDL/批量**：扩展矩阵 33 项全部通过（见上）。
+
+新增结果：
+
+```text
+ON UPDATE 时间同步测试: 11 checks, 0 failures（修复后）
+大数据 / 并发测试:      0 failures
+外键 / 触发器 / 存储过程 / savepoint / autocommit 观察实验已完成
+```
+
 ## 已知边界
 
 - Wodenbase 目前只验证 MySQL 协议/常规 SQL 子集；MySQL 特有 DDL、触发器、存储过程、

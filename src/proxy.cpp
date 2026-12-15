@@ -15,6 +15,7 @@
 #include "compare.h"
 #include "crypto.h"
 #include "fsutil.h"
+#include "on_update.h"
 
 namespace mdp {
 namespace {
@@ -98,6 +99,19 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
         }
         it->result = it->conn->run_query(it->sql, it->db,
                                          it->cancel ? it->cancel.get() : nullptr);
+        if (it->rewrite_on_update && it->result.ok &&
+            it->result.affected_rows > 0) {
+          std::string rewritten;
+          std::string rewrite_err;
+          if (build_on_update_update_sql(*it->conn, it->config, it->sql,
+                                         it->db, &rewritten, &rewrite_err)) {
+            it->mirror_sql = rewritten;
+          } else if (!rewrite_err.empty()) {
+            std::fprintf(stderr,
+                         "[proxy] ON UPDATE rewrite skipped: %.200s\n",
+                         rewrite_err.c_str());
+          }
+        }
       },
       [](uvcpp::uvcpp_work* self, int status) {
         (void)status;
@@ -895,6 +909,7 @@ void ClientSession::start_command() {
   write_primary_ = QueryResult();
   primary_read_ms_ = 0;
   write_primary_ms_ = 0;
+  pending_mirror_sql_.clear();
   read_job_.reset();
   write_job_.reset();
 
@@ -977,6 +992,8 @@ void ClientSession::start_mysql(const std::string& sql) {
   item->config = ctx_->cfg();
   item->sql = sql;
   item->db = current_db_;
+  item->rewrite_on_update =
+      !cmd_is_read_ && cmd_route_.dual && cmd_class_.first_keyword == "UPDATE";
   item->session = this;
   item->alive = alive_;
   item->token = ++token_seq_;
@@ -1007,6 +1024,7 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   const bool connect_failed = item->connect_failed;
   const uint64_t token = item->token;
   const bool was_init_db = cmd_.kind == QueuedCommand::Kind::kInitDb;
+  pending_mirror_sql_ = item->mirror_sql;
   delete item;
 
   if (conn && conn->connected()) {
@@ -1169,7 +1187,9 @@ void ClientSession::on_write_mysql_done() {
   write_job_ = std::make_shared<MirrorJob>();
   write_job_->kind = MirrorJob::Kind::kWrite;
   write_job_->token = ++token_seq_;
-  write_job_->sql = cmd_.sql;
+  write_job_->sql =
+      pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
+  pending_mirror_sql_.clear();
   write_job_->primary = write_primary_;
   write_job_->primary_ms = write_primary_ms_;
   write_job_->answer_seq = cmd_.seq;
