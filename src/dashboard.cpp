@@ -1209,6 +1209,14 @@ void Dashboard::route_replica_resync(uvcpp::uvcpp_http_request& req,
   std::string out;
   const int status = replica_handle_resync(ctx_->cfg(), ctx_->logger(), table,
                                             all, &out);
+  if (status == 200 && all && out.find("\"ok\":true") != std::string::npos &&
+      ctx_->tx_outbox() != nullptr) {
+    std::string oerr;
+    if (!ctx_->tx_outbox()->clear_all(&oerr)) {
+      std::fprintf(stderr, "[outbox] clear_all after resync failed: %s\n",
+                   oerr.c_str());
+    }
+  }
   send_json(resp, status, out, "");
 }
 

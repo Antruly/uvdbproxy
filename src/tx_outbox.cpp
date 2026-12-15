@@ -246,6 +246,23 @@ bool TxOutbox::discard(const std::string& tx_id, std::string* err) {
   return true;
 }
 
+bool TxOutbox::clear_all(std::string* err) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (db_ == nullptr) return false;
+  if (!exec_locked("BEGIN IMMEDIATE", err)) return false;
+  const bool ok = exec_locked("DELETE FROM tx_outbox_stmts", err) &&
+                  exec_locked("DELETE FROM tx_outbox", err);
+  if (!ok) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    return false;
+  }
+  if (!exec_locked("COMMIT", err)) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    return false;
+  }
+  return true;
+}
+
 bool TxOutbox::load_pending(std::vector<TxOutboxRecord>* out, std::string* err) {
   std::lock_guard<std::mutex> lock(mu_);
   if (out == nullptr) return false;

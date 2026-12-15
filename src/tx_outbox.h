@@ -38,6 +38,10 @@ class TxOutbox {
   bool mark_committed(const std::string& tx_id, std::string* err);
   bool mark_applied(const std::string& tx_id, std::string* err);
   bool discard(const std::string& tx_id, std::string* err);
+  // Removes every pending record; used after a successful resync-all, since
+  // the replica now mirrors the primary state and older queued SQL must not
+  // be replayed over it.
+  bool clear_all(std::string* err);
   bool load_pending(std::vector<TxOutboxRecord>* out, std::string* err);
 
  private:
