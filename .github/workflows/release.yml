@@ -82,8 +82,7 @@ jobs:
           STAGE="dist/uvdbproxy-${VERSION}-linux-x64"
           mkdir -p "$STAGE/lib"
           cp build/uvdbproxy "$STAGE/"
-          cp -L /opt/uvcpp/lib/libuvcpp.so.1 "$STAGE/lib/libuvcpp.so.1"
-          # 收集二进制及其依赖的所有非 glibc 共享库；libuvcpp 自己带 $ORIGIN RUNPATH。
+          # 收集二进制及其依赖的所有非 glibc 共享库（含 libuvcpp 的实际 SONAME）；libuvcpp 自己带 $ORIGIN RUNPATH。
           LD_LIBRARY_PATH="/opt/uvcpp/lib:${LD_LIBRARY_PATH:-}" \
             ldd build/uvdbproxy > /tmp/uvdbproxy.ldd
           awk '/=> \// {print $3}' /tmp/uvdbproxy.ldd | sort -u | while read -r lib; do
