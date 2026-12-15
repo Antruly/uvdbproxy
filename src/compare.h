@@ -14,7 +14,7 @@ enum class StatementKind {
   // Dual-executed: the authority result is returned, the mirror is compared
   // asynchronously (SELECT / SHOW / DESCRIBE / DESC / EXPLAIN / WITH ... SELECT).
   kRead,
-  // Executed on MySQL first, mirrored on Wodenbase synchronously within the
+  // Executed on MySQL first, mirrored on 从库 synchronously within the
   // write deadline (INSERT / UPDATE / DELETE / REPLACE / DDL / SET / ...).
   kWrite,
   // Commands that only make sense for one side or that this proxy refuses to

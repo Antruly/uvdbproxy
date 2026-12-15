@@ -4,9 +4,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#include "fsutil.h"
 
 namespace mdp {
 namespace {
@@ -36,6 +38,13 @@ std::string upper(std::string s) {
   return s;
 }
 
+std::string lower(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
 std::string unquote(std::string s) {
   s = trim(s);
   if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
@@ -45,16 +54,29 @@ std::string unquote(std::string s) {
   return s;
 }
 
-const char* env_or(const char* key, const char* fallback) {
+// Effective value plus where it came from. CLI > env > file > default.
+struct Sourced {
+  std::string value;
+  const char* source = "default";
+};
+
+Sourced env_or_sourced(const char* key, const std::string& fallback) {
+  Sourced out;
+  out.value = fallback;
   const char* v = std::getenv(key);
-  if (v != nullptr && v[0] != '\0') return v;
+  if (v != nullptr && v[0] != '\0') {
+    out.value = v;
+    out.source = "env";
+    return out;
+  }
   if (g_file_values != nullptr) {
     auto it = g_file_values->find(key);
     if (it != g_file_values->end() && !it->second.empty()) {
-      return it->second.c_str();
+      out.value = it->second;
+      out.source = "file";
     }
   }
-  return fallback;
+  return out;
 }
 
 bool parse_int(const char* key, const char* value, long lo, long hi, long* out,
@@ -75,16 +97,39 @@ bool parse_int(const char* key, const char* value, long lo, long hi, long* out,
 
 bool parse_bool(const char* key, const char* value, bool* out,
                 std::string* err) {
-  const std::string v(value);
-  if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "yes") {
+  const std::string v = lower(value);
+  if (v == "1" || v == "true" || v == "on" || v == "yes") {
     *out = true;
     return true;
   }
-  if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "no") {
+  if (v == "0" || v == "false" || v == "off" || v == "no") {
     *out = false;
     return true;
   }
   *err = std::string("invalid value for ") + key + ": expected 0 or 1";
+  return false;
+}
+
+bool parse_mode(const std::string& value, std::string* out, std::string* err) {
+  const std::string v = lower(value);
+  if (v == "mirror_test" || v == "read_write_split" || v == "failover") {
+    *out = v;
+    return true;
+  }
+  *err = "invalid mode '" + value +
+         "': expected mirror_test, read_write_split or failover";
+  return false;
+}
+
+bool parse_engine(const char* key, const std::string& value, std::string* out,
+                  std::string* err) {
+  const std::string v = lower(value);
+  if (v == "mysql" || v == "mariadb" || v == "wodenbase") {
+    *out = v;
+    return true;
+  }
+  *err = std::string("invalid ") + key + " '" + value +
+         "': expected mysql, mariadb or wodenbase";
   return false;
 }
 
@@ -128,11 +173,28 @@ bool read_config_file(const std::string& path, FileValues* values,
       return false;
     }
 
+    // A fully-qualified flat key is used as-is even inside a section. The
+    // config editor appends new PROXY_* keys at the end of the file, which may
+    // land after a section header; treating them as section members would
+    // silently rename them (PROXY_PRIMARY_PROXY_REPLICA_ENGINE).
+    if (key.rfind("PROXY_", 0) == 0) {
+      (*values)[key] = value;
+      continue;
+    }
     std::string full;
     if (section == "PRIMARY" || section == "MYSQL") {
-      full = "PROXY_PRIMARY_" + key;
-    } else if (section == "MIRROR" || section == "WODENBASE") {
-      full = "PROXY_MIRROR_" + key;
+      full = (key == "SQL_MODE") ? "PROXY_PRIMARY_SQL_MODE"
+                                 : (key == "ENGINE" ? "PROXY_PRIMARY_ENGINE"
+                                                    : "PROXY_PRIMARY_" + key);
+    } else if (section == "REPLICA" || section == "MIRROR" ||
+               section == "WODENBASE") {
+      if (key == "SQL_MODE") {
+        full = "PROXY_MIRROR_SQL_MODE";
+      } else if (key == "ENGINE") {
+        full = "PROXY_REPLICA_ENGINE";
+      } else {
+        full = "PROXY_MIRROR_" + key;
+      }
     } else if (section == "LOGGING") {
       if (key == "FILE" || key == "DIFF_FILE" || key == "LOG_FILE") {
         full = "PROXY_LOG_FILE";
@@ -152,43 +214,65 @@ bool read_config_file(const std::string& path, FileValues* values,
 }
 
 bool load_backend(const char* prefix, int default_port, BackendConfig* b,
-                  std::string* err) {
-  std::ostringstream host_key, port_key, user_key, pass_key, db_key;
+                  std::string* err, std::map<std::string, std::string>* sources,
+                  const char* source_name) {
+  std::ostringstream host_key, port_key, user_key, pass_key, db_key, engine_key;
+  const std::string prefix8(prefix);
+  const bool is_primary = prefix8.find("PRIMARY") != std::string::npos;
   host_key << prefix << "_HOST";
   port_key << prefix << "_PORT";
   user_key << prefix << "_USER";
   pass_key << prefix << "_PASSWORD";
   db_key << prefix << "_DB";
+  engine_key << prefix << "_ENGINE";
 
-  b->host = env_or(host_key.str().c_str(), "127.0.0.1");
+  const Sourced host = env_or_sourced(host_key.str().c_str(), "127.0.0.1");
+  b->host = host.value;
+  (*sources)[source_name] = host.source;
 
   std::ostringstream default_port_text;
   default_port_text << default_port;
-  const std::string port_value =
-      env_or(port_key.str().c_str(), default_port_text.str().c_str());
+  const Sourced port_value =
+      env_or_sourced(port_key.str().c_str(), default_port_text.str());
   long port = default_port;
-  if (!parse_int(port_key.str().c_str(), port_value.c_str(), 1, 65535, &port,
-                 err)) {
+  if (!parse_int(port_key.str().c_str(), port_value.value.c_str(), 1, 65535,
+                 &port, err)) {
     return false;
   }
   b->port = static_cast<int>(port);
 
-  b->user = env_or(user_key.str().c_str(), "root");
+  const Sourced user = env_or_sourced(user_key.str().c_str(), "root");
+  b->user = user.value;
   // Deliberately no default: an empty password is a legitimate configuration
   // and the proxy never invents one.
+  b->password.clear();
   const char* pw = std::getenv(pass_key.str().c_str());
   if (pw != nullptr) {
     b->password = pw;
   } else if (g_file_values != nullptr) {
     auto it = g_file_values->find(pass_key.str());
     b->password = (it == g_file_values->end()) ? "" : it->second;
-  } else {
-    b->password.clear();
   }
-  b->db = env_or(db_key.str().c_str(), "");
+  const Sourced db = env_or_sourced(db_key.str().c_str(), "");
+  b->db = db.value;
+  // The replica engine has two spellings: PROXY_MIRROR_ENGINE (the flat form
+  // of the [mirror] section) and PROXY_REPLICA_ENGINE (the documented
+  // replica.engine key). Both are accepted; the explicit mirror form wins.
+  Sourced engine;
+  if (is_primary) {
+    engine = env_or_sourced("PROXY_PRIMARY_ENGINE", "mysql");
+  } else {
+    engine = env_or_sourced(engine_key.str().c_str(), "");
+    if (engine.value.empty()) {
+      engine = env_or_sourced("PROXY_REPLICA_ENGINE", "mysql");
+    }
+  }
+  if (!parse_engine(engine_key.str().c_str(), engine.value, &b->engine, err)) {
+    return false;
+  }
   std::ostringstream mode_key;
   mode_key << prefix << "_SQL_MODE";
-  b->session_sql_mode = env_or(mode_key.str().c_str(), "");
+  b->session_sql_mode = env_or_sourced(mode_key.str().c_str(), "").value;
 
   if (b->host.empty()) {
     *err = host_key.str() + " must not be empty";
@@ -203,7 +287,8 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
 
 }  // namespace
 
-bool load_config(Config* out, std::string* err, const char* config_path) {
+bool load_config(Config* out, std::string* err, const char* config_path,
+                 const ConfigOverrides& cli) {
   Config c;
   FileValues file_values;
   g_file_values = nullptr;
@@ -215,83 +300,206 @@ bool load_config(Config* out, std::string* err, const char* config_path) {
 
   g_file_values = &file_values;
 
-  c.listen_host = env_or("PROXY_LISTEN_HOST", "127.0.0.1");
-  long v = 3307;
-  const std::string listen_port = env_or("PROXY_LISTEN_PORT", "3307");
-  if (!parse_int("PROXY_LISTEN_PORT", listen_port.c_str(), 1, 65535, &v,
-                 err)) {
+  auto finish = [&](bool ok) {
     g_file_values = nullptr;
-    return false;
-  }
-  c.listen_port = static_cast<int>(v);
+    return ok;
+  };
 
-  if (!load_backend("PROXY_PRIMARY", 3306, &c.primary, err) ||
-      !load_backend("PROXY_MIRROR", 18791, &c.mirror, err)) {
-    g_file_values = nullptr;
-    return false;
+  // Data directory: CLI, then UVDBPROXY_DATA_DIR, then PROXY_DATA_DIR, then the
+  // XDG default.
+  {
+    const Sourced env_data = env_or_sourced("UVDBPROXY_DATA_DIR", "");
+    if (cli.has_data_dir) {
+      c.data_dir = cli.data_dir;
+      c.field_sources["data_dir"] = "cli";
+    } else if (!env_data.value.empty()) {
+      c.data_dir = env_data.value;
+      c.field_sources["data_dir"] = env_data.source;
+    } else {
+      const Sourced proxy_data = env_or_sourced("PROXY_DATA_DIR", "");
+      if (!proxy_data.value.empty()) {
+        c.data_dir = proxy_data.value;
+        c.field_sources["data_dir"] = proxy_data.source;
+      } else {
+        c.data_dir = default_data_dir();
+        c.field_sources["data_dir"] = "default";
+      }
+    }
+    if (c.data_dir.empty()) {
+      *err =
+          "cannot determine the data directory: set --data-dir or "
+          "XDG_DATA_HOME/HOME";
+      return finish(false);
+    }
   }
-  c.target_db = env_or("PROXY_TARGET_DB", "");
+
+  // Mode.
+  {
+    const Sourced mode = env_or_sourced("PROXY_MODE", "mirror_test");
+    std::string value = mode.value;
+    const char* source = mode.source;
+    if (cli.has_mode) {
+      value = cli.mode;
+      source = "cli";
+    }
+    if (!parse_mode(value, &c.mode, err)) return finish(false);
+    c.field_sources["mode"] = source;
+  }
+
+  // Remote opt-in. UVDBPROXY_ALLOW_REMOTE is the documented switch;
+  // PROXY_ALLOW_REMOTE is accepted for symmetry with the other keys.
+  {
+    const Sourced env_remote =
+        env_or_sourced("UVDBPROXY_ALLOW_REMOTE",
+                       env_or_sourced("PROXY_ALLOW_REMOTE", "0").value);
+    std::string value = env_remote.value;
+    const char* source = env_remote.source;
+    if (cli.has_allow_remote) {
+      value = cli.allow_remote ? "1" : "0";
+      source = "cli";
+    }
+    if (!parse_bool("allow_remote", value.c_str(), &c.allow_remote, err)) {
+      return finish(false);
+    }
+    c.field_sources["allow_remote"] = source;
+  }
+
+  // Listen address. The CLI wins for both fields independently.
+  {
+    Sourced host = env_or_sourced("PROXY_LISTEN_HOST", "127.0.0.1");
+    if (cli.has_listen_host) {
+      host.value = cli.listen_host;
+      host.source = "cli";
+    }
+    c.listen_host = host.value;
+    c.field_sources["listen_host"] = host.source;
+
+    Sourced port = env_or_sourced("PROXY_LISTEN_PORT", "3307");
+    long v = 3307;
+    if (cli.has_listen_port) {
+      v = cli.listen_port;
+      c.field_sources["listen_port"] = "cli";
+    } else {
+      if (!parse_int("PROXY_LISTEN_PORT", port.value.c_str(), 1, 65535, &v,
+                     err)) {
+        return finish(false);
+      }
+      c.field_sources["listen_port"] = port.source;
+    }
+    c.listen_port = static_cast<int>(v);
+  }
+
+  if (!load_backend("PROXY_PRIMARY", 3306, &c.primary, err, &c.field_sources,
+                    "primary") ||
+      !load_backend("PROXY_MIRROR", 18791, &c.mirror, err, &c.field_sources,
+                    "replica")) {
+    return finish(false);
+  }
+  if (c.mirror.engine != "mysql") {
+    // A replica engine chosen through PROXY_REPLICA_ENGINE (rather than the
+    // [mirror] engine key) is still an explicit configuration.
+    if (std::getenv("PROXY_REPLICA_ENGINE") != nullptr) {
+      c.field_sources["replica"] = "env";
+    } else if (g_file_values != nullptr &&
+               g_file_values->count("PROXY_REPLICA_ENGINE") != 0) {
+      c.field_sources["replica"] = "file";
+    }
+  }
+  // primary.engine must be mysql in 0.1.0. The replica may be experimental.
+  if (c.primary.engine != "mysql") {
+    *err = "primary_engine must be mysql in 0.1.0 (got '" + c.primary.engine +
+           "')";
+    return finish(false);
+  }
+
+  c.target_db = env_or_sourced("PROXY_TARGET_DB", "").value;
   if (c.target_db.empty()) c.target_db = c.primary.db;
   if (c.target_db.empty()) c.target_db = c.mirror.db;
 
-  c.web_host = env_or("PROXY_WEB_HOST", "127.0.0.1");
-  const std::string web_port = env_or("PROXY_WEB_PORT", "3308");
-  if (!parse_int("PROXY_WEB_PORT", web_port.c_str(), 0, 65535, &v, err)) {
-    g_file_values = nullptr;
-    return false;
+  {
+    Sourced host = env_or_sourced("PROXY_WEB_HOST", "127.0.0.1");
+    if (cli.has_web_host) {
+      host.value = cli.web_host;
+      host.source = "cli";
+    }
+    c.web_host = host.value;
+    c.field_sources["web_host"] = host.source;
+
+    Sourced port = env_or_sourced("PROXY_WEB_PORT", "3308");
+    long v = 3308;
+    if (cli.has_web_port) {
+      v = cli.web_port;
+      c.field_sources["web_port"] = "cli";
+    } else {
+      if (!parse_int("PROXY_WEB_PORT", port.value.c_str(), 0, 65535, &v, err)) {
+        return finish(false);
+      }
+      c.field_sources["web_port"] = port.source;
+    }
+    c.web_port = static_cast<int>(v);
   }
-  c.web_port = static_cast<int>(v);
 
-  c.log_file = env_or("PROXY_LOG_FILE", "proxy-diff.jsonl");
-  c.state_file = env_or("PROXY_STATE_FILE", "proxy-state.json");
+  // Runtime files default under the data directory so an explicit --data-dir
+  // keeps a run self-contained. Existing commands that read/write the files
+  // by relative path keep working when --data-dir is left at its default.
+  const Sourced log_file = env_or_sourced("PROXY_LOG_FILE", "proxy-diff.jsonl");
+  c.log_file = log_file.value;
+  if (std::strcmp(log_file.source, "default") == 0) {
+    c.log_file = c.data_dir + "/" + log_file.value;
+  }
+  const Sourced state_file =
+      env_or_sourced("PROXY_STATE_FILE", "proxy-state.json");
+  c.state_file = state_file.value;
+  if (std::strcmp(state_file.source, "default") == 0) {
+    c.state_file = c.data_dir + "/" + state_file.value;
+  }
 
-  const std::string join = env_or("PROXY_READ_JOIN_MS", "200");
+  const std::string join = env_or_sourced("PROXY_READ_JOIN_MS", "200").value;
+  long v = 0;
   if (!parse_int("PROXY_READ_JOIN_MS", join.c_str(), 0, 3600000, &v, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   c.read_join_ms = static_cast<int>(v);
-  const std::string background = env_or("PROXY_READ_BACKGROUND_MS", "30000");
+  const std::string background =
+      env_or_sourced("PROXY_READ_BACKGROUND_MS", "30000").value;
   if (!parse_int("PROXY_READ_BACKGROUND_MS", background.c_str(), 1, 86400000,
                  &v, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   c.read_background_ms = static_cast<int>(v);
-  const std::string write_timeout = env_or("PROXY_WRITE_TIMEOUT_MS", "30000");
+  const std::string write_timeout =
+      env_or_sourced("PROXY_WRITE_TIMEOUT_MS", "30000").value;
   if (!parse_int("PROXY_WRITE_TIMEOUT_MS", write_timeout.c_str(), 1, 86400000,
                  &v, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   c.write_timeout_ms = static_cast<int>(v);
 
   if (!parse_bool("PROXY_STOP_ON_READ_MISMATCH",
-                  env_or("PROXY_STOP_ON_READ_MISMATCH", "1"),
+                  env_or_sourced("PROXY_STOP_ON_READ_MISMATCH", "1")
+                      .value.c_str(),
                   &c.stop_on_read_mismatch, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   if (!parse_bool("PROXY_RESET_FAILURE",
-                  env_or("PROXY_RESET_FAILURE", "0"), &c.reset_failure,
-                  err)) {
-    g_file_values = nullptr;
-    return false;
+                  env_or_sourced("PROXY_RESET_FAILURE", "0").value.c_str(),
+                  &c.reset_failure, err)) {
+    return finish(false);
   }
 
-  const std::string max_result = env_or("PROXY_MAX_RESULT_BYTES", "1048576");
+  const std::string max_result =
+      env_or_sourced("PROXY_MAX_RESULT_BYTES", "1048576").value;
   if (!parse_int("PROXY_MAX_RESULT_BYTES", max_result.c_str(), 1024,
                  64L * 1024L * 1024L, &v, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   c.max_result_bytes = static_cast<std::size_t>(v);
 
-  const std::string connect_timeout = env_or("PROXY_CONNECT_TIMEOUT_SEC", "5");
+  const std::string connect_timeout =
+      env_or_sourced("PROXY_CONNECT_TIMEOUT_SEC", "5").value;
   if (!parse_int("PROXY_CONNECT_TIMEOUT_SEC", connect_timeout.c_str(), 1, 300,
                  &v, err)) {
-    g_file_values = nullptr;
-    return false;
+    return finish(false);
   }
   c.connect_timeout_sec = static_cast<int>(v);
 
@@ -303,13 +511,17 @@ bool load_config(Config* out, std::string* err, const char* config_path) {
 std::string describe_config(const Config& cfg) {
   std::ostringstream os;
   if (!cfg.config_file.empty()) os << "config=" << cfg.config_file << "\n";
+  os << "data_dir=" << cfg.data_dir << "\n";
+  os << "mode=" << cfg.mode << "\n";
   os << "listen=" << cfg.listen_host << ":" << cfg.listen_port << "\n";
   os << "target_db=" << cfg.target_db << "\n";
   os << "dashboard=http://" << cfg.web_host << ":" << cfg.web_port << "\n";
-  os << "primary(mysql)=" << cfg.primary.user << "@" << cfg.primary.host << ":"
-     << cfg.primary.port << " db='" << cfg.primary.db << "'\n";
-  os << "mirror(wodenbase)=" << cfg.mirror.user << "@" << cfg.mirror.host << ":"
-     << cfg.mirror.port << " db='" << cfg.mirror.db << "'";
+  os << "primary(" << cfg.primary.engine << ")=" << cfg.primary.user << "@"
+     << cfg.primary.host << ":" << cfg.primary.port << " db='"
+     << cfg.primary.db << "'\n";
+  os << "replica(" << cfg.mirror.engine << ")=" << cfg.mirror.user << "@"
+     << cfg.mirror.host << ":" << cfg.mirror.port << " db='" << cfg.mirror.db
+     << "'";
   if (!cfg.mirror.session_sql_mode.empty()) {
     os << " sql_mode='" << cfg.mirror.session_sql_mode << "'";
   }
@@ -322,7 +534,135 @@ std::string describe_config(const Config& cfg) {
   os << "stop_on_read_mismatch=" << (cfg.stop_on_read_mismatch ? 1 : 0)
      << " reset_failure=" << (cfg.reset_failure ? 1 : 0) << "\n";
   os << "max_result_bytes=" << cfg.max_result_bytes << "\n";
+  os << "allow_remote=" << (cfg.allow_remote ? 1 : 0) << "\n";
   return os.str();
+}
+
+bool has_remote_listen(const Config& cfg) {
+  if (!is_loopback_host(cfg.listen_host)) return true;
+  if (cfg.web_port > 0 && !is_loopback_host(cfg.web_host)) return true;
+  return false;
+}
+
+std::string remote_warning(const Config& cfg) {
+  std::ostringstream os;
+  os << "WARNING: non-loopback listener requested.\n";
+  if (!is_loopback_host(cfg.listen_host)) {
+    os << "  MySQL proxy: " << cfg.listen_host << ":" << cfg.listen_port
+       << "\n";
+  }
+  if (cfg.web_port > 0 && !is_loopback_host(cfg.web_host)) {
+    os << "  Web console: " << cfg.web_host << ":" << cfg.web_port << "\n";
+  }
+  os << "  There is no TLS in 0.1.0. Passwords and SQL cross the network in "
+        "cleartext.\n"
+        "  Restrict the port with a firewall and, for the console, use a "
+        "local reverse proxy with TLS.\n";
+  return os.str();
+}
+
+bool engine_is_experimental(const std::string& engine) {
+  return engine != "mysql";
+}
+
+std::string validate_startup(const Config& cfg, bool auth_ready) {
+  if (cfg.mode != "mirror_test") {
+    return "mode " + cfg.mode + " is planned but not implemented in 0.1.0";
+  }
+  if (cfg.primary.engine != "mysql") {
+    return "primary_engine " + cfg.primary.engine +
+           " is not supported in 0.1.0; only mysql is accepted";
+  }
+  if (engine_is_experimental(cfg.mirror.engine) == false &&
+      cfg.mirror.engine != "mysql") {
+    return "replica_engine " + cfg.mirror.engine + " is not recognized";
+  }
+  if (has_remote_listen(cfg) && !cfg.allow_remote) {
+    return "refusing to listen on a non-loopback address without explicit "
+           "opt-in: pass --allow-remote or set UVDBPROXY_ALLOW_REMOTE=1";
+  }
+  if (has_remote_listen(cfg) && !auth_ready) {
+    return "refusing to start on a non-loopback address before setup: create "
+           "the admin and proxy credentials first (open /setup on loopback), "
+           "or use PROXY_LISTEN_HOST=127.0.0.1";
+  }
+  return "";
+}
+
+bool update_config_file(const std::string& path,
+                        const std::map<std::string, std::string>& flat_values,
+                        std::string* err) {
+  // Read what is there so comments, sections and unrelated keys survive.
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (in) {
+      std::string line;
+      while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+      }
+    }
+  }
+
+  std::map<std::string, bool> seen;
+  std::string section;
+  for (std::string& line : lines) {
+    const std::string t = trim(line);
+    if (!t.empty() && t[0] == '[' && t.back() == ']') {
+      section = upper(trim(t.substr(1, t.size() - 2)));
+      continue;
+    }
+    if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+    const std::size_t eq = t.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = upper(trim(t.substr(0, eq)));
+    std::string full;
+    if (section == "PRIMARY" || section == "MYSQL") {
+      full = (key == "ENGINE") ? "PROXY_PRIMARY_ENGINE"
+                               : (key == "SQL_MODE" ? "PROXY_PRIMARY_SQL_MODE"
+                                                    : "PROXY_PRIMARY_" + key);
+    } else if (section == "REPLICA" || section == "MIRROR" ||
+               section == "WODENBASE") {
+      full = (key == "ENGINE") ? "PROXY_REPLICA_ENGINE"
+                               : (key == "SQL_MODE" ? "PROXY_MIRROR_SQL_MODE"
+                                                    : "PROXY_MIRROR_" + key);
+    } else {
+      full = (key.rfind("PROXY_", 0) == 0) ? key : "PROXY_" + key;
+    }
+    auto it = flat_values.find(full);
+    if (it == flat_values.end()) continue;
+    line = key + "=" + it->second;
+    seen[full] = true;
+  }
+
+  // Append keys that were not present, flat at the top level (the parser
+  // accepts PROXY_* keys in any section).
+  std::vector<std::string> appended;
+  for (const auto& kv : flat_values) {
+    if (seen[kv.first]) continue;
+    appended.push_back(kv.first + "=" + kv.second);
+  }
+  if (!appended.empty()) {
+    if (!lines.empty() && !trim(lines.back()).empty()) lines.push_back("");
+    lines.insert(lines.end(), appended.begin(), appended.end());
+  }
+
+  std::string body;
+  for (const std::string& line : lines) {
+    body += line;
+    body += "\n";
+  }
+
+  if (!ensure_directory_parent(path, err)) return false;
+  if (!write_file_atomic(path, body, 0600, err)) return false;
+  return true;
+}
+
+bool ensure_directory_parent(const std::string& path, std::string* err) {
+  const std::size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos || slash == 0) return true;
+  return ensure_directory(path.substr(0, slash), err);
 }
 
 }  // namespace mdp

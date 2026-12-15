@@ -100,10 +100,22 @@ find_package(Threads REQUIRED)
 message(STATUS "libmysqlclient: ${MYSQLCLIENT_LIBRARY}")
 message(STATUS "libmysqlclient headers: ${MYSQLCLIENT_INCLUDE_DIR}")
 
+# Backend-independent code (no libuv): hashing, auth storage, config, the
+# MySQL protocol primitives, and the session store. Kept in a library so the
+# unit tests link exactly the code the binary runs.
+add_library(uvdbproxy_core STATIC
+  src/auth.cpp
+  src/config.cpp
+  src/crypto.cpp
+  src/fsutil.cpp
+  src/json.cpp
+  src/mysql_proto.cpp
+  src/session.cpp
+)
+
 add_executable(uvdbproxy
   src/main.cpp
-  src/config.cpp
-  src/mysql_proto.cpp
+  src/auth_pages.cpp
   src/compare.cpp
   src/dashboard.cpp
   src/upstream.cpp
@@ -114,6 +126,18 @@ add_executable(uvdbproxy
 target_include_directories(uvdbproxy PRIVATE
   "${MYSQLCLIENT_INCLUDE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(uvdbproxy_core PUBLIC
+  "${MYSQLCLIENT_INCLUDE_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MINGW)
+  target_link_libraries(uvdbproxy_core PUBLIC ws2_32)
+else()
+  target_link_libraries(uvdbproxy_core PUBLIC OpenSSL::Crypto)
+endif()
+if(NOT MSVC)
+  target_compile_options(uvdbproxy_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+target_link_libraries(uvdbproxy PRIVATE uvdbproxy_core)
 
 if(MINGW)
   target_link_libraries(uvdbproxy PRIVATE
@@ -141,6 +165,11 @@ if(NOT MINGW)
     target_link_libraries(uvdbproxy PRIVATE "${ZSTD_LIBRARY}")
   endif()
 endif()
+# Unit tests use the pure C++ parts of the core library only; linking the
+# static libmysqlclient would drag in its full dependency set for no reason.
+if(NOT MINGW)
+  target_link_libraries(uvdbproxy_core PRIVATE Threads::Threads)
+endif()
 
 # glibc resolves a dependency's own dependencies from that library's
 # DT_RUNPATH; the prebuilt libuvcpp ships as a shared object next to its
@@ -153,4 +182,31 @@ if(MSVC)
   target_compile_options(uvdbproxy PRIVATE /W4 /permissive- /utf-8)
 else()
   target_compile_options(uvdbproxy PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+include(CTest)
+
+if(BUILD_TESTING)
+  add_executable(uvdbproxy_unit_tests tests/unit_tests.cpp)
+  target_link_libraries(uvdbproxy_unit_tests PRIVATE uvdbproxy_core)
+  target_include_directories(uvdbproxy_unit_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  if(NOT MSVC)
+    target_compile_options(uvdbproxy_unit_tests PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME unit_tests COMMAND uvdbproxy_unit_tests)
+
+  # The integration suite drives the real binary over loopback. It creates its
+  # data directories through tempfile, so pin TMPDIR to a normal filesystem:
+  # some network/FUSE mounts ignore chmod and would defeat the 0600 check.
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME integration_tests
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration_test.py
+            --binary $<TARGET_FILE:uvdbproxy>)
+  set_tests_properties(integration_tests PROPERTIES
+    ENVIRONMENT "TMPDIR=/tmp"
+    TIMEOUT 120)
 endif()

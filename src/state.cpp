@@ -105,7 +105,7 @@ bool FailureState::init(const Config& cfg, std::string* err) {
   }
 
   if (cfg.reset_failure) {
-    // The operator asked for a fresh start. Re-enable Wodenbase and persist
+    // The operator asked for a fresh start. Re-enable 从库 and persist
     // that decision immediately, so a crash before the next failure cannot
     // resurrect the old latch.
     failed_ = false;
@@ -175,7 +175,7 @@ bool FailureState::clear(std::string* err) {
 bool FailureState::write_locked(std::string* err) {
   std::string body = "{\"failed\":";
   body += failed_ ? "true" : "false";
-  body += ",\"proxy\":\"mysql-dual-proxy\"";
+  body += ",\"proxy\":\"uvdbproxy 0.1.0\"";
   body += ",\"stopped_at\":";
   body += stopped_at_.empty() ? "null" : json_quote(stopped_at_);
   body += ",\"reason\":";

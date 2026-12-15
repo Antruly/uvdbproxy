@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "auth.h"
 #include "compare.h"
 #include "config.h"
 #include "mysql_proto.h"
@@ -71,17 +72,29 @@ struct FailureCapture {
 // Process-wide services, owned by main. All callbacks run on the loop thread.
 class ProxyContext {
  public:
-  ProxyContext(const Config& cfg, DiffLogger* logger, FailureState* state);
+  ProxyContext(const Config& cfg, DiffLogger* logger, FailureState* state,
+               AuthStore* auth);
   ~ProxyContext();
 
   const Config& cfg() const { return cfg_; }
   DiffLogger* logger() const { return logger_; }
   FailureState* state() const { return state_; }
+  AuthStore* auth() const { return auth_; }
   uvcpp::uvcpp_loop* loop() const { return loop_; }
   uvcpp::uvcpp_tcp_server* server() const { return server_; }
   uint64_t next_connection_id() { return ++next_conn_id_; }
   const std::string& server_version() const { return server_version_; }
   Stats& stats() { return stats_; }
+
+  // Startup state for the handshake: when no admin/proxy credentials exist,
+  // only loopback clients are allowed and the session is marked unauthenticated.
+  // Resolved from the store on every use so a /setup completed after startup
+  // takes effect without a restart.
+  bool auth_ready() const {
+    return auth_ != nullptr && (auth_->initialized() || auth_->has_proxy_users());
+  }
+  // True when `ip` is a loopback literal (used only for the no-auth fallback).
+  bool is_loopback_peer(const std::string& ip) const;
 
   void set_loop(uvcpp::uvcpp_loop* loop) { loop_ = loop; }
   void set_server(uvcpp::uvcpp_tcp_server* server) { server_ = server; }
@@ -91,10 +104,10 @@ class ProxyContext {
   bool has_sessions() const { return !sessions_.empty(); }
   void abort_all_mirror();
 
-  // True when Wodenbase must receive nothing (latch set or failure pending).
+  // True when 从库 must receive nothing (latch set or failure pending).
   bool wodenbase_failed() const;
   bool mirror_enabled() const { return mirror_enabled_.load(); }
-  // Dashboard controls: pause/resume only the Wodenbase side. MySQL traffic is
+  // Dashboard controls: pause/resume only the 从库 side. MySQL traffic is
   // never interrupted.
   void set_mirror_enabled(bool enabled);
   bool resume_mirror(std::string* err);
@@ -116,6 +129,7 @@ class ProxyContext {
   Config cfg_;
   DiffLogger* logger_;
   FailureState* state_;
+  AuthStore* auth_;
   uvcpp::uvcpp_loop* loop_ = nullptr;
   uvcpp::uvcpp_tcp_server* server_ = nullptr;
   uint64_t next_conn_id_ = 0;
@@ -197,7 +211,7 @@ struct MirrorJob {
 };
 
 // Per-client protocol state machine. One command at a time; MySQL's result
-// gates the answer; Wodenbase never blocks the client beyond the join window.
+// gates the answer; 从库 never blocks the client beyond the join window.
 class ClientSession {
  public:
   ClientSession(ProxyContext* ctx, uvcpp::uvcpp_tcp_client* client,
@@ -216,10 +230,16 @@ class ClientSession {
   uint64_t connection_id() const { return connection_id_; }
   void on_work_done(WorkItem* item);
 
+  // Set by main before the socket is accepted-into-session. Only consulted
+  // once, for the no-auth fallback decision.
+  void set_peer_ip(const std::string& ip) { peer_ip_ = ip; }
+  bool authenticated() const { return authenticated_; }
+  const std::string& authenticated_user() const { return authenticated_user_; }
+
  private:
   void process_input();
   void handle_packet(const std::string& payload, uint8_t seq);
-  void handle_handshake_response(const std::string& payload);
+  void handle_handshake_response(const std::string& payload, uint8_t seq);
   void handle_command(uint8_t cmd, const std::string& payload, uint8_t seq);
 
   void enqueue(QueuedCommand cmd);
@@ -262,11 +282,30 @@ class ClientSession {
   void log_json(const std::string& body);
   void log_primary_only(const std::string& sql, const std::string& why);
 
+  // Ends the handshake with ERR 1045 and closes. Deliberately identical for
+  // unknown user, wrong password and unconfigured auth: the client learns
+  // only that access was denied.
+  void deny_auth(uint8_t seq, const char* log_reason);
+
   ProxyContext* ctx_;
   uvcpp::uvcpp_tcp_client* client_;
   uint64_t connection_id_;
   std::shared_ptr<SessionToken> alive_;
   bool tore_down_ = false;
+
+  std::string peer_ip_;
+  bool authenticated_ = false;
+  std::string authenticated_user_;
+  // 20-byte scramble advertised in the handshake. A fresh one is generated per
+  // connection; an auth switch hands out a second one.
+  std::string scramble_;
+  // State across an AuthSwitchRequest: the client answers the switch with a
+  // bare auth response, so the username/database from its first packet are
+  // what the verification uses.
+  bool auth_switch_sent_ = false;
+  std::string pending_username_;
+  std::string pending_database_;
+  uint32_t pending_capabilities_ = 0;
 
   std::string input_;
   std::string output_;

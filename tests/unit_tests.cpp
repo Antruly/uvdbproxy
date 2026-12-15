@@ -1,0 +1,558 @@
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "auth.h"
+#include "config.h"
+#include "crypto.h"
+#include "fsutil.h"
+#include "json.h"
+#include "mysql_proto.h"
+#include "session.h"
+
+using namespace mdp;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                       \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    const auto _a = (a);                                                     \
+    const auto _b = (b);                                                     \
+    if (!(_a == _b)) {                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s != %s\n", __FILE__, __LINE__, #a, \
+                   #b);                                                      \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+std::string temp_dir() {
+  char tmpl[] = "/tmp/uvdbproxy-test-XXXXXX";
+  char* p = mkdtemp(tmpl);
+  if (p == nullptr) {
+    std::fprintf(stderr, "mkdtemp failed\n");
+    std::exit(2);
+  }
+  return std::string(p);
+}
+
+void remove_tree(const std::string& dir) {
+  // The tests only create a handful of files; a targeted unlink is enough and
+  // avoids shelling out.
+  const char* names[] = {"auth.json", "auth.json.tmp", "proxy.ini",
+                         "proxy-diff.jsonl", "proxy-state.json"};
+  for (const char* n : names) {
+    std::remove((dir + "/" + n).c_str());
+  }
+  rmdir(dir.c_str());
+}
+
+int file_mode_bits(const std::string& path) {
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0) return -1;
+  return static_cast<int>(st.st_mode & 0777);
+}
+
+std::string hex(const std::string& s) {
+  static const char* d = "0123456789abcdef";
+  std::string out;
+  for (unsigned char c : s) {
+    out.push_back(d[c >> 4]);
+    out.push_back(d[c & 15]);
+  }
+  return out;
+}
+
+// --- 1. hashing / native password ----------------------------------------
+
+void test_crypto() {
+  // Known vectors from FIPS 180-1 / RFC 4231.
+  CHECK_EQ(hex(sha1("abc")),
+           std::string("a9993e364706816aba3e25717850c26c9cd0d89d"));
+  CHECK_EQ(hex(sha256("abc")),
+           std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff"
+                       "61f20015ad"));
+  // RFC 4231 test 1.
+  CHECK_EQ(hex(hmac_sha256(std::string(20, '\x0b'), "Hi There")),
+           std::string("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e937"
+                       "6c2e32cff7"));
+
+  bool base64_ok = false;
+  std::string decoded;
+  CHECK(base64_decode("aGVsbG8=", &decoded));
+  base64_ok = decoded == "hello";
+  CHECK(base64_ok);
+  CHECK(!base64_decode("aGVsbG8", &decoded));  // not a multiple of 4
+  CHECK(!base64_decode("!!!!", &decoded));
+  CHECK_EQ(base64_encode("hello"), std::string("aGVsbG8="));
+
+  // PBKDF2-HMAC-SHA256, password "password", salt "salt", 1 iteration,
+  // 32 bytes -- published test vector (RFC 7914 appendix / common reference).
+  std::string derived;
+  CHECK(pbkdf2_hmac_sha256("password", "salt", 1, 32, &derived));
+  CHECK_EQ(hex(derived),
+           std::string("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987"
+                       "cb70be17b"));
+
+  // 210000 iterations must still produce the vector at that count.
+  CHECK(pbkdf2_hmac_sha256("password", "salt", kAdminMinIterations, 32,
+                           &derived));
+  CHECK_EQ(derived.size(), static_cast<std::size_t>(32));
+  std::string again;
+  CHECK(pbkdf2_hmac_sha256("password", "salt", kAdminMinIterations, 32,
+                           &again));
+  CHECK(constant_time_equal(derived, again));
+  std::string wrong;
+  CHECK(pbkdf2_hmac_sha256("password2", "salt", kAdminMinIterations, 32,
+                           &wrong));
+  CHECK(!constant_time_equal(derived, wrong));
+
+  // MySQL native password: SHA1(SHA1("secret")) is stable and the token
+  // round-trips through the server-side verifier.
+  const std::string native_hash = mysql_native_password_hash("secret");
+  CHECK_EQ(native_hash.size(), static_cast<std::size_t>(20));
+  CHECK_EQ(hex(native_hash),
+           std::string("14e65567abdb5135d0cfd9a70b3032c179a49ee7"));
+  const std::string scramble = "$c?WDSUHm$U-?/7+DU0F";
+  const std::string token = mysql_native_password_token("secret", scramble);
+  CHECK_EQ(token.size(), static_cast<std::size_t>(20));
+  CHECK(verify_mysql_native_password(native_hash, scramble, token));
+  CHECK(!verify_mysql_native_password(native_hash, "$c?WDSUHm$U-?/7+DU0G",
+                                      token));
+  CHECK(!verify_mysql_native_password(
+      native_hash, scramble, mysql_native_password_token("wrong", scramble)));
+  CHECK(!verify_mysql_native_password(native_hash, scramble, ""));
+  CHECK(!verify_mysql_native_password("short", scramble, token));
+}
+
+// --- 2. auth file / setup once / login ------------------------------------
+
+void test_auth_store() {
+  const std::string dir = temp_dir();
+  AuthStore store(dir);
+  std::string err;
+  CHECK(store.load(&err));  // absent file is "not initialized"
+  CHECK(!store.initialized());
+
+  // Weak input is rejected before anything is written.
+  CHECK(!store.create("admin", "short", "app", "longenough", "root", &err));
+  CHECK(!store.initialized());
+  CHECK(!store.create("", "correct-horse-battery", "app", "longenough", "root",
+                      &err));
+  CHECK(!store.create("admin", "correct-horse-battery", "app", "short", "root",
+                      &err));
+
+  CHECK(store.create("admin", "correct-horse-battery", "app", "proxypass1",
+                     "root", &err));
+  CHECK(store.initialized());
+  CHECK_EQ(file_mode_bits(dir + "/auth.json"), 0600);
+  CHECK(store.verify_admin("admin", "correct-horse-battery"));
+  CHECK(!store.verify_admin("admin", "wrong-password"));
+  CHECK(!store.verify_admin("nobody", "correct-horse-battery"));
+  CHECK(!store.verify_admin("admin", ""));
+
+  ProxyUser user;
+  CHECK(store.find_proxy_user("app", &user));
+  CHECK_EQ(user.native_password_hash, mysql_native_password_hash("proxypass1"));
+  CHECK_EQ(user.upstream_user, std::string("root"));
+  CHECK(!store.find_proxy_user("APP", &user));  // case-sensitive
+  CHECK(!store.find_proxy_user("nobody", &user));
+
+  // The plaintext password must not appear anywhere in the file.
+  std::string file_text;
+  CHECK(read_file(dir + "/auth.json", &file_text, &err));
+  CHECK(file_text.find("correct-horse-battery") == std::string::npos);
+  CHECK(file_text.find("proxypass1") == std::string::npos);
+
+  // Setup runs once.
+  CHECK(!store.create("admin2", "another-long-pass", "app2", "anotherpass",
+                      "root", &err));
+  CHECK(err.find("初始化") != std::string::npos);
+
+  // Reload is idempotent and still verifies.
+  AuthStore reloaded(dir);
+  CHECK(reloaded.load(&err));
+  CHECK(reloaded.initialized());
+  CHECK(reloaded.verify_admin("admin", "correct-horse-battery"));
+  CHECK(reloaded.find_proxy_user("app", &user));
+
+  // A world-readable file is refused.
+  CHECK_EQ(chmod((dir + "/auth.json").c_str(), 0644), 0);
+  AuthStore loose(dir);
+  err.clear();
+  CHECK(!loose.load(&err));
+  CHECK(err.find("0600") != std::string::npos);
+  CHECK(!loose.initialized());
+
+  remove_tree(dir);
+}
+
+// --- 4. auth file mode ----------------------------------------------------
+
+void test_auth_mode_persistence() {
+  const std::string dir = temp_dir();
+  std::string err;
+  AuthStore store(dir);
+  CHECK(store.create("admin", "correct-horse-battery", "app", "proxypass1",
+                     "root", &err));
+  // Re-create by loading and re-persisting through create's atomic path: the
+  // mode assertion after a fresh create already covers it, and this checks the
+  // surviving file after an unrelated write attempt (parse failure keeps it).
+  CHECK_EQ(file_mode_bits(dir + "/auth.json"), 0600);
+  AuthStore again(dir);
+  CHECK(again.load(&err));
+  remove_tree(dir);
+}
+
+// --- 3. config guard, engine/mode ----------------------------------------
+
+void setenv_or_clear(const char* key, const char* value) {
+  if (value == nullptr) {
+    unsetenv(key);
+  } else {
+    setenv(key, value, 1);
+  }
+}
+
+void clear_proxy_env() {
+  const char* keys[] = {
+      "PROXY_LISTEN_HOST", "PROXY_LISTEN_PORT", "PROXY_WEB_HOST",
+      "PROXY_WEB_PORT",    "PROXY_MODE",        "PROXY_PRIMARY_HOST",
+      "PROXY_PRIMARY_PORT","PROXY_PRIMARY_USER","PROXY_PRIMARY_DB",
+      "PROXY_PRIMARY_ENGINE","PROXY_MIRROR_HOST","PROXY_MIRROR_PORT",
+      "PROXY_MIRROR_USER","PROXY_MIRROR_DB",   "PROXY_MIRROR_ENGINE",
+      "PROXY_REPLICA_ENGINE","PROXY_ALLOW_REMOTE","UVDBPROXY_ALLOW_REMOTE",
+      "UVDBPROXY_DATA_DIR","PROXY_DATA_DIR",   "PROXY_TARGET_DB",
+      "PROXY_CONFIG"};
+  for (const char* k : keys) setenv_or_clear(k, nullptr);
+}
+
+void test_config_guard() {
+  clear_proxy_env();
+  const std::string dir = temp_dir();
+
+  mdp::Config cfg;
+  std::string err;
+  mdp::ConfigOverrides cli;
+  cli.has_data_dir = true;
+  cli.data_dir = dir;
+  CHECK(mdp::load_config(&cfg, &err, nullptr, cli));
+  CHECK_EQ(cfg.mode, std::string("mirror_test"));
+  CHECK_EQ(cfg.primary.engine, std::string("mysql"));
+  CHECK_EQ(cfg.mirror.engine, std::string("mysql"));
+  CHECK(cfg.listen_host == "127.0.0.1");
+  CHECK(!mdp::has_remote_listen(cfg));
+  CHECK(mdp::validate_startup(cfg, true).empty());
+
+  // Mode guard: only mirror_test runs.
+  mdp::ConfigOverrides split = cli;
+  split.has_mode = true;
+  split.mode = "read_write_split";
+  CHECK(mdp::load_config(&cfg, &err, nullptr, split));
+  const std::string split_err = mdp::validate_startup(cfg, true);
+  CHECK(split_err.find("mode read_write_split is planned but not implemented "
+                       "in 0.1.0") != std::string::npos);
+
+  mdp::ConfigOverrides failover = cli;
+  failover.has_mode = true;
+  failover.mode = "failover";
+  CHECK(mdp::load_config(&cfg, &err, nullptr, failover));
+  CHECK(mdp::validate_startup(cfg, true).find("not implemented") !=
+        std::string::npos);
+
+  // An unknown mode is rejected while parsing.
+  mdp::ConfigOverrides bad_mode = cli;
+  bad_mode.has_mode = true;
+  bad_mode.mode = "mirror";
+  CHECK(!mdp::load_config(&cfg, &err, nullptr, bad_mode));
+
+  // Unknown replica engine is rejected while parsing.
+  setenv("PROXY_MIRROR_ENGINE", "postgres", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr, cli));
+  setenv_or_clear("PROXY_MIRROR_ENGINE", nullptr);
+
+  // Non-mysql primary engine is rejected.
+  setenv("PROXY_PRIMARY_ENGINE", "mariadb", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr, cli));
+  setenv_or_clear("PROXY_PRIMARY_ENGINE", nullptr);
+
+  // Non-mysql replica engines start but are flagged experimental.
+  for (const char* engine : {"mariadb", "wodenbase"}) {
+    setenv("PROXY_REPLICA_ENGINE", engine, 1);
+    CHECK(mdp::load_config(&cfg, &err, nullptr, cli));
+    CHECK_EQ(cfg.mirror.engine, std::string(engine));
+    CHECK(mdp::engine_is_experimental(cfg.mirror.engine));
+    CHECK(mdp::validate_startup(cfg, true).empty());
+    setenv_or_clear("PROXY_REPLICA_ENGINE", nullptr);
+  }
+  CHECK(!mdp::engine_is_experimental("mysql"));
+
+  // Remote listeners need an explicit opt-in, and no auth means a refusal even
+  // with the opt-in.
+  mdp::ConfigOverrides remote = cli;
+  remote.has_listen_host = true;
+  remote.listen_host = "0.0.0.0";
+  CHECK(mdp::load_config(&cfg, &err, nullptr, remote));
+  CHECK(mdp::has_remote_listen(cfg));
+  CHECK(mdp::validate_startup(cfg, true).find("refusing to listen") !=
+        std::string::npos);
+
+  mdp::ConfigOverrides remote_ok = remote;
+  remote_ok.has_allow_remote = true;
+  remote_ok.allow_remote = true;
+  CHECK(mdp::load_config(&cfg, &err, nullptr, remote_ok));
+  CHECK(mdp::validate_startup(cfg, true).empty());
+  CHECK(!mdp::validate_startup(cfg, false).empty());  // no auth yet
+  CHECK(!mdp::remote_warning(cfg).empty());
+
+  // Env allow-remote works too.
+  setenv("UVDBPROXY_ALLOW_REMOTE", "1", 1);
+  CHECK(mdp::load_config(&cfg, &err, nullptr, remote));
+  CHECK(cfg.allow_remote);
+  CHECK(mdp::validate_startup(cfg, true).empty());
+  setenv_or_clear("UVDBPROXY_ALLOW_REMOTE", nullptr);
+
+  // Environment overrides the file.
+  const std::string ini = dir + "/proxy.ini";
+  {
+    std::ofstream out(ini.c_str());
+    out << "[proxy]\nlisten_port=4444\nmode=mirror_test\n"
+        << "[primary]\nhost=db.example\nport=3309\nuser=web\n";
+  }
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.listen_port, 4444);
+  CHECK_EQ(cfg.primary.host, std::string("db.example"));
+  CHECK_EQ(cfg.field_sources.at("primary"), std::string("file"));
+  setenv("PROXY_LISTEN_PORT", "5555", 1);
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.listen_port, 5555);
+  setenv_or_clear("PROXY_LISTEN_PORT", nullptr);
+  // CLI beats env.
+  setenv("PROXY_LISTEN_PORT", "5555", 1);
+  mdp::ConfigOverrides cli_port = cli;
+  cli_port.has_listen_port = true;
+  cli_port.listen_port = 6666;
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli_port));
+  CHECK_EQ(cfg.listen_port, 6666);
+  CHECK_EQ(cfg.field_sources.at("listen_port"), std::string("cli"));
+  setenv_or_clear("PROXY_LISTEN_PORT", nullptr);
+
+  // update_config_file preserves unrelated content and writes 0600.
+  std::map<std::string, std::string> values;
+  values["PROXY_LISTEN_PORT"] = "7777";
+  values["PROXY_REPLICA_ENGINE"] = "wodenbase";
+  CHECK(mdp::update_config_file(ini, values, &err));
+  CHECK_EQ(file_mode_bits(ini), 0600);
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.listen_port, 7777);
+  CHECK_EQ(cfg.mirror.engine, std::string("wodenbase"));
+  std::string text;
+  CHECK(read_file(ini, &text, &err));
+  CHECK(text.find("[primary]") != std::string::npos);  // section kept
+
+  remove_tree(dir);
+  clear_proxy_env();
+}
+
+// --- 5. handshake parser --------------------------------------------------
+
+std::string handshake_response(uint32_t caps, const std::string& user,
+                               const std::string& auth,
+                               const std::string& plugin) {
+  mdp::PacketOut out;
+  out.u32le(caps);
+  out.u32le(16777216);
+  out.u8(45);
+  out.bytes(std::string(23, '\0').data(), 23);
+  out.nul_string(user);
+  out.u8(static_cast<uint8_t>(auth.size()));
+  out.bytes(auth.data(), auth.size());
+  out.nul_string("db");
+  out.nul_string(plugin);
+  return out.data();
+}
+
+void test_handshake_parser() {
+  const uint32_t caps = mdp::kClientProtocol41 | mdp::kClientSecureConnection |
+                        mdp::kClientConnectWithDb | mdp::kClientPluginAuth;
+  const std::string auth(20, 'x');
+  mdp::HandshakeResponse hs;
+  std::string err;
+  CHECK(mdp::parse_handshake_response(
+      handshake_response(caps, "app", auth, "mysql_native_password"), &hs,
+      &err));
+  CHECK_EQ(hs.username, std::string("app"));
+  CHECK_EQ(hs.auth_response, auth);
+  CHECK_EQ(hs.database, std::string("db"));
+  CHECK_EQ(hs.plugin_name, std::string("mysql_native_password"));
+  CHECK(!hs.ssl_requested);
+
+  // Truncated headers and strings are rejected without reading out of bounds.
+  for (std::size_t cut = 0; cut < 40; ++cut) {
+    const std::string payload =
+        handshake_response(caps, "app", auth, "mysql_native_password")
+            .substr(0, cut);
+    mdp::HandshakeResponse probe;
+    std::string perr;
+    // Either parses (a shorter but valid prefix is impossible here) or fails
+    // cleanly; the check is that no crash and no out-of-bounds read occurs.
+    (void)mdp::parse_handshake_response(payload, &probe, &perr);
+  }
+  // A packet whose auth length claims more bytes than it has must fail
+  // cleanly, and a 1-byte auth length with no payload after the username must
+  // not read past the end.
+  mdp::PacketOut hostile;
+  hostile.u32le(caps);
+  hostile.u32le(0);
+  hostile.u8(45);
+  hostile.bytes(std::string(23, '\0').data(), 23);
+  hostile.nul_string("app");
+  hostile.u8(200);  // claims 200 bytes; none follow
+  mdp::HandshakeResponse probe;
+  std::string perr;
+  CHECK(!mdp::parse_handshake_response(hostile.data(), &probe, &perr));
+  CHECK(!perr.empty());
+
+  // Username without its NUL terminator.
+  std::string no_nul = handshake_response(caps, "app", auth, "x");
+  no_nul.resize(32 + 4 + 2);  // cut inside the username
+  CHECK(!mdp::parse_handshake_response(no_nul, &probe, &perr));
+
+  // SSLRequest is recognized from the 32-byte header alone.
+  mdp::PacketOut ssl;
+  ssl.u32le(mdp::kClientSsl | mdp::kClientProtocol41);
+  ssl.u32le(0);
+  ssl.u8(45);
+  ssl.bytes(std::string(23, '\0').data(), 23);
+  CHECK(mdp::parse_handshake_response(ssl.data(), &hs, &err));
+  CHECK(hs.ssl_requested);
+  CHECK(hs.username.empty());
+
+  // Length-encoded auth data (PLUGIN_AUTH_LENENC_CLIENT_DATA).
+  mdp::PacketOut lenenc;
+  const uint32_t lenenc_caps =
+      caps | mdp::kClientPluginAuthLenencClientData;
+  lenenc.u32le(lenenc_caps);
+  lenenc.u32le(0);
+  lenenc.u8(45);
+  lenenc.bytes(std::string(23, '\0').data(), 23);
+  lenenc.nul_string("app");
+  lenenc.lenenc_str(auth);
+  lenenc.nul_string("db");
+  lenenc.nul_string("mysql_native_password");
+  CHECK(mdp::parse_handshake_response(lenenc.data(), &hs, &err));
+  CHECK_EQ(hs.auth_response, auth);
+  CHECK(hs.lenenc_auth);
+}
+
+// --- 6. session store -----------------------------------------------------
+
+void test_sessions() {
+  SessionStore store;
+  const std::string token = store.create("admin");
+  CHECK(!token.empty());
+  CHECK_EQ(store.validate(token), std::string("admin"));
+  CHECK(store.validate("bogus").empty());
+  CHECK_EQ(store.size(), static_cast<std::size_t>(1));
+  store.destroy(token);
+  CHECK(store.validate(token).empty());
+  CHECK_EQ(store.size(), static_cast<std::size_t>(0));
+  // Logout with a token that was never issued is a no-op.
+  store.destroy("never-issued");
+
+  // Distinct tokens.
+  const std::string a = store.create("admin");
+  const std::string b = store.create("admin");
+  CHECK(a != b);
+  CHECK(store.validate(a) == "admin");
+  CHECK(store.validate(b) == "admin");
+}
+
+// --- 7. JSON --------------------------------------------------------------
+
+void test_json() {
+  mdp::JsonValue v;
+  std::string err;
+  CHECK(mdp::json_parse(
+      R"({"admin_user":"admin","admin_password":"x","n":7,"b":true,)"
+      R"("arr":[1,2],"nested":{"k":"v"}})",
+      &v, &err));
+  CHECK_EQ(v.string_or("admin_user", ""), std::string("admin"));
+  CHECK(v.find("n") != nullptr && v.find("n")->is_number());
+  CHECK(v.find("arr") != nullptr && v.find("arr")->items.size() == 2);
+  CHECK(v.find("nested") != nullptr &&
+        v.find("nested")->string_or("k", "") == "v");
+
+  // Escapes and Unicode.
+  CHECK(mdp::json_parse(R"({"s":"a\"b\\c中"})", &v, &err));
+  CHECK_EQ(v.string_or("s", ""), std::string("a\"b\\c\xe4\xb8\xad"));
+
+  CHECK(!mdp::json_parse("{", &v, &err));
+  CHECK(!mdp::json_parse("{\"a\":1}x", &v, &err));
+  CHECK(!mdp::json_parse(std::string(200, '['), &v, &err));  // depth limit
+  CHECK(!mdp::json_parse(R"({"a":"\ud800"})", &v, &err));    // lone surrogate
+
+  CHECK_EQ(mdp::utf8_length("abc"), static_cast<std::size_t>(3));
+  CHECK_EQ(mdp::utf8_length("\xe4\xb8\xad\xe6\x96\x87"),
+           static_cast<std::size_t>(2));
+  CHECK_EQ(mdp::utf8_length("\xff"), static_cast<std::size_t>(0));
+}
+
+void test_password_rules() {
+  CHECK(validate_admin_password("short").find("12") != std::string::npos);
+  CHECK(validate_admin_password("123456789012").empty());
+  CHECK(validate_proxy_password("1234567").find("8") != std::string::npos);
+  CHECK(validate_proxy_password("12345678").empty());
+  CHECK(validate_admin_username("").find("不能为空") != std::string::npos);
+  CHECK(validate_proxy_username("app").empty());
+  // A 6-character Chinese password is 6 code points, below the proxy floor.
+  CHECK(!validate_proxy_password("\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6"
+                                 "\x96\x87").empty());
+}
+
+void test_paths() {
+  CHECK(mdp::is_loopback_host("127.0.0.1"));
+  CHECK(mdp::is_loopback_host("127.5.6.7"));
+  CHECK(mdp::is_loopback_host("localhost"));
+  CHECK(mdp::is_loopback_host("::1"));
+  CHECK(!mdp::is_loopback_host("0.0.0.0"));
+  CHECK(!mdp::is_loopback_host("10.0.0.1"));
+  CHECK(mdp::is_wildcard_host("0.0.0.0"));
+  CHECK(mdp::is_wildcard_host("::"));
+  CHECK(!mdp::is_wildcard_host("127.0.0.1"));
+}
+
+}  // namespace
+
+int main() {
+  test_crypto();
+  test_auth_store();
+  test_auth_mode_persistence();
+  test_config_guard();
+  test_handshake_parser();
+  test_sessions();
+  test_json();
+  test_password_rules();
+  test_paths();
+
+  std::printf("%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

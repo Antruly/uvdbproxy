@@ -26,14 +26,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config libuv1-dev \
-            libmariadb-dev libsqlite3-dev libssl-dev
+            libmysqlclient-dev libsqlite3-dev libssl-dev
 
       - name: 构建并安装 libuvcpp
         run: |
           git clone --depth 1 https://github.com/Antruly/libuvcpp.git /tmp/libuvcpp
           cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp
+            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
+            -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_TESTS=OFF \
+            -DUVCPP_ENABLE_DB=OFF -DUVCPP_ENABLE_REDIS=OFF \
+            -DUVCPP_ENABLE_YYJSON=OFF
           cmake --build /tmp/libuvcpp/build -j"$(nproc)"
           sudo cmake --install /tmp/libuvcpp/build
 
@@ -46,20 +49,27 @@ jobs:
       - name: 起 MySQL 测试库
         run: |
           docker run -d --name uvdbproxy-mysql \
-            -e MYSQL_ROOT_PASSWORD=root \
+            -e MYSQL_ROOT_PASSWORD=uvdb-test-pass-123 \
             -e MYSQL_DATABASE=uvdbproxy_test \
             -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
           for i in $(seq 1 60); do
-            docker exec uvdbproxy-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1 && break
+            docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 2
           done
-          docker exec uvdbproxy-mysql mysql -uroot -proot -e \
+          docker exec uvdbproxy-mysql mysql -uroot -puvdb-test-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test"
 
-      - name: 测试
+      - name: 单元与本地集成测试
         run: |
           ctest --test-dir build --output-on-failure
+
+      - name: 代理链路测试（主库 + 同实例从库）
+        run: |
+          TMPDIR=/tmp python3 tests/integration_test.py \
+            --binary build/uvdbproxy \
+            --mysql-port 3306 --mysql-user root --mysql-password uvdb-test-pass-123 \
+            --mysql-db uvdbproxy_test
 
       - name: 失败日志
         if: failure()

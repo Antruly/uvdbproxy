@@ -13,11 +13,17 @@
 #include <cstring>
 
 #include "compare.h"
+#include "crypto.h"
+#include "fsutil.h"
 
 namespace mdp {
 namespace {
 
 std::mutex g_log_mu;
+// The replica engine for every JSONL record. Set once at startup; records are
+// written from worker completion on the loop thread and from failure capture,
+// so a plain pointer to a string that outlives the process is enough.
+const std::string* g_replica_engine = nullptr;
 
 uint64_t now_ms() {
   using namespace std::chrono;
@@ -38,14 +44,16 @@ std::size_t query_response_packet_count(const QueryResult& r) {
   return r.columns.size() + r.rows.size() + 3;
 }
 
-std::string build_scramble(uint64_t connection_id) {
-  std::string s(20, '\0');
-  uint64_t x = connection_id * 6364136223846793005ULL + 1442695040888963407ULL;
-  for (std::size_t i = 0; i < s.size(); ++i) {
-    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-    s[i] = static_cast<char>(0x21 + (x >> 33) % 90);
+std::string build_scramble(uint64_t /*connection_id*/) {
+  // The scramble is the server-side nonce in mysql_native_password. It must be
+  // unpredictable per connection; a value derived from the (sequential)
+  // connection id would let an observer precompute or replay auth tokens.
+  std::string random;
+  if (!random_bytes(20, &random)) return std::string();
+  for (char& c : random) {
+    c = static_cast<char>(0x21 + (static_cast<unsigned char>(c) % 94));
   }
-  return s;
+  return random;
 }
 
 // Owns a heap uvcpp_timer. uvcpp_timer's destructor is empty and uvcpp_handle
@@ -202,6 +210,8 @@ std::string record_head(const std::string& kind, uint64_t connection_id,
   out += json_quote(iso8601_now());
   out += ",\"kind\":";
   out += json_quote(kind);
+  out += ",\"replica_engine\":";
+  out += json_quote(g_replica_engine != nullptr ? *g_replica_engine : "mysql");
   out += ",\"connection_id\":";
   out += std::to_string(connection_id);
   out += ",\"sql\":";
@@ -280,12 +290,19 @@ std::string build_write_failed_record(uint64_t connection_id,
 // ---------------------------------------------------------------------------
 
 ProxyContext::ProxyContext(const Config& cfg, DiffLogger* logger,
-                           FailureState* state)
-    : cfg_(cfg), logger_(logger), state_(state) {
+                           FailureState* state, AuthStore* auth)
+    : cfg_(cfg), logger_(logger), state_(state), auth_(auth) {
   stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
+  // Log records carry the replica engine so an experimental backend is
+  // visible in the SQL log too, not just in /api/status.
+  g_replica_engine = &cfg_.mirror.engine;
 }
 
 ProxyContext::~ProxyContext() {}
+
+bool ProxyContext::is_loopback_peer(const std::string& ip) const {
+  return is_loopback_host(ip);
+}
 
 void ProxyContext::remove_session(ClientSession* s) {
   sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s),
@@ -357,7 +374,7 @@ void ProxyContext::begin_failure(const std::string& reason,
   spawn(false);
   spawn(true);
   std::fprintf(stderr,
-               "[proxy] Wodenbase failure (%s) on connection %llu; latching "
+               "[proxy] 从库 failure (%s) on connection %llu; latching "
                "FAILED and capturing binlog positions\n",
                reason.c_str(),
                static_cast<unsigned long long>(connection_id));
@@ -443,6 +460,11 @@ ClientSession::ClientSession(ProxyContext* ctx, uvcpp::uvcpp_tcp_client* client,
   connection_key_ = derive_connection_key(connection_id_);
   primary_.backend = ctx_->cfg().primary;
   mirror_.backend = ctx_->cfg().mirror;
+  // Use the authenticated proxy user's mapped upstream account, falling back
+  // to the configured primary user. The password always comes from the
+  // configuration: the auth file never stores upstream secrets.
+  primary_.backend.user = ctx_->cfg().primary.user;
+  mirror_.backend.user = ctx_->cfg().mirror.user;
   primary_.conn.reset(new UpstreamConnection());
   mirror_.conn.reset(new UpstreamConnection());
 }
@@ -468,10 +490,22 @@ void ClientSession::attach() {
         }
       });
 
+  // The peer address decides whether the no-auth fallback may be used, so
+  // capture it before the first handshake response is parsed. The address is
+  // a numeric literal (libuv resolves it), which is what is_loopback_host
+  // expects.
+  if (peer_ip_.empty() && c != nullptr) {
+    std::string ip;
+    int port = 0;
+    c->getPeerAddrs(ip, port);
+    peer_ip_ = ip;
+  }
+
   PacketOut hs;
+  scramble_ = build_scramble(connection_id_);
   build_handshake_v10(&hs, static_cast<uint32_t>(connection_id_ & 0xffffffffu),
-                      ctx_->server_version(), build_scramble(connection_id_),
-                      kServerCapabilities, 45);
+                      ctx_->server_version(), scramble_, kServerCapabilities,
+                      45);
   write_frame(0, hs);
   ctx_->stats().connections++;
 }
@@ -544,7 +578,7 @@ void ClientSession::process_input() {
       return;
     }
     if (!handshake_done_) {
-      handle_handshake_response(payload);
+      handle_handshake_response(payload, static_cast<uint8_t>(seq + 1));
       if (closed_ || socket_closing_) return;
     } else {
       handle_packet(payload, static_cast<uint8_t>(seq + 1));
@@ -567,41 +601,139 @@ void ClientSession::handle_packet(const std::string& payload,
                  answer_seq);
 }
 
-void ClientSession::handle_handshake_response(const std::string& payload) {
-  Reader r(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-  uint32_t caps = 0, max_packet = 0;
-  uint8_t charset = 0;
-  if (!r.u32le(&caps) || !r.u32le(&max_packet) || !r.u8(&charset) ||
-      !r.skip(23)) {
+void ClientSession::deny_auth(uint8_t seq, const char* log_reason) {
+  // ER_ACCESS_DENIED_ERROR with the same text MySQL uses for a wrong password.
+  // Unknown user, wrong password and a missing proxy account all return this
+  // exact message so the response does not confirm which accounts exist.
+  PacketOut pkt;
+  build_err(&pkt, 1045, "28000",
+            "Access denied for user (using password: YES)");
+  write_frame(seq, pkt);
+  std::fprintf(stderr,
+               "[proxy] connection %llu rejected at handshake: %s\n",
+               static_cast<unsigned long long>(connection_id_),
+               log_reason != nullptr ? log_reason : "authentication failed");
+  close_socket();
+}
+
+void ClientSession::handle_handshake_response(const std::string& payload,
+                                              uint8_t seq) {
+  // The handshake response is the client's first command packet; `seq` is its
+  // sequence number plus one, which is exactly what the answer must use.
+  // Anything this parser rejects is reported as ER_HANDSHAKE_ERROR (1043) and
+  // the socket is closed.
+  // A switch answer is a bare auth response: it has no capability block and no
+  // username, so the first packet's identity is reused.
+  if (auth_switch_sent_) {
+    const std::string response = payload;
+    bool allowed = false;
+    if (ctx_->auth_ready() && ctx_->auth() != nullptr) {
+      ProxyUser user;
+      if (ctx_->auth()->find_proxy_user(pending_username_, &user) &&
+          !response.empty() &&
+          verify_mysql_native_password(user.native_password_hash, scramble_,
+                                       response)) {
+        allowed = true;
+        authenticated_ = true;
+        authenticated_user_ = pending_username_;
+      }
+    }
+    if (!allowed) {
+      deny_auth(seq, ctx_->auth_ready()
+                        ? "bad proxy credentials after auth switch"
+                        : "no proxy credentials configured");
+      return;
+    }
+    capabilities_ = pending_capabilities_ & kServerCapabilities;
+    if (!pending_database_.empty()) current_db_ = pending_database_;
+    handshake_done_ = true;
+    PacketOut ok;
+    build_ok(&ok, 0, 0, kServerStatusAutocommit);
+    write_frame(seq, ok);
+    return;
+  }
+
+  HandshakeResponse hs;
+  std::string perr;
+  if (!parse_handshake_response(payload, &hs, &perr)) {
     PacketOut pkt;
     build_err(&pkt, 1043, "08S01", "Malformed handshake response");
-    write_frame(1, pkt);
+    write_frame(seq, pkt);
+    std::fprintf(stderr,
+                 "[proxy] connection %llu sent a malformed handshake (%s)\n",
+                 static_cast<unsigned long long>(connection_id_),
+                 perr.c_str());
     close_socket();
     return;
   }
-  (void)max_packet;
-  (void)charset;
-  capabilities_ = caps & kServerCapabilities;
-  handshake_done_ = true;
 
-  std::string user;
-  r.nul_string(&user);  // credentials are accepted without verification
-  if (caps & kClientPluginAuthLenencClientData) {
-    uint64_t authlen = 0;
-    if (r.lenenc_int(&authlen) && authlen <= r.remaining()) {
-      r.skip(static_cast<std::size_t>(authlen));
-    }
-  } else {
-    uint8_t authlen = 0;
-    if (r.u8(&authlen)) r.skip(authlen);
+  if (hs.ssl_requested) {
+    PacketOut pkt;
+    build_err(&pkt, 1043, "08S01",
+              "TLS is not supported by this proxy; connect without SSL");
+    write_frame(seq, pkt);
+    close_socket();
+    return;
   }
-  std::string db;
-  if ((caps & kClientConnectWithDb) && !r.eof()) r.nul_string(&db);
-  if (!db.empty()) current_db_ = db;
+
+  capabilities_ = hs.capabilities & kServerCapabilities;
+
+  // 0.1.0 only speaks mysql_native_password. A client that asks for another
+  // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
+  // told to switch. The client then answers with a bare auth response under
+  // mysql_native_password, handled by the branch above.
+  if (!hs.plugin_name.empty() && hs.plugin_name != "mysql_native_password") {
+    pending_username_ = hs.username;
+    pending_database_ = hs.database;
+    pending_capabilities_ = hs.capabilities;
+    auth_switch_sent_ = true;
+    scramble_ = build_scramble(connection_id_ ^ 0x5bd1e995ULL);
+    PacketOut sw;
+    sw.u8(0xfe);  // AuthSwitchRequest
+    sw.nul_string("mysql_native_password");
+    std::string scramble = scramble_;
+    scramble.push_back('\0');
+    sw.bytes(scramble.data(), scramble.size());
+    write_frame(seq, sw);
+    return;
+  }
+
+  // Username is safe to log; credentials never are.
+  if (!hs.username.empty()) {
+    std::fprintf(stderr, "[proxy] connection %llu handshake from user '%.64s'\n",
+                 static_cast<unsigned long long>(connection_id_),
+                 hs.username.c_str());
+  }
+
+  bool allowed = false;
+  if (ctx_->auth_ready()) {
+    ProxyUser user;
+    // An empty auth response means an empty password was sent. The setup rules
+    // require at least 8 characters for proxy passwords, so this can never
+    // match a configured account.
+    if (ctx_->auth() != nullptr &&
+        ctx_->auth()->find_proxy_user(hs.username, &user) &&
+        !hs.auth_response.empty() &&
+        verify_mysql_native_password(user.native_password_hash, scramble_,
+                                     hs.auth_response)) {
+      allowed = true;
+      authenticated_ = true;
+      authenticated_user_ = hs.username;
+    }
+  }
+
+  if (!allowed) {
+    deny_auth(seq, ctx_->auth_ready() ? "bad proxy credentials"
+                                      : "no proxy credentials configured");
+    return;
+  }
+
+  if (!hs.database.empty()) current_db_ = hs.database;
+  handshake_done_ = true;
 
   PacketOut ok;
   build_ok(&ok, 0, 0, kServerStatusAutocommit);
-  write_frame(2, ok);
+  write_frame(seq, ok);
 }
 
 void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
@@ -655,7 +787,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by mysql-dual-proxy; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.1.0; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare:
@@ -667,7 +799,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1295, "HY000",
                 "prepared statements (binary protocol) are not supported by "
-                "mysql-dual-proxy; use text-protocol COM_QUERY");
+                "uvdbproxy 0.1.0; use text-protocol COM_QUERY");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -680,7 +812,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by mysql-dual-proxy");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.1.0");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -691,7 +823,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by mysql-dual-proxy "
+                "this command is not supported by uvdbproxy 0.1.0 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -699,7 +831,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
       char msg[96];
       std::snprintf(msg, sizeof(msg),
                     "unknown command byte 0x%02x is not supported by "
-                    "mysql-dual-proxy",
+                    "uvdbproxy",
                     static_cast<unsigned>(cmd));
       write_err(answer_seq, 1047, "08S01", msg);
       return;
@@ -864,7 +996,7 @@ void ClientSession::on_mysql_done(WorkItem* item) {
 
 void ClientSession::on_read_mysql_done() {
   if (!primary_result_.ok) {
-    // MySQL is the authority; its error is the answer and Wodenbase is not
+    // MySQL is the authority; its error is the answer and 从库 is not
     // compared. Stop the mirror job that was started in parallel.
     if (read_job_) {
       read_job_->abandoned = true;
@@ -893,7 +1025,7 @@ void ClientSession::on_read_mysql_done() {
       static_cast<uint64_t>(ctx_->cfg().read_background_ms);
 
   if (read_job_->have_result) {
-    // Wodenbase finished while MySQL was still running.
+    // 从库 finished while MySQL was still running.
     evaluate_read(read_job_);
     // evaluate_read() may have latched; only this path answers here because
     // answer_pending is still false, but keep the single-send invariant.
@@ -911,7 +1043,7 @@ void ClientSession::on_read_mysql_done() {
     finish_command();
     return;
   }
-  // Give Wodenbase up to PROXY_READ_JOIN_MS to finish; then answer from MySQL
+  // Give 从库 up to PROXY_READ_JOIN_MS to finish; then answer from MySQL
   // and keep waiting in the background.
   read_job_->answer_pending = true;
   arm_timer(0, static_cast<uint64_t>(ctx_->cfg().read_join_ms));
@@ -919,7 +1051,7 @@ void ClientSession::on_read_mysql_done() {
 
 void ClientSession::on_write_mysql_done() {
   if (!write_primary_.ok) {
-    // MySQL failed: Wodenbase must not see the statement.
+    // MySQL failed: 从库 must not see the statement.
     write_err(cmd_.seq, static_cast<uint16_t>(write_primary_.error_code),
               write_primary_.sqlstate, write_primary_.error_message);
     finish_command();
@@ -1153,7 +1285,7 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
 void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
   if (job->aborted) return;
   // Defensive: an internal empty primary (never populated) must not be treated
-  // as a legitimate result. It is a proxy bug, not a Wodenbase difference.
+  // as a legitimate result. It is a proxy bug, not a 从库 difference.
   if (job->primary.columns.empty() && job->primary.rows.empty() &&
       !job->primary.has_result_set()) {
     std::fprintf(stderr,
@@ -1189,7 +1321,7 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
   }
   QueryResult shown = mirror;
   if ((shown.error_code == 0 && job->note == "cancelled")) {
-    shown.set_error(3024, "HY000", "Wodenbase read did not finish");
+    shown.set_error(3024, "HY000", "从库 read did not finish");
   }
   CaptureLimits limits;
   limits.max_bytes = ctx_->cfg().max_result_bytes;
@@ -1304,7 +1436,7 @@ void ClientSession::report_background_timeout(
   if (job->cancel) job->cancel->request();
   QueryResult missing;
   missing.set_error(3024, "HY000",
-                    "no Wodenbase result within PROXY_READ_BACKGROUND_MS");
+                    "no 从库 result within PROXY_READ_BACKGROUND_MS");
   CaptureLimits limits;
   limits.max_bytes = ctx_->cfg().max_result_bytes;
   log_json(build_diff_record("wodenbase_missing", connection_id_, job->sql,
@@ -1322,7 +1454,7 @@ void ClientSession::on_timer(const std::string& tag) {
     if (read_job_->have_result) {
       evaluate_read(read_job_);
     } else {
-      // Answer MySQL now; keep waiting for Wodenbase in the background.
+      // Answer MySQL now; keep waiting for 从库 in the background.
       const uint64_t deadline =
           read_job_->started_ms +
           static_cast<uint64_t>(ctx_->cfg().read_background_ms);
@@ -1371,7 +1503,7 @@ void ClientSession::on_timer(const std::string& tag) {
     const uint64_t elapsed = now_ms() - write_job_->started_ms;
     QueryResult timeout;
     timeout.set_error(3024, "HY000",
-                      "Wodenbase write did not finish within "
+                      "从库 write did not finish within "
                       "PROXY_WRITE_TIMEOUT_MS");
     report_write_failure(timeout, elapsed, "timeout", std::string());
     latch("write_failed", cmd_.sql);

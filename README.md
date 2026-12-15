@@ -82,6 +82,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j
 ```
 
+上游主库/从库可以用环境变量或 `proxy.ini` 配置（示例见 `proxy.ini.example`）：
+
+```bash
+export PROXY_PRIMARY_HOST=127.0.0.1 PROXY_PRIMARY_PORT=3306
+export PROXY_PRIMARY_USER=root PROXY_PRIMARY_PASSWORD=change-me PROXY_PRIMARY_DB=appdb
+export PROXY_TARGET_DB=appdb
+export PROXY_MIRROR_HOST=127.0.0.1 PROXY_MIRROR_PORT=3307
+export PROXY_MIRROR_USER=root PROXY_MIRROR_PASSWORD=change-me PROXY_MIRROR_DB=appdb
+export PROXY_REPLICA_ENGINE=mysql   # 0.1.0 仅 mysql 完整验收
+```
+
 首次启动会在数据目录创建配置，并要求在浏览器中完成管理员初始化：
 
 ```bash
@@ -109,10 +120,11 @@ MySQL 代理：127.0.0.1:3307
 
 ## 数据与日志
 
-- 配置、管理员哈希、代理用户和 SQLite 计时数据默认放在 `--data-dir`。
-- SQL 计时采用有界队列 + 批量 SQLite 写入，不阻塞代理转发。
-- 从库同步支路使用独立队列/线程，有队列上限和超时。
+- 配置、管理员哈希、代理用户和差异日志默认放在 `--data-dir`。
+- 0.1.0 目前把 SQL 差异/失败写入 `proxy-diff.jsonl`；SQLite 计时和批量写入在后续 0.1.x 实现。
+- 从库同步支路目前沿用基线的同步转发实现；独立 worker/有界队列在后续实现。
 - 0.1.0 的从库同步是**尽力而为 + 告警**，不是跨库事务；持久化 outbox 在后续版本实现。
+- 0.1.0 的控制台是旧版内嵌页面；新前端设计稿尚未合入。
 
 ## 开发
 

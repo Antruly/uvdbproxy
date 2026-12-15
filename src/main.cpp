@@ -14,9 +14,11 @@
 #include <memory>
 #include <string>
 
+#include "auth.h"
 #include "compare.h"
 #include "config.h"
 #include "dashboard.h"
+#include "fsutil.h"
 #include "proxy.h"
 #include "state.h"
 #include "upstream.h"
@@ -85,6 +87,142 @@ std::string locate_config(int argc, char** argv, bool* required) {
   return "";
 }
 
+bool parse_port(const std::string& text, int lo, int hi, int* out,
+                std::string* err) {
+  errno = 0;
+  char* end = nullptr;
+  const long v = std::strtol(text.c_str(), &end, 10);
+  if (errno != 0 || end == text.c_str() || *end != '\0' || v < lo || v > hi) {
+    *err = "invalid port '" + text + "': expected " + std::to_string(lo) +
+           ".." + std::to_string(hi);
+    return false;
+  }
+  *out = static_cast<int>(v);
+  return true;
+}
+
+// Parses the 0.1.0 argument set. --config is located separately (it feeds
+// load_config), but is accepted here so the parser does not reject it.
+bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
+                std::string* err) {
+  auto take_value = [&](int* i, const std::string& flag,
+                        std::string* value) -> bool {
+    if (*i + 1 >= argc) {
+      *err = flag + " needs a value";
+      return false;
+    }
+    *value = argv[++*i];
+    return true;
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto split_eq = [&arg](const char* flag, std::string* value) -> bool {
+      const std::string prefix = std::string(flag) + "=";
+      if (arg.rfind(prefix, 0) != 0) return false;
+      *value = arg.substr(prefix.size());
+      return true;
+    };
+    std::string value;
+    if (arg == "--help" || arg == "-h") {
+      std::cout
+          << "uvdbproxy 0.1.0\n"
+             "Usage: uvdbproxy [options]\n"
+             "  --data-dir PATH      default $XDG_DATA_HOME/uvdbproxy or "
+             "~/.local/share/uvdbproxy\n"
+             "  --config PATH        INI config (optional)\n"
+             "  --listen-host HOST   default 127.0.0.1\n"
+             "  --listen-port PORT   default 3307\n"
+             "  --web-host HOST      default 127.0.0.1\n"
+             "  --web-port PORT      default 3308 (0 disables the console)\n"
+             "  --mode MODE          default mirror_test\n"
+             "  --allow-remote       permit non-loopback listeners (insecure "
+             "without TLS)\n"
+             "Environment: PROXY_* INI keys, UVDBPROXY_ALLOW_REMOTE=1, "
+             "UVDBPROXY_DATA_DIR\n";
+      std::exit(0);
+    }
+    if (arg == "--config" || arg == "-c") {
+      if (!take_value(&i, arg, &value)) return false;
+      continue;  // already handled by locate_config
+    }
+    if (arg.rfind("--config=", 0) == 0) continue;
+    if (arg == "--data-dir") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_data_dir = true;
+      cli->data_dir = value;
+      continue;
+    }
+    if (split_eq("--data-dir", &value)) {
+      cli->has_data_dir = true;
+      cli->data_dir = value;
+      continue;
+    }
+    if (arg == "--listen-host") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_listen_host = true;
+      cli->listen_host = value;
+      continue;
+    }
+    if (split_eq("--listen-host", &value)) {
+      cli->has_listen_host = true;
+      cli->listen_host = value;
+      continue;
+    }
+    if (arg == "--listen-port") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_listen_port = true;
+      if (!parse_port(value, 1, 65535, &cli->listen_port, err)) return false;
+      continue;
+    }
+    if (split_eq("--listen-port", &value)) {
+      cli->has_listen_port = true;
+      if (!parse_port(value, 1, 65535, &cli->listen_port, err)) return false;
+      continue;
+    }
+    if (arg == "--web-host") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_web_host = true;
+      cli->web_host = value;
+      continue;
+    }
+    if (split_eq("--web-host", &value)) {
+      cli->has_web_host = true;
+      cli->web_host = value;
+      continue;
+    }
+    if (arg == "--web-port") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_web_port = true;
+      if (!parse_port(value, 0, 65535, &cli->web_port, err)) return false;
+      continue;
+    }
+    if (split_eq("--web-port", &value)) {
+      cli->has_web_port = true;
+      if (!parse_port(value, 0, 65535, &cli->web_port, err)) return false;
+      continue;
+    }
+    if (arg == "--mode") {
+      if (!take_value(&i, arg, &value)) return false;
+      cli->has_mode = true;
+      cli->mode = value;
+      continue;
+    }
+    if (split_eq("--mode", &value)) {
+      cli->has_mode = true;
+      cli->mode = value;
+      continue;
+    }
+    if (arg == "--allow-remote") {
+      cli->has_allow_remote = true;
+      cli->allow_remote = true;
+      continue;
+    }
+    *err = "unknown argument '" + arg + "' (try --help)";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -101,17 +239,39 @@ int main(int argc, char** argv) {
     ~MysqlLibraryGuard() { mysql_library_end(); }
   } mysql_library_guard;
 
+  mdp::ConfigOverrides cli;
   std::string err;
+  if (!parse_args(argc, argv, &cli, &err)) {
+    std::cerr << "argument error: " << err << "\n";
+    return 2;
+  }
+
   bool config_required = false;
   const std::string config_path = locate_config(argc, argv, &config_required);
   mdp::Config cfg;
   if (!mdp::load_config(&cfg, &err,
-                        config_path.empty() ? nullptr : config_path.c_str())) {
-    if (config_required || !config_path.empty()) {
-      std::cerr << "configuration error: " << err << "\n";
-      return 2;
-    }
+                        config_path.empty() ? nullptr : config_path.c_str(),
+                        cli)) {
     std::cerr << "configuration error: " << err << "\n";
+    return 2;
+  }
+
+  // The identity store lives in the data directory. Load it before binding
+  // anything so a malformed or world-readable auth.json refuses startup.
+  if (!mdp::ensure_directory(cfg.data_dir, &err)) {
+    std::cerr << "data directory error: " << err << "\n";
+    return 2;
+  }
+  mdp::AuthStore auth(cfg.data_dir);
+  if (!auth.load(&err)) {
+    std::cerr << "auth error: " << err << "\n";
+    return 2;
+  }
+  const bool auth_ready = auth.initialized();
+
+  const std::string startup_error = mdp::validate_startup(cfg, auth_ready);
+  if (!startup_error.empty()) {
+    std::cerr << "startup refused: " << startup_error << "\n";
     return 2;
   }
 
@@ -127,13 +287,31 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  std::cout << "mysql-dual-proxy\n" << mdp::describe_config(cfg);
+  std::cout << "uvdbproxy 0.1.0\n" << mdp::describe_config(cfg);
+  if (mdp::has_remote_listen(cfg)) {
+    std::cout << mdp::remote_warning(cfg);
+    std::cout << "WARNING: allow_remote is enabled; the listeners are not "
+                 "loopback-only.\n";
+  } else {
+    std::cout << "listeners are loopback-only.\n";
+  }
+  if (mdp::engine_is_experimental(cfg.mirror.engine)) {
+    std::cout << "WARNING: replica_engine=" << cfg.mirror.engine
+              << " is experimental in 0.1.0; only mysql is validated.\n";
+  }
+  if (!auth_ready) {
+    std::cout << "WARNING: no admin/proxy credentials configured yet. Open "
+                 "http://"
+              << cfg.web_host << ":" << cfg.web_port
+              << "/setup to initialize. MySQL clients are rejected until "
+                 "setup completes.\n";
+  }
   if (cfg.target_db.empty()) {
     std::cout << "WARNING: target_db is empty; every statement will be answered "
                  "by MySQL only.\n";
   }
   if (state.failed()) {
-    std::cout << "WARNING: Wodenbase is latched FAILED ("
+    std::cout << "WARNING: 从库 is latched FAILED ("
               << state.reason() << " at " << state.stopped_at()
               << "). All statements are MySQL-only until restarted with "
                  "PROXY_RESET_FAILURE=1.\n";
@@ -142,7 +320,7 @@ int main(int argc, char** argv) {
   uvcpp::uvcpp_loop loop;
   loop.init();
 
-  mdp::ProxyContext ctx(cfg, &logger, &state);
+  mdp::ProxyContext ctx(cfg, &logger, &state, &auth);
   ctx.set_loop(&loop);
 
   uvcpp::uvcpp_tcp_server server(&loop);
@@ -159,6 +337,10 @@ int main(int argc, char** argv) {
     } else {
       std::cout << "dashboard on http://" << cfg.web_host << ":" << cfg.web_port
                 << "\n";
+      if (!auth_ready) {
+        std::cout << "setup: http://" << cfg.web_host << ":" << cfg.web_port
+                  << "/setup\n";
+      }
     }
   }
 

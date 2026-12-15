@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <vector>
 
 namespace mdp {
 
@@ -12,7 +14,10 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Optional session SQL mode applied immediately after connecting. Wodenbase
+  // Database engine, chosen explicitly. 0.1.0 accepts mysql for the primary
+  // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
+  std::string engine = "mysql";
+  // Optional session SQL mode applied immediately after connecting. 从库
   // defaults to MySQL 8's ONLY_FULL_GROUP_BY, while the application's MySQL may
   // run with it disabled; [mirror] sql_mode can match the authority.
   std::string session_sql_mode;
@@ -20,6 +25,11 @@ struct BackendConfig {
 
 struct Config {
   std::string config_file;  // file actually read, empty when env/defaults only
+  std::string data_dir;     // auth.json and, by default, runtime state live here
+  std::string mode = "mirror_test";
+  // Non-loopback listen/web addresses need this explicit opt-in. Never
+  // defaulted to true, and never inferred from the address itself.
+  bool allow_remote = false;
   std::string listen_host = "127.0.0.1";
   int listen_port = 3307;
   // Only statements scoped to this database run on both backends. Everything
@@ -29,7 +39,7 @@ struct Config {
   int web_port = 3308;  // local dashboard; 0 disables it
 
   BackendConfig primary;  // MySQL: the authority for every returned result.
-  BackendConfig mirror;   // Wodenbase: the system under test.
+  BackendConfig mirror;   // replica / system under test (INI section [mirror])
 
   std::string log_file = "proxy-diff.jsonl";
   std::string state_file = "proxy-state.json";
@@ -46,16 +56,64 @@ struct Config {
   std::size_t max_result_bytes = 1048576;
 
   int connect_timeout_sec = 5;
+
+  // Where each effective value came from: "cli", "env", "file" or "default".
+  // Keys are the logical names used by GET /api/config. Never contains values.
+  std::map<std::string, std::string> field_sources;
+};
+
+// Command-line values. A field is applied only when its has_* flag is set, so
+// load_config keeps its old signature/behaviour when none are given.
+struct ConfigOverrides {
+  bool has_data_dir = false;
+  std::string data_dir;
+  bool has_listen_host = false;
+  std::string listen_host;
+  bool has_listen_port = false;
+  int listen_port = 0;
+  bool has_web_host = false;
+  std::string web_host;
+  bool has_web_port = false;
+  int web_port = 0;
+  bool has_mode = false;
+  std::string mode;
+  bool has_allow_remote = false;
+  bool allow_remote = false;
 };
 
 // Loads an optional INI config file, then overlays PROXY_* environment
-// variables. Environment wins, so a service manager can override one value
-// without editing the file. Returns false and fills *err on an invalid
-// configuration. Passwords are never included in *err or describe_config().
-bool load_config(Config* out, std::string* err, const char* config_path);
+// variables, then the command-line overrides. Returns false and fills *err on
+// an invalid configuration. Passwords are never included in *err or
+// describe_config().
+bool load_config(Config* out, std::string* err, const char* config_path,
+                 const ConfigOverrides& cli = ConfigOverrides());
 
 // Human-readable description of the effective configuration, with no
 // credentials (passwords are simply omitted).
 std::string describe_config(const Config& cfg);
+
+// Startup guard shared by main() and the tests. Returns an empty string when
+// `cfg` may start, otherwise the exact operator-facing error. `auth_ready`
+// reports whether admin/proxy credentials exist in the data directory.
+std::string validate_startup(const Config& cfg, bool auth_ready);
+
+// True when any listen/web address is non-loopback. The caller prints
+// remote_warning() when this is true and startup is allowed.
+bool has_remote_listen(const Config& cfg);
+std::string remote_warning(const Config& cfg);
+
+// True when the replica engine is not fully validated in 0.1.0.
+bool engine_is_experimental(const std::string& engine);
+
+// Applies flat PROXY_* key/value updates to the INI file at `path`, preserving
+// unrelated lines and comments, and writes it atomically with mode 0600.
+// Keys are the same names environment variables use. The file is created when
+// absent. Returns false with *err on validation or I/O failure.
+bool update_config_file(const std::string& path,
+                        const std::map<std::string, std::string>& flat_values,
+                        std::string* err);
+
+// Creates the parent directory of `path` when it does not exist.
+bool ensure_directory_parent(const std::string& path, std::string* err);
 
 }  // namespace mdp
