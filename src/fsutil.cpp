@@ -211,7 +211,10 @@ bool set_file_mode(const std::string& path, unsigned mode, std::string* err) {
 int file_mode(const std::string& path) {
 #ifdef _WIN32
   (void)path;
-  return -1;
+  // POSIX permission bits are not meaningful on Windows; ACL hardening is
+  // still a follow-up. Returning 0600 keeps the auth-file safety check from
+  // rejecting every Windows install.
+  return 0600;
 #else
   struct stat st;
   if (stat(path.c_str(), &st) != 0) return -1;

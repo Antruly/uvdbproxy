@@ -16,6 +16,9 @@ if(MINGW)
   endif()
   include_directories("${UVCPP_ROOT}/include")
   set(UVP_UVCPP_ROUTE "MinGW prebuilt (${UVCPP_ROOT})")
+  # crypto.cpp uses OpenSSL's libcrypto; a MinGW build needs a Windows
+  # OpenSSL prefix (pass -DOPENSSL_ROOT_DIR=<prefix>).
+  find_package(OpenSSL REQUIRED)
 else()
   # libuvcpp is located either through its CMake package or, for prebuilt
   # release archives, through pkg-config. Both routes are kept.
@@ -161,10 +164,12 @@ endif()
 target_link_libraries(uvdbproxy PRIVATE uvdbproxy_core)
 
 if(MINGW)
+  target_include_directories(uvdbproxy_core PRIVATE ${OPENSSL_INCLUDE_DIR})
   target_link_libraries(uvdbproxy PRIVATE
     ${UVP_UVCPP_TARGET}
     "${MYSQLCLIENT_LIBRARY}"
-    ws2_32 secur32 crypt32 advapi32 iphlpapi userenv shell32 ole32
+    OpenSSL::Crypto
+    ws2_32 secur32 crypt32 bcrypt advapi32 iphlpapi userenv shell32 ole32
     Threads::Threads)
 else()
   target_link_libraries(uvdbproxy PRIVATE

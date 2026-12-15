@@ -26,14 +26,33 @@ void apply_connection_options(MYSQL* m, const Config& cfg,
   // MySQL 8 defaults to caching_sha2_password. Allow libmysqlclient to fetch
   // the server RSA key for the full-auth exchange when downstream TLS is not
   // negotiated (covers MySQL 8.4 where mysql_native_password is disabled).
+#if defined(MYSQL_OPT_GET_SERVER_PUBLIC_KEY)
   bool get_server_public_key = true;
   mysql_options(m, MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &get_server_public_key);
+#endif
 #if defined(MYSQL_OPT_SSL_MODE)
   unsigned int ssl_mode = SSL_MODE_DISABLED;
   if (b.tls_mode == "required") ssl_mode = SSL_MODE_REQUIRED;
   else if (b.tls_mode == "verify_ca") ssl_mode = SSL_MODE_VERIFY_CA;
   else if (b.tls_mode == "verify_identity") ssl_mode = SSL_MODE_VERIFY_IDENTITY;
   mysql_options(m, MYSQL_OPT_SSL_MODE, &ssl_mode);
+#if defined(MYSQL_OPT_SSL_CA)
+  if (!b.tls_ca.empty()) {
+    mysql_options(m, MYSQL_OPT_SSL_CA, b.tls_ca.c_str());
+  }
+#endif
+#elif defined(MYSQL_OPT_SSL_ENFORCE)
+  // MariaDB Connector/C (used by the MinGW build) has no MYSQL_OPT_SSL_MODE;
+  // map the same four modes onto its enforce/verify options.
+  my_bool enforce = (b.tls_mode != "disabled") ? 1 : 0;
+  mysql_options(m, MYSQL_OPT_SSL_ENFORCE, &enforce);
+#if defined(MYSQL_OPT_SSL_VERIFY_SERVER_CERT)
+  my_bool verify = (b.tls_mode == "verify_ca" ||
+                    b.tls_mode == "verify_identity")
+                       ? 1
+                       : 0;
+  mysql_options(m, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+#endif
 #if defined(MYSQL_OPT_SSL_CA)
   if (!b.tls_ca.empty()) {
     mysql_options(m, MYSQL_OPT_SSL_CA, b.tls_ca.c_str());
