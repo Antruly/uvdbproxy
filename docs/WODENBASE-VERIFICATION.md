@@ -52,6 +52,38 @@ RESUME + INSERT id=5 -> 两边都有 id=5
 DROP TABLE on Wodenbase -> 主库写入成功并锁定 -> resync -> 两边一致
 ```
 
+
+## 扩展矩阵（2026-12-16 补充）
+
+在基础验证之后继续执行了更完整的 Wodenbase 1.1.0 对拍：
+
+- 数据类型：TINYINT/SMALLINT/INT/BIGINT、DECIMAL(18,4)、FLOAT/DOUBLE、CHAR/VARCHAR/TEXT、
+  DATE/DATETIME(3)/TIMESTAMP、BOOLEAN、NULL、负数、零、Emoji/UTF-8、引号/反斜杠、空字符串。
+- 高级类型：JSON、ENUM、SET、VARBINARY、BLOB、BIGINT UNSIGNED 最大值
+  `18446744073709551615`。
+- 写入语义：多行 INSERT、`INSERT ... ON DUPLICATE KEY UPDATE`、`REPLACE INTO`、
+  `AUTO_INCREMENT`。
+- DDL 演进：`ALTER TABLE ADD COLUMN`、`MODIFY COLUMN`、`CREATE INDEX`、
+  `DROP INDEX`。
+- 批量数据：单表 300 行 INSERT、主从逐行一致；`resync all` 后每张表都 `rows_equal=true`。
+- 故障恢复：停止 Wodenbase 进程后，主库 UPDATE 仍成功（0.05s 返回），从库支路锁定；
+  Wodenbase 重启后 `recompare` 检出旧值 -> `resync` -> `resume` -> 新 INSERT 正常同步。
+- 数据记录/分析：SQL 记录带 `replica_engine=wodenbase`，状态/类型统计正确；读差异按
+  `inconsistent` 记录。
+
+扩展测试结果（4 个本地脚本）：
+
+```text
+基础 CRUD / 事务 / 数据列表分析: 19 checks, 0 failures
+不一致锁定 / 重比对 / 重同步 / 缺表恢复: 24 checks, 0 failures
+数据类型 / JSON / ENUM / BLOB / UPSERT / DDL 演进 / 300 行 / resync all: 33 checks, 0 failures
+Wodenbase 停机重启恢复: 17 checks, 0 failures
+合计: 93 checks, 0 failures
+```
+
+注意：Wodenbase 的 `CHECKSUM TABLE` 与 MySQL 不同；当前比较逻辑已改为逐行值比较，
+checksum 仅作为参考字段。`CHECKSUM` 字段不相同不代表数据不一致。
+
 ## 已知边界
 
 - Wodenbase 目前只验证 MySQL 协议/常规 SQL 子集；MySQL 特有 DDL、触发器、存储过程、
