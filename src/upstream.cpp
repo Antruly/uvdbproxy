@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 namespace mdp {
 namespace {
@@ -61,6 +63,89 @@ void apply_connection_options(MYSQL* m, const Config& cfg,
 #endif
 }
 
+
+namespace {
+std::mutex g_primary_mode_mutex;
+std::map<std::string, std::string> g_primary_mode_cache;
+
+// Probe the primary's effective session sql_mode. The proxy forwards the same
+// SQL to both servers, so the replica must run with the authority's mode;
+// otherwise Wodenbase's default ONLY_FULL_GROUP_BY rejects GROUP BY queries
+// that the primary MySQL accepts (error 1055).
+
+std::string strip_only_full_group_by(const std::string& mode) {
+  std::string out;
+  std::size_t start = 0;
+  while (start <= mode.size()) {
+    std::size_t end = mode.find(',', start);
+    if (end == std::string::npos) end = mode.size();
+    std::string part = mode.substr(start, end - start);
+    const std::size_t a = part.find_first_not_of(" \t");
+    const std::size_t b = part.find_last_not_of(" \t");
+    if (a != std::string::npos) part = part.substr(a, b - a + 1);
+    else part.clear();
+    std::string upper = part;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (!part.empty() && upper != "ONLY_FULL_GROUP_BY") {
+      if (!out.empty()) out.push_back(',');
+      out += part;
+    }
+    if (end == mode.size()) break;
+    start = end + 1;
+  }
+  return out;
+}
+
+bool probe_primary_sql_mode(const Config& cfg, std::string* out) {
+  if (!cfg.primary.session_sql_mode.empty()) {
+    *out = cfg.primary.session_sql_mode;
+    return true;
+  }
+  const std::string key = cfg.primary.host + ":" +
+                          std::to_string(cfg.primary.port) + "/" +
+                          cfg.primary.user;
+  {
+    std::lock_guard<std::mutex> lock(g_primary_mode_mutex);
+    auto it = g_primary_mode_cache.find(key);
+    if (it != g_primary_mode_cache.end()) {
+      *out = it->second;
+      return true;
+    }
+  }
+  MYSQL* m = mysql_init(nullptr);
+  if (m == nullptr) return false;
+  apply_connection_options(m, cfg, cfg.primary);
+  const bool connected =
+      mysql_real_connect(m, cfg.primary.host.c_str(),
+                         cfg.primary.user.c_str(),
+                         cfg.primary.password.c_str(), nullptr,
+                         static_cast<unsigned int>(cfg.primary.port), nullptr,
+                         0) != nullptr;
+  bool ok = false;
+  if (connected && mysql_set_character_set(m, "utf8mb4") == 0) {
+    const char* q = "SELECT @@SESSION.sql_mode";
+    if (mysql_real_query(m, q, static_cast<unsigned long>(std::strlen(q))) ==
+        0) {
+      MYSQL_RES* r = mysql_store_result(m);
+      if (r != nullptr) {
+        MYSQL_ROW row = mysql_fetch_row(r);
+        if (row != nullptr && row[0] != nullptr) {
+          *out = row[0];
+          ok = true;
+        }
+        mysql_free_result(r);
+      }
+    }
+  }
+  mysql_close(m);
+  if (ok) {
+    std::lock_guard<std::mutex> lock(g_primary_mode_mutex);
+    g_primary_mode_cache[key] = *out;
+  }
+  return ok;
+}
+}  // namespace
+
 MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
                   std::string* err, bool multi_statements) {
   MYSQL* m = mysql_init(nullptr);
@@ -87,11 +172,35 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
     mysql_close(m);
     return nullptr;
   }
-  if (!b.session_sql_mode.empty()) {
-    std::string escaped(b.session_sql_mode.size() * 2 + 1, '\0');
+  bool set_sql_mode = false;
+  std::string session_mode = b.session_sql_mode;
+  if (!session_mode.empty()) {
+    set_sql_mode = true;
+  } else if (b.host == cfg.mirror.host && b.port == cfg.mirror.port &&
+             b.user == cfg.mirror.user && b.db == cfg.mirror.db &&
+             b.engine == cfg.mirror.engine) {
+    // Align replica session sql_mode with the primary authority. This fixes
+    // Wodenbase's default ONLY_FULL_GROUP_BY rejecting valid primary queries
+    // (MySQL error 1055). If primary probing fails, fall back to MySQL's
+    // non-ONLY_FULL_GROUP_BY compatibility mode for Wodenbase.
+    std::string probed;
+    if (probe_primary_sql_mode(cfg, &probed)) {
+      session_mode = b.engine == "wodenbase"
+                         ? strip_only_full_group_by(probed)
+                         : probed;
+      set_sql_mode = true;
+    } else if (b.engine == "wodenbase") {
+      session_mode =
+          "STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
+          "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+      set_sql_mode = true;
+    }
+  }
+  if (set_sql_mode) {
+    std::string escaped(session_mode.size() * 2 + 1, '\0');
     const unsigned long n = mysql_real_escape_string(
-        m, &escaped[0], b.session_sql_mode.data(),
-        static_cast<unsigned long>(b.session_sql_mode.size()));
+        m, &escaped[0], session_mode.data(),
+        static_cast<unsigned long>(session_mode.size()));
     escaped.resize(n);
     const std::string stmt = "SET SESSION sql_mode='" + escaped + "'";
     if (mysql_real_query(m, stmt.data(), static_cast<unsigned long>(stmt.size())) != 0) {

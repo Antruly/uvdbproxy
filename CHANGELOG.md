@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.8 — 2026-12-16
+
+- 修复 Wodenbase 从库报 1055 `only_full_group_by`、而主库 MySQL 能执行成功的真实差异：从库未显式配置 `replica_sql_mode` 时，连接会自动探测主库会话 `sql_mode` 并应用；Wodenbase 还会去掉 `ONLY_FULL_GROUP_BY`（主库已作为权威过滤，Wodenbase 的函数依赖判定较弱），探测失败时回退到不含 `ONLY_FULL_GROUP_BY` 的兼容模式
+- 从库比对不再把整数宽度（LONG/LONGLONG）与 DECIMAL/NEWDECIMAL 的差异误报为 `column_metadata` 不一致（值比较仍严格进行）
+- 设置页补充说明：`replica_sql_mode` 留空自动跟随主库
+
 ## 0.2.7 — 2026-12-16
 
 - SQL 记录中从库执行失败明确标记为「执行失败」：列表从库耗时列不再显示 `<1 ms` 而显示红色「执行失败」（悬停可看错误），详情显示「从库结果=执行失败」与具体错误文本；后端仍以 `status=error` 和 `error` 字段记录失败原因

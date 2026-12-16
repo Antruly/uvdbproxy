@@ -894,6 +894,17 @@ ComparisonResult compare_results(const QueryResult& primary,
     return out;
   }
 
+  auto types_compatible = [](uint8_t x, uint8_t y) {
+    if (x == y) return true;
+    // Integer width (LONG vs LONGLONG for a literal/CASE) and DECIMAL vs
+    // NEWDECIMAL differ across MySQL and Wodenbase while returning the same
+    // values. Treat those as the same wire type family for mirror checks.
+    auto is_int = [](uint8_t t) {
+      return t == 1 || t == 2 || t == 3 || t == 8 || t == 9;
+    };
+    auto is_dec = [](uint8_t t) { return t == 0 || t == 246; };
+    return (is_int(x) && is_int(y)) || (is_dec(x) && is_dec(y));
+  };
   bool meta_diff = false;
   for (std::size_t i = 0; i < primary.columns.size(); ++i) {
     const ColumnDef& a = primary.columns[i];
@@ -902,7 +913,7 @@ ComparisonResult compare_results(const QueryResult& primary,
     // metadata. 从库 can report different flags while returning exactly
     // the same values; that is not a data mismatch and must not latch the
     // proxy. Names and wire types remain hard metadata checks.
-    if (a.name != b.name || a.type != b.type) {
+    if (a.name != b.name || !types_compatible(a.type, b.type)) {
       ColumnDiff d;
       d.index = i;
       d.primary_name = a.name;
