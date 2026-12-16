@@ -827,7 +827,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.10 only speaks mysql_native_password. A client that asks for another
+  // 0.2.11 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -936,7 +936,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.10; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.11; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1048,7 +1048,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.10");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.11");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1061,7 +1061,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.10");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.11");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1072,7 +1072,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.10 "
+                "this command is not supported by uvdbproxy 0.2.11 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -2007,10 +2007,32 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
       ctx_->stats().equal_read_mirror_ms += mirror_ms;
       return;
     }
+    std::string diff_detail = cmp.reason;
+    if (cmp.reason != "row_order" && !cmp.cell_diffs.empty()) {
+      const CellDiff& d = cmp.cell_diffs.front();
+      std::string col = "列#" + std::to_string(d.col);
+      if (d.col < job->primary.columns.size() &&
+          !job->primary.columns[d.col].name.empty()) {
+        col = job->primary.columns[d.col].name;
+      }
+      auto clip = [](const std::string& v) {
+        return v.size() > 120 ? v.substr(0, 120) + "..." : v;
+      };
+      diff_detail += " · 列 " + col + " 主库=" +
+                     (d.primary_null ? std::string("NULL") : "'" + clip(d.primary) + "'") +
+                     " 从库=" +
+                     (d.mirror_null ? std::string("NULL") : "'" + clip(d.mirror) + "'") +
+                     " · 行 " + std::to_string(d.row + 1);
+    } else if (cmp.reason != "row_order" && !cmp.column_diffs.empty()) {
+      const ColumnDiff& d = cmp.column_diffs.front();
+      diff_detail += " · 列 " + d.primary_name + " 类型 " +
+                     std::to_string(d.primary_type) + " vs " +
+                     std::to_string(d.mirror_type);
+    }
     emit_job_record(job,
                     cmp.reason == "row_order" ? "row_order" : "inconsistent",
                     mirror_ms,
-                    cmp.reason == "row_order" ? std::string() : cmp.reason);
+                    cmp.reason == "row_order" ? std::string() : diff_detail);
     CaptureLimits limits;
     limits.max_bytes = ctx_->cfg().max_result_bytes;
     log_json(build_diff_record("read_diff", connection_id_, job->sql,
