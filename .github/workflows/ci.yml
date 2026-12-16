@@ -65,14 +65,14 @@ jobs:
             -p 3306:3306 mysql:${{ matrix.mysql }} --character-set-server=utf8mb4 ${{ matrix.server_args }}
           ready=0
           for i in $(seq 1 60); do
-            if docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi
+            if docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -h127.0.0.1 -P3306 --protocol=TCP -uroot -puvdb-test-pass-123 -e "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi
             if ! docker inspect -f '{{.State.Running}}' uvdbproxy-mysql-${{ strategy.job-index }} 2>/dev/null | grep -q true; then
               echo "container uvdbproxy-mysql-${{ strategy.job-index }} exited"; docker logs uvdbproxy-mysql-${{ strategy.job-index }} 2>&1 | tail -60; exit 1
             fi
             sleep 2
           done
           if [ "$ready" != 1 ]; then echo "timeout waiting for uvdbproxy-mysql-${{ strategy.job-index }}"; docker logs uvdbproxy-mysql-${{ strategy.job-index }} 2>&1 | tail -60; exit 1; fi
-          docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -uroot -puvdb-test-pass-123 -e \
+          docker exec uvdbproxy-mysql-${{ strategy.job-index }} mysql -h127.0.0.1 -P3306 --protocol=TCP -uroot -puvdb-test-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
              CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"
@@ -86,14 +86,14 @@ jobs:
             -p 3307:3306 mysql:${{ matrix.mysql }} --character-set-server=utf8mb4 ${{ matrix.server_args }}
           ready=0
           for i in $(seq 1 60); do
-            if docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi
+            if docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -h127.0.0.1 -P3306 --protocol=TCP -uroot -puvdb-replica-pass-123 -e "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi
             if ! docker inspect -f '{{.State.Running}}' uvdbproxy-replica-${{ strategy.job-index }} 2>/dev/null | grep -q true; then
               echo "container uvdbproxy-replica-${{ strategy.job-index }} exited"; docker logs uvdbproxy-replica-${{ strategy.job-index }} 2>&1 | tail -60; exit 1
             fi
             sleep 2
           done
           if [ "$ready" != 1 ]; then echo "timeout waiting for uvdbproxy-replica-${{ strategy.job-index }}"; docker logs uvdbproxy-replica-${{ strategy.job-index }} 2>&1 | tail -60; exit 1; fi
-          docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -uroot -puvdb-replica-pass-123 -e \
+          docker exec uvdbproxy-replica-${{ strategy.job-index }} mysql -h127.0.0.1 -P3306 --protocol=TCP -uroot -puvdb-replica-pass-123 -e \
             "CREATE DATABASE IF NOT EXISTS uvdbproxy_test; \
              CREATE USER IF NOT EXISTS 'uvdb'@'%' IDENTIFIED WITH mysql_native_password BY 'uvdb-pass-123'; \
              GRANT ALL PRIVILEGES ON *.* TO 'uvdb'@'%'; FLUSH PRIVILEGES;"

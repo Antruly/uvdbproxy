@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.18.
+"""Integration tests for uvdbproxy 0.2.19.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -696,7 +696,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.18" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.19" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -742,13 +742,14 @@ def test_upstream(binary, tmp, args):
         "PROXY_PRIMARY_PASSWORD": args.mysql_password,
         "PROXY_PRIMARY_DB": args.mysql_db,
         "PROXY_TARGET_DB": args.mysql_db,
-        # The replica is the same local instance: this only proves routing and
-        # comparison plumbing, never production isolation.
+        # Prefer a dedicated replica instance when supplied (CI starts a
+        # second MySQL on 3307). Falling back to the primary instance would be
+        # rejected by the topology guard (same host+port for primary/mirror).
         "PROXY_MIRROR_HOST": "127.0.0.1",
-        "PROXY_MIRROR_PORT": str(args.mysql_port),
-        "PROXY_MIRROR_USER": args.mysql_user,
-        "PROXY_MIRROR_PASSWORD": args.mysql_password,
-        "PROXY_MIRROR_DB": args.mysql_db,
+        "PROXY_MIRROR_PORT": str(args.replica_port or args.mysql_port),
+        "PROXY_MIRROR_USER": args.replica_user or args.mysql_user,
+        "PROXY_MIRROR_PASSWORD": args.replica_password or args.mysql_password,
+        "PROXY_MIRROR_DB": args.replica_db or args.mysql_db,
     }
     p = Proxy(binary, data, env=env)
     check(p.start(), "upstream proxy starts")
@@ -819,25 +820,39 @@ def test_sql_records(binary, tmp, args):
         print("SKIP sql record tests (no --mysql-port)")
         return
     db = args.mysql_db
-    rep_db = db + "_replica"
+    # On a dedicated replica instance the client still runs with the primary
+    # database name selected (the real deployment uses the same schema name on
+    # both sides), so seed that schema there. The same-instance fallback uses
+    # a separate schema to exercise double-write isolation.
+    separate_replica = bool(args.replica_port and
+                            args.replica_port != args.mysql_port)
+    rep_db = db if separate_replica else (db + "_replica")
 
     def direct(sql):
-        # Setup/teardown against the local test MySQL instance only.
+        # Primary test MySQL instance.
         return mysql_query(args.mysql_port, args.mysql_user,
                            args.mysql_password, sql)
 
-    ok, res = direct("DROP DATABASE IF EXISTS %s" % rep_db)
+    rep_port = args.replica_port or args.mysql_port
+    rep_user = args.replica_user or args.mysql_user
+    rep_password = args.replica_password or args.mysql_password
+
+    def direct_replica(sql):
+        # Dedicated replica MySQL instance when supplied by CI.
+        return mysql_query(rep_port, rep_user, rep_password, sql)
+
+    ok, res = direct_replica("DROP DATABASE IF EXISTS %s" % rep_db)
     check(ok, "drop replica test database (%s)" % (res,))
-    ok, res = direct("CREATE DATABASE %s CHARACTER SET utf8mb4" % rep_db)
+    ok, res = direct_replica("CREATE DATABASE %s CHARACTER SET utf8mb4" % rep_db)
     check(ok, "create replica test database (%s)" % (res,))
-    for target in (db, rep_db):
+    for target, runner in ((db, direct), (rep_db, direct_replica)):
         for tbl in ("rec_probe", "rec_order"):
-            ok, res = direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+            ok, res = runner("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
             check(ok, "drop %s (%s)" % (tbl, res))
-        ok, res = direct("CREATE TABLE %s.rec_probe (id INT PRIMARY KEY, "
+        ok, res = runner("CREATE TABLE %s.rec_probe (id INT PRIMARY KEY, "
                          "name VARCHAR(32))" % target)
         check(ok, "create rec_probe in %s (%s)" % (target, res))
-        ok, res = direct("CREATE TABLE %s.rec_order (id INT PRIMARY KEY, "
+        ok, res = runner("CREATE TABLE %s.rec_order (id INT PRIMARY KEY, "
                          "v VARCHAR(16))" % target)
         check(ok, "create rec_order in %s (%s)" % (target, res))
     ok, res = direct("DROP TABLE IF EXISTS %s.rec_primary_only" % db)
@@ -850,13 +865,13 @@ def test_sql_records(binary, tmp, args):
     ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
                      "(2, 'two')" % db)
     check(ok, "seed primary rec_probe (%s)" % (res,))
-    ok, res = direct("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
+    ok, res = direct_replica("INSERT INTO %s.rec_probe VALUES (1, 'init'), "
                      "(2, 'two')" % rep_db)
     check(ok, "seed replica rec_probe (%s)" % (res,))
     ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
                      "(3,'c'),(4,'d'),(5,'e')" % db)
     check(ok, "seed primary rec_order (%s)" % (res,))
-    ok, res = direct("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
+    ok, res = direct_replica("INSERT INTO %s.rec_order VALUES (1,'a'),(2,'b'),"
                      "(3,'c'),(4,'d'),(5,'e')" % rep_db)
     check(ok, "seed replica rec_order (%s)" % (res,))
 
@@ -868,13 +883,13 @@ def test_sql_records(binary, tmp, args):
         "PROXY_PRIMARY_PASSWORD": args.mysql_password,
         "PROXY_PRIMARY_DB": db,
         "PROXY_TARGET_DB": db,
-        # Same local server for the replica: writes are applied twice, so the
-        # write assertions below use no-op-effect statements; reads and
-        # comparison statuses exercise the real primary+replica path.
+        # Use the dedicated replica instance when supplied; otherwise fall
+        # back to the primary endpoint (the topology guard rejects same host
+        # and port, so the fallback only works when the guard allows it).
         "PROXY_MIRROR_HOST": "127.0.0.1",
-        "PROXY_MIRROR_PORT": str(args.mysql_port),
-        "PROXY_MIRROR_USER": args.mysql_user,
-        "PROXY_MIRROR_PASSWORD": args.mysql_password,
+        "PROXY_MIRROR_PORT": str(args.replica_port or args.mysql_port),
+        "PROXY_MIRROR_USER": args.replica_user or args.mysql_user,
+        "PROXY_MIRROR_PASSWORD": args.replica_password or args.mysql_password,
         "PROXY_MIRROR_DB": rep_db,
     }
     p = Proxy(binary, data, env=env)
@@ -1116,10 +1131,11 @@ def test_sql_records(binary, tmp, args):
         check(st == 200 and b"id,ts,connection_id,kind,sql" in body,
               "sql CSV export works")
     finally:
-        for target in (db, rep_db):
+        for target, runner in ((db, direct), (rep_db, direct_replica)):
             for tbl in ("rec_probe", "rec_order", "rec_primary_only"):
-                direct("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
-        direct("DROP DATABASE IF EXISTS %s" % rep_db)
+                runner("DROP TABLE IF EXISTS %s.%s" % (target, tbl))
+        if rep_db != db:
+            direct_replica("DROP DATABASE IF EXISTS %s" % rep_db)
         out = p.output()
         if args.mysql_password:
             check(args.mysql_password not in out,
@@ -1530,11 +1546,22 @@ def test_replica_ops(binary, tmp, args):
         }
         gdata = os.path.join(tmp, "replica_guard")
         gp = Proxy(binary, gdata, env=guard_env)
-        gp.start()
-        gp.setup()
-        gp.stop()
-        gp = Proxy(binary, gdata, env=guard_env)
-        if gp.start():
+        started_same = gp.start()
+        if started_same:
+            gp.setup()
+            gp.stop()
+            gp = Proxy(binary, gdata, env=guard_env)
+            started_same = gp.start()
+        if not started_same:
+            out = gp.output()
+            check(("相同" in out or "same" in out.lower() or
+                   "本服务" in out or "递归" in out or "端口" in out),
+                  "same host:port primary/replica rejected at startup")
+            ok, rows = direct_primary(
+                "SELECT id FROM `%s`.rs_guard" % guard_db)
+            check(ok and rows == [["1"]],
+                  "guard table untouched after topology refusal (%s)" % (rows,))
+        else:
             try:
                 st, hdrs, _ = gp.login()
                 gcookie = gp.cookie_from(hdrs)
@@ -1554,9 +1581,6 @@ def test_replica_ops(binary, tmp, args):
                 "SELECT id FROM `%s`.rs_guard" % guard_db)
             check(ok and rows == [["1"]],
                   "guard table untouched after refused resync (%s)" % (rows,))
-        else:
-            check(False, "guard proxy starts")
-            gp.output()
     finally:
         out = p.output()
         for tbl in probe_tables:
