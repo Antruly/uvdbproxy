@@ -3,8 +3,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -282,7 +284,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.15") != std::string::npos);
+                       "in 0.2.16") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -640,6 +642,59 @@ void test_sql_store_helpers() {
   rmdir(dir.c_str());
 }
 
+
+void test_sql_backlog_store() {
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    SqlRecord w;
+    w.ts = "2026-12-16T01:00:00.000Z";
+    w.connection_id = 7;
+    w.kind = "UPDATE";
+    w.sql = "UPDATE t SET v=1 WHERE id=2";
+    w.status = "skipped";
+    w.db = "other_db";
+    store.enqueue(w);
+    SqlRecord r = w;
+    r.kind = "SELECT";
+    r.sql = "SELECT * FROM t";
+    store.enqueue(r);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    store.close();
+  }
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    std::vector<SqlRecordRow> rows;
+    CHECK(store.list_skipped(&rows, &err));
+    CHECK_EQ(rows.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(rows[0].record.db, std::string("other_db"));
+    CHECK(store.update_record_outcome(rows[0].id, "success", 12, "", &err));
+    CHECK(store.update_record_outcome(
+        rows[1].id, "skipped", 0, "读取跳过", &err));
+    SqlQueryFilter filter;
+    filter.range = "all";
+    SqlQueryPage page;
+    CHECK(store.query(filter, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(2));
+    CHECK_EQ(page.records[0].record.db, std::string("other_db"));
+    SqlAnalysis a;
+    CHECK(store.analyze("all", &a, &err));
+    CHECK_EQ(a.total, static_cast<uint64_t>(2));
+    CHECK_EQ(a.status_counts[0], static_cast<uint64_t>(1));
+    CHECK_EQ(a.status_counts[4], static_cast<uint64_t>(1));
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -653,6 +708,7 @@ int main() {
   test_password_rules();
   test_paths();
   test_sql_store_helpers();
+  test_sql_backlog_store();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

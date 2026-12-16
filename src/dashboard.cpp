@@ -741,7 +741,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.15 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.16 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -889,7 +889,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.15 console and any existing
+  // `mirror` is kept as an alias so the 0.2.16 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1166,7 +1166,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.15 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.16 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1188,7 +1188,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.15 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.16 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1602,6 +1602,15 @@ void Dashboard::route_replica_retry_status(uvcpp::uvcpp_http_request&,
 
 void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
                                             uvcpp::uvcpp_http_response& resp) {
+  {
+    std::lock_guard<std::mutex> lock(compare_mu_);
+    if (compare_active_) {
+      send_json(resp, 409,
+                "{\"ok\":false,\"error\":\"当前有比对/差异同步任务在运行，请先等待完成或停止\"}",
+                "");
+      return;
+    }
+  }
   if (backlog_retry_running_.exchange(true)) {
     send_json(resp, 409,
               "{\"ok\":false,\"error\":\"已有积压重试任务在运行\"}", "");
@@ -1641,7 +1650,22 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
       failed = 1;
       msg = "从库连接失败，积压未重试: " + err;
     } else {
-      for (int pass = 0; pass < 4 && failed == 0; ++pass) {
+      {
+        std::vector<SqlRecordRow> pending;
+        std::string lerr;
+        if (store->list_skipped(&pending, &lerr)) {
+          for (const SqlRecordRow& row : pending) {
+            if (row.record.kind == "SELECT") {
+              std::string uerr;
+              store->update_record_outcome(
+                  row.id, "skipped", 0,
+                  "读取跳过：非并发执行，无比对意义，不参与积压重试", &uerr);
+              ++reads_skipped;
+            }
+          }
+        }
+      }
+      for (int pass = 0; pass < 10 && failed == 0; ++pass) {
         std::vector<SqlRecordRow> rows;
         if (!store->list_skipped(&rows, &err)) {
           failed = 1;
@@ -1650,14 +1674,7 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
         }
         bool any_write = false;
         for (const SqlRecordRow& row : rows) {
-          if (row.record.kind == "SELECT") {
-            std::string uerr;
-            store->update_record_outcome(
-                row.id, "skipped", 0,
-                "读取跳过：非并发执行，无比对意义，不参与积压重试", &uerr);
-            ++reads_skipped;
-            continue;
-          }
+          if (row.record.kind == "SELECT") continue;
           any_write = true;
           const uint64_t t0 = now_ms();
           const std::string query_db =

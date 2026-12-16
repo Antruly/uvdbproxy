@@ -75,6 +75,28 @@ std::string utc_date_prefix(std::time_t secs) {
   return std::string(buf);
 }
 
+// Start of the current day in the server's local timezone, converted back to
+// the UTC ISO prefix used by sql_records.ts. Using UTC midnight here would
+// exclude local 00:00-08:00 records on CST/UTC+8 hosts.
+std::string local_day_start_utc() {
+  const std::time_t now = std::time(nullptr);
+  std::tm local;
+#ifdef _WIN32
+  localtime_s(&local, &now);
+#else
+  localtime_r(&now, &local);
+#endif
+  local.tm_hour = 0;
+  local.tm_min = 0;
+  local.tm_sec = 0;
+  local.tm_isdst = -1;
+  const std::time_t start = std::mktime(&local);
+  if (start == static_cast<std::time_t>(-1)) {
+    return utc_date_prefix(now).substr(0, 10) + "T00:00:00";
+  }
+  return utc_date_prefix(start);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -709,7 +731,7 @@ bool time_range_bound(const std::string& range, std::string* bound) {
   if (range.empty() || range == "all") return false;
   const std::time_t now = std::time(nullptr);
   if (range == "today") {
-    *bound = utc_date_prefix(now).substr(0, 10) + "T00:00:00";
+    *bound = local_day_start_utc();
   } else if (range == "24h") {
     *bound = utc_date_prefix(now - 86400);
   } else if (range == "7d") {

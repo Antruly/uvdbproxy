@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.15 default configuration
+# uvdbproxy 0.2.16 default configuration
 # Do NOT pre-fill primary/replica connections here: start uvdbproxy, open
 # http://127.0.0.1:3308/setup, then configure primary and replica (host, port,
 # user, password, test connection, database) in the console Settings page.
