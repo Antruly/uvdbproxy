@@ -985,6 +985,8 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_str("replica_tls", cfg.mirror.tls_mode, lookup("replica"));
   add_str("replica_tls_ca", cfg.mirror.tls_ca, lookup("replica"));
   add_str("replica_sql_mode", cfg.mirror.session_sql_mode, lookup("replica"));
+  add_str("stop_on_read_mismatch", cfg.stop_on_read_mismatch ? "1" : "0",
+          lookup("stop_on_read_mismatch"));
   add_int("read_join_ms", cfg.read_join_ms, lookup("read_join_ms"));
   add_int("write_timeout_ms", cfg.write_timeout_ms, lookup("write_timeout_ms"));
 }
@@ -1046,6 +1048,7 @@ bool map_config_field(const std::string& name, std::string* key,
       {"replica_tls", "PROXY_MIRROR_TLS"},
       {"replica_tls_ca", "PROXY_MIRROR_TLS_CA"},
       {"replica_sql_mode", "PROXY_MIRROR_SQL_MODE"},
+      {"stop_on_read_mismatch", "PROXY_STOP_ON_READ_MISMATCH"},
       {"read_join_ms", "PROXY_READ_JOIN_MS"},
       {"write_timeout_ms", "PROXY_WRITE_TIMEOUT_MS"},
   };
@@ -1150,6 +1153,15 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
       if (value != "mirror_test") {
         send_json(resp, 400,
                   "{\"ok\":false,\"error\":\"0.2.6 仅支持 mode=mirror_test\"}", "");
+        return;
+      }
+    } else if (member.first == "stop_on_read_mismatch") {
+      if (value == "true" || value == "on") value = "1";
+      else if (value == "false" || value == "off") value = "0";
+      if (value != "0" && value != "1") {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"stop_on_read_mismatch 只能是 0 或 1\"}",
+                  "");
         return;
       }
     } else if (member.first == "primary_tls" || member.first == "replica_tls") {
@@ -1473,6 +1485,20 @@ void Dashboard::route_resume(uvcpp::uvcpp_http_request&,
             "");
 }
 
+namespace {
+bool persist_stop_on_mismatch(ProxyContext* ctx, bool stop, std::string* err) {
+  std::string path = ctx->cfg().config_file;
+  const char* env_config = std::getenv("PROXY_CONFIG");
+  if (path.empty() && env_config != nullptr && env_config[0] != '\0') {
+    path = env_config;
+  }
+  if (path.empty()) path = ctx->cfg().data_dir + "/proxy.ini";
+  std::map<std::string, std::string> patch;
+  patch["PROXY_STOP_ON_READ_MISMATCH"] = stop ? "1" : "0";
+  return update_config_file(path, patch, err);
+}
+}  // namespace
+
 void Dashboard::route_mismatch_continue(uvcpp::uvcpp_http_request&,
                                         uvcpp::uvcpp_http_response& resp) {
   std::string err;
@@ -1481,18 +1507,32 @@ void Dashboard::route_mismatch_continue(uvcpp::uvcpp_http_request&,
     return;
   }
   ctx_->set_stop_on_mismatch(false);
+  std::string perr;
+  if (!persist_stop_on_mismatch(ctx_, false, &perr)) {
+    send_json(resp, 500,
+              "{\"ok\":false,\"error\":\"已切换为差异继续，但持久化失败：" +
+                  json_quote(perr) + "\"}",
+              "");
+    return;
+  }
   send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"已切换为差异继续采集：不再自动锁定，差异"
-            "仍会记录\"}",
+            "{\"ok\":true,\"message\":\"已切换为差异继续采集并持久化，重启后仍生效\"}",
             "");
 }
 
 void Dashboard::route_mismatch_stop(uvcpp::uvcpp_http_request&,
                                     uvcpp::uvcpp_http_response& resp) {
   ctx_->set_stop_on_mismatch(true);
+  std::string perr;
+  if (!persist_stop_on_mismatch(ctx_, true, &perr)) {
+    send_json(resp, 500,
+              "{\"ok\":false,\"error\":\"已恢复差异停止，但持久化失败：" +
+                  json_quote(perr) + "\"}",
+              "");
+    return;
+  }
   send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"已恢复：发现差异自动锁定 从库\"}",
-            "");
+            "{\"ok\":true,\"message\":\"已恢复差异时停止并持久化，重启后仍生效\"}", "");
 }
 
 void Dashboard::route_mirror_test(uvcpp::uvcpp_http_request&,

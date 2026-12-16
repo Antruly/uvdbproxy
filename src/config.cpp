@@ -384,9 +384,18 @@ bool load_config(Config* out, std::string* err, const char* config_path,
   FileValues file_values;
   g_file_values = nullptr;
 
+  std::string effective_config;
   if (config_path != nullptr && config_path[0] != '\0') {
-    if (!read_config_file(config_path, &file_values, err)) return false;
-    c.config_file = config_path;
+    effective_config = config_path;
+  } else {
+    const std::string dir = cli.has_data_dir ? cli.data_dir : "data";
+    const std::string candidate = dir + "/proxy.ini";
+    std::ifstream probe(candidate.c_str());
+    if (probe.good()) effective_config = candidate;
+  }
+  if (!effective_config.empty()) {
+    if (!read_config_file(effective_config, &file_values, err)) return false;
+    c.config_file = effective_config;
   }
 
   g_file_values = &file_values;
