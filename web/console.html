@@ -1116,7 +1116,7 @@
   const titles = {
     overview: ['概览', '主链路状态、同步健康度与最近异常'],
     control: ['代理控制', '启停、同步策略与从库连接控制'],
-    data: ['数据列表', '全部 SQL 执行明细与耗时'],
+    data: ['数据列表', '默认查看当天 SQL 执行明细与耗时，可按时间/状态筛选'],
     analytics: ['数据分析', '按类型、表数量和耗时区间拆解'],
     replica: ['数据比对', '从库表比对、差异同步与重新同步'],
     users: ['用户管理', '代理访问账号与 DDL 权限'],
@@ -1605,7 +1605,7 @@
     }
     el.className = cls;
     el.innerHTML = '<div class="b-ico">' + icon + '</div>' +
-      '<div class="b-body"><strong id="overviewBannerTitle">' + esc(title) + '</strong><p id="overviewBannerText">' + esc(text) + '</p></div>' +
+      '<div class="b-body"><strong>' + esc(title) + '</strong><p>' + esc(text) + '</p></div>' +
       (action ? '<div class="b-actions">' + action + '</div>' : '');
     el.querySelectorAll('[data-banner-action]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2292,7 +2292,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空自动跟随主库；Wodenbase 自动去掉 ONLY_FULL_GROUP_BY）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.17 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.18 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2494,7 +2494,7 @@
   let replicaTables = [];
   function setReplicaBusy(busy) {
     replicaBusy = busy;
-    ['replicaRefreshTables', 'replicaCompare', 'replicaDiffSync', 'replicaResyncAll'].forEach(id => {
+    ['replicaRefreshTables', 'replicaRetryBacklog', 'replicaCompare', 'replicaDiffSync', 'replicaResyncAll'].forEach(id => {
       const el = $(id);
       if (el) el.disabled = busy;
     });
@@ -2836,21 +2836,25 @@
   }
   async function retryBacklog() {
     if (!confirm('确认重试积压写入？\n将按顺序在从库执行「从库未执行」的写入 SQL；SELECT 读取会跳过并记录跳过状态；全部成功后自动恢复从库同步。')) return;
+    const retryBtn = $('replicaRetryBacklog');
+    if (retryBtn) { retryBtn.disabled = true; retryBtn.textContent = '重试中…'; }
     try {
       const r = await requestJson('/api/replica/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const d = r.data || {};
-      if (!d.ok) { $('replicaMsg').textContent = '重试积压失败：' + (d.error || ('HTTP ' + r.status)); return; }
+      if (!d.ok) { $('replicaMsg').textContent = '重试积压失败：' + (d.error || ('HTTP ' + r.status)); if (retryBtn) { retryBtn.disabled = false; retryBtn.textContent = '重试积压并继续'; } return; }
       $('replicaMsg').textContent = d.message || '已开始重试积压…';
       const poll = async () => {
         const sr = await requestJson('/api/replica/retry/status', { method: 'GET' });
         const st = sr.data || {};
         if (st.message) $('replicaMsg').textContent = st.message;
         if (st.running) { setTimeout(poll, 700); return; }
+        if (retryBtn) { retryBtn.disabled = false; retryBtn.textContent = '重试积压并继续'; }
         toast(st.ok ? '积压重试完成' : '积压重试失败');
         loadReplicaTables(false);
       };
       setTimeout(poll, 500);
     } catch (e) {
+      if (retryBtn) { retryBtn.disabled = false; retryBtn.textContent = '重试积压并继续'; }
       if (e.message !== 'unauthorized') $('replicaMsg').textContent = '重试积压失败：' + e.message;
     }
   }
