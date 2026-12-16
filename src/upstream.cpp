@@ -70,32 +70,11 @@ std::mutex g_primary_mode_mutex;
 std::map<std::string, std::string> g_primary_mode_cache;
 
 // Probe the primary's effective session sql_mode. The proxy forwards the same
-// SQL to both servers, so the replica must run with the authority's mode;
-// otherwise Wodenbase's default ONLY_FULL_GROUP_BY rejects GROUP BY queries
-// that the primary MySQL accepts (error 1055).
-
-std::string strip_only_full_group_by(const std::string& mode) {
-  std::string out;
-  std::size_t start = 0;
-  while (start <= mode.size()) {
-    std::size_t end = mode.find(',', start);
-    if (end == std::string::npos) end = mode.size();
-    std::string part = mode.substr(start, end - start);
-    const std::size_t a = part.find_first_not_of(" \t");
-    const std::size_t b = part.find_last_not_of(" \t");
-    if (a != std::string::npos) part = part.substr(a, b - a + 1);
-    else part.clear();
-    std::string upper = part;
-    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    if (!part.empty() && upper != "ONLY_FULL_GROUP_BY") {
-      if (!out.empty()) out.push_back(',');
-      out += part;
-    }
-    if (end == mode.size()) break;
-    start = end + 1;
-  }
-  return out;
-}
+// SQL to both servers, so the replica must run with exactly the authority's
+// mode. Do not strip ONLY_FULL_GROUP_BY: if Wodenbase cannot execute a query
+// that MySQL 8 accepts (for example because it does not implement functional
+// dependency checks), the mirror must return that error so the console shows
+// 从库执行失败 with the original message instead of silently hiding it.
 
 bool probe_primary_sql_mode(const Config& cfg, std::string* out) {
   if (!cfg.primary.session_sql_mode.empty()) {
@@ -196,20 +175,13 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
   } else if (b.host == cfg.mirror.host && b.port == cfg.mirror.port &&
              b.user == cfg.mirror.user && b.db == cfg.mirror.db &&
              b.engine == cfg.mirror.engine) {
-    // Align replica session sql_mode with the primary authority. This fixes
-    // Wodenbase's default ONLY_FULL_GROUP_BY rejecting valid primary queries
-    // (MySQL error 1055). If primary probing fails, fall back to MySQL's
-    // non-ONLY_FULL_GROUP_BY compatibility mode for Wodenbase.
+    // Align replica session sql_mode with the primary authority exactly.
+    // Never strip ONLY_FULL_GROUP_BY for Wodenbase: a replica SQL error must
+    // be surfaced in the console (status=error + original error text), not
+    // masked by silently weakening the authority's sql_mode.
     std::string probed;
     if (probe_primary_sql_mode(cfg, &probed)) {
-      session_mode = b.engine == "wodenbase"
-                         ? strip_only_full_group_by(probed)
-                         : probed;
-      set_sql_mode = true;
-    } else if (b.engine == "wodenbase") {
-      session_mode =
-          "STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
-          "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+      session_mode = probed;
       set_sql_mode = true;
     }
   }

@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.2.23 — 2026-12-16
+
+- 从库错误如实上报：移除 Wodenbase 专用 `strip_only_full_group_by`（不再擅自去掉 `ONLY_FULL_GROUP_BY`），从库 `sql_mode` 与主库完全一致；Wodenbase 无法执行而 MySQL 8 能执行的查询（如依赖主键函数依赖的 `GROUP BY`）会返回原始 1055 错误，SQL 详情状态为“执行失败”，并展示完整错误原因，不再误报成功
+- 说明：该差异属于 Wodenbase 1.1.1 对 `ONLY_FULL_GROUP_BY` 函数依赖判定不完整；代理不再掩盖从库兼容性问题。
+
 ## 0.2.22 — 2026-12-16
 
 - SQLite 数据分析性能优化（按百万行/天场景）：
