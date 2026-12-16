@@ -119,6 +119,10 @@ class Dashboard {
                                   uvcpp::uvcpp_http_response& resp);
   void route_replica_diffsync_start(uvcpp::uvcpp_http_request& req,
                                     uvcpp::uvcpp_http_response& resp);
+  void route_replica_retry_backlog(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp);
+  void route_replica_retry_status(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
   void route_replica_resync(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
   void route_replica_diffsync(uvcpp::uvcpp_http_request& req,
@@ -161,6 +165,13 @@ class Dashboard {
   std::string compare_kind_ = "compare";
   std::vector<std::string> compare_logs_;
   std::string build_compare_json();
+  // Replay of writes recorded as skipped while the replica was locked.
+  std::atomic<bool> backlog_retry_running_{false};
+  std::mutex backlog_mu_;
+  std::string backlog_message_;
+  int backlog_replayed_ = 0;
+  int backlog_reads_skipped_ = 0;
+  int backlog_failed_ = 0;
 };
 
 }  // namespace mdp

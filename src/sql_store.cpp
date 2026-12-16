@@ -532,6 +532,7 @@ bool SqlStore::open(const std::string& path, std::string* err) {
     return false;
   }
   sqlite3_busy_timeout(rdb, 3000);
+  path_ = path;
   write_db_ = db;
   read_db_ = rdb;
   {
@@ -851,6 +852,71 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
   sqlite3_finalize(stmt);
   if (out != nullptr) *out = std::move(page);
   return true;
+}
+
+bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  const char* sql =
+      "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
+      "replica_ms, affected_rows, error, replica_engine FROM sql_records "
+      "WHERE status='skipped' ORDER BY id ASC LIMIT 2000";
+  bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      SqlRecordRow row;
+      row.id = sqlite3_column_int64(st, 0);
+      row.record = read_record_from(st, 1);
+      out->push_back(std::move(row));
+    }
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::update_record_outcome(int64_t id, const std::string& status,
+                                     uint64_t replica_ms,
+                                     const std::string& error,
+                                     std::string* err) {
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+      db, "UPDATE sql_records SET status=?, replica_ms=?, error=? WHERE id=?",
+      -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    bind_text(st, 1, status);
+    sqlite3_bind_int64(st, 2, static_cast<sqlite3_int64>(replica_ms));
+    bind_text(st, 3, error);
+    sqlite3_bind_int64(st, 4, id);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (!ok && err != nullptr) *err = sqlite3_errmsg(db);
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
 }
 
 bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,

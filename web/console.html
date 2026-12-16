@@ -858,6 +858,7 @@
             <option value="inconsistent">不一致</option>
             <option value="row_order">排序差异</option>
             <option value="error">错误</option>
+            <option value="skipped">从库未执行</option>
           </select>
           <select class="filter" id="durationFilter" aria-label="执行耗时">
             <option value="">全部耗时</option>
@@ -880,6 +881,7 @@
           <button class="chip" data-filter="fast">&lt;1s</button>
           <button class="chip" data-filter="slow">≥1s</button>
           <button class="chip" data-filter="multi">多表</button>
+          <button class="chip" data-filter="skipped">从库未执行</button>
         </div>
 
         <div class="card table-card">
@@ -999,6 +1001,7 @@
             <div><h2>从库数据比对与重新同步</h2><p>只读主库、只写从库；重新同步会 DROP 后重建从库对应表，需要确认</p></div>
             <div class="head-actions">
               <button class="btn" id="replicaRefreshTables">刷新表</button>
+              <button class="btn" id="replicaRetryBacklog">重试积压并继续</button>
               <button class="btn" id="replicaCompare">比对从库</button>
               <button class="btn primary" id="replicaDiffSync">同步差异</button>
               <button class="btn danger" id="replicaResyncAll">强制重建全部</button>
@@ -1222,11 +1225,11 @@
     return '(非表查询)';
   }
   function statusCn(s) {
-    return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', error: '执行失败' })[s] || (s || '-');
+    return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', error: '执行失败', skipped: '从库未执行' })[s] || (s || '-');
   }
   function statusCls(s) {
     if (s === 'success') return 'ok';
-    if (s === 'row_order') return 'warn';
+    if (s === 'row_order' || s === 'skipped') return 'warn';
     return 'danger';
   }
   function statusTag(s) {
@@ -2043,6 +2046,7 @@
     else if (filter === 'fast') $('durationFilter').value = 'lt1';
     else if (filter === 'slow') $('durationFilter').value = '1';
     else if (filter === 'multi') $('tableFilter').value = 'multi';
+    else if (filter === 'skipped') $('statusFilter').value = 'skipped';
     setChipActive(filter || 'all');
     dataOffset = 0;
     loadData();
@@ -2067,7 +2071,7 @@
           '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + '</div></td>' +
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
-          '<td class="num">' + (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : esc(formatMs(r.replica_ms))) + '</td>' +
+          '<td class="num">' + (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : esc(formatMs(r.replica_ms)))) + '</td>' +
           '<td>' + statusTag(r.status) + '</td>' +
           '<td class="num">' + esc(fmtNum(r.affected_rows)) + '</td>' +
           '</tr>';
@@ -2116,7 +2120,7 @@
         { label: '连接 ID', value: r.connection_id },
         { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
-        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : formatMs(r.replica_ms) },
+        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.status === 'skipped' ? '—（从库未执行）' : formatMs(r.replica_ms)) },
         { label: '从库结果', value: statusCn(r.status) },
         { label: '影响行数', value: r.affected_rows }
       ],
@@ -2286,7 +2290,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空自动跟随主库；Wodenbase 自动去掉 ONLY_FULL_GROUP_BY）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.12 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.13 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2828,6 +2832,26 @@
         (bits.length ? '<div class="r-detail">' + esc(bits.join(' · ')) + '</div>' : '') + '</div>';
     }).join('');
   }
+  async function retryBacklog() {
+    if (!confirm('确认重试积压写入？\n将按顺序在从库执行「从库未执行」的写入 SQL；SELECT 读取会跳过并记录跳过状态；全部成功后自动恢复从库同步。')) return;
+    try {
+      const r = await requestJson('/api/replica/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = r.data || {};
+      if (!d.ok) { $('replicaMsg').textContent = '重试积压失败：' + (d.error || ('HTTP ' + r.status)); return; }
+      $('replicaMsg').textContent = d.message || '已开始重试积压…';
+      const poll = async () => {
+        const sr = await requestJson('/api/replica/retry/status', { method: 'GET' });
+        const st = sr.data || {};
+        if (st.message) $('replicaMsg').textContent = st.message;
+        if (st.running) { setTimeout(poll, 700); return; }
+        toast(st.ok ? '积压重试完成' : '积压重试失败');
+        loadReplicaTables(false);
+      };
+      setTimeout(poll, 500);
+    } catch (e) {
+      if (e.message !== 'unauthorized') $('replicaMsg').textContent = '重试积压失败：' + e.message;
+    }
+  }
   async function diffSyncAll() {
     if (compareJobRunning) return;
     if (!confirm('确认同步差异？\n只重建结构不同的表；结构相同的表按主键增量同步行，相同的行不会改动，也不会 DROP 整表。')) return;
@@ -3024,6 +3048,7 @@
   });
 
   $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
+  $('replicaRetryBacklog').addEventListener('click', retryBacklog);
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
   $('replicaDiffSync').addEventListener('click', diffSyncAll);
   $('replicaResyncAll').addEventListener('click', resyncAllTables);

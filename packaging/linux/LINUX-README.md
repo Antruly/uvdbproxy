@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.12 Linux x64 quick start
+# uvdbproxy 0.2.13 Linux x64 quick start
 
 1. Extract the zip to a writable directory, e.g. `/opt/uvdbproxy`.
 2. Start (no primary/replica entries are needed in `proxy.ini`; the default
@@ -33,4 +33,4 @@ Notes for this build:
 - Built on Ubuntu 22.04 (glibc 2.35) for Linux x86_64 compatibility; older
   glibc systems may not run it.
 - `replica_engine=mariadb` / `wodenbase` are experimental; only `mysql` is fully
-  validated in 0.2.12.
+  validated in 0.2.13.

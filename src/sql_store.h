@@ -94,6 +94,13 @@ class SqlStore {
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err);
+  // Backlog of statements that reached MySQL while the replica was locked or
+  // failed. Reads are returned too so callers can mark them ignored; writes
+  // are replayed in id order.
+  bool list_skipped(std::vector<SqlRecordRow>* out, std::string* err);
+  bool update_record_outcome(int64_t id, const std::string& status,
+                             uint64_t replica_ms, const std::string& error,
+                             std::string* err);
 
   static const std::size_t kMaxSqlBytes = 8192;
   static const std::size_t kMaxErrorBytes = 1024;
@@ -112,6 +119,7 @@ class SqlStore {
   bool analyze_locked(const std::string& range, SqlAnalysis* out,
                       std::string* err);
 
+  std::string path_;
   sqlite3* write_db_ = nullptr;
   sqlite3* read_db_ = nullptr;
   std::mutex read_mu_;
