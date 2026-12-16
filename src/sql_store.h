@@ -42,6 +42,8 @@ struct SqlQueryFilter {
   std::string q;  // substring match on SQL
   // "" (all) | "single" (0/1 table) | "multi" (>1 table)
   std::string table_scope;
+  // Time window: today | 24h | 7d | 30d | 365d | all (empty = no time filter)
+  std::string range;
   int limit = 50;
   int offset = 0;
 };

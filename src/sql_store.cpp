@@ -694,6 +694,26 @@ struct WhereClause {
   std::vector<std::string> args;
 };
 
+bool time_range_bound(const std::string& range, std::string* bound) {
+  bound->clear();
+  if (range.empty() || range == "all") return false;
+  const std::time_t now = std::time(nullptr);
+  if (range == "today") {
+    *bound = utc_date_prefix(now).substr(0, 10) + "T00:00:00";
+  } else if (range == "24h") {
+    *bound = utc_date_prefix(now - 86400);
+  } else if (range == "7d") {
+    *bound = utc_date_prefix(now - 7 * 86400);
+  } else if (range == "30d") {
+    *bound = utc_date_prefix(now - 30 * 86400);
+  } else if (range == "365d") {
+    *bound = utc_date_prefix(now - 365 * 86400);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
                         const std::string& range) {
   WhereClause w;
@@ -703,6 +723,10 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
     w.args.push_back(arg);
   };
   if (with_filters) {
+    std::string filter_bound;
+    if (time_range_bound(filter.range, &filter_bound)) {
+      add("ts >= ?", filter_bound);
+    }
     if (!filter.kind.empty()) add("kind = ?", filter.kind);
     if (!filter.status.empty()) add("status = ?", filter.status);
     if (!filter.duration.empty()) {
@@ -728,27 +752,9 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
       add("instr(lower(sql), lower(?)) > 0", filter.q);
     }
   }
-  if (!range.empty() && range != "all") {
-    // Plain lexical timestamp bounds: records have ".mmmZ" suffixes so a
-    // prefix without fractional seconds compares correctly.
-    std::string bound;
-    const std::time_t now = std::time(nullptr);
-    if (range == "today") {
-      std::tm tm_utc;
-#ifdef _WIN32
-      gmtime_s(&tm_utc, &now);
-#else
-      gmtime_r(&now, &tm_utc);
-#endif
-      bound = utc_date_prefix(now).substr(0, 10) + "T00:00:00";
-    } else if (range == "24h") {
-      bound = utc_date_prefix(now - 86400);
-    }
-    if (!bound.empty()) {
-      if (!w.sql.empty()) w.sql += " AND ";
-      w.sql += "ts >= ?";
-      w.args.push_back(bound);
-    }
+  std::string range_bound;
+  if (time_range_bound(range, &range_bound)) {
+    add("ts >= ?", range_bound);
   }
   return w;
 }

@@ -727,7 +727,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.9 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.10 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -875,7 +875,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.9 console and any existing
+  // `mirror` is kept as an alias so the 0.2.10 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1152,7 +1152,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.9 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.10 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1174,7 +1174,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.9 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.10 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -2019,6 +2019,20 @@ std::string csv_field(const std::string& v) {
 
 }  // namespace
 
+namespace {
+std::string normalize_time_range(const std::string& raw, const std::string& def) {
+  std::string r = raw;
+  if (r == "week") r = "7d";
+  else if (r == "month") r = "30d";
+  else if (r == "year" || r == "1y") r = "365d";
+  if (r == "today" || r == "24h" || r == "7d" || r == "30d" ||
+      r == "365d" || r == "all") {
+    return r;
+  }
+  return def;
+}
+}  // namespace
+
 void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
                           uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
@@ -2040,6 +2054,8 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
   filter.duration = url_decode(query_value(req.url, "duration", ""));
   filter.table_scope = url_decode(query_value(req.url, "tables", ""));
   filter.q = url_decode(query_value(req.url, "q", ""));
+  filter.range = normalize_time_range(
+      url_decode(query_value(req.url, "range", "today")), "today");
 
   SqlQueryPage page;
   std::string err;
@@ -2063,8 +2079,8 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
 void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
                                uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
-  std::string range = url_decode(query_value(req.url, "range", "all"));
-  if (range != "today" && range != "24h" && range != "all") range = "all";
+  std::string range = normalize_time_range(
+      url_decode(query_value(req.url, "range", "today")), "today");
   SqlAnalysis a;
   std::string err;
   if (store != nullptr && store->is_open()) {
@@ -2119,6 +2135,8 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     filter.duration = url_decode(query_value(req.url, "duration", ""));
     filter.table_scope = url_decode(query_value(req.url, "tables", ""));
     filter.q = url_decode(query_value(req.url, "q", ""));
+    filter.range = normalize_time_range(
+        url_decode(query_value(req.url, "range", "today")), "today");
     SqlQueryPage page;
     std::string err;
     if (store->query(filter, &page, &err)) {
