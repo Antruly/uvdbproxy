@@ -1,12 +1,12 @@
-# uvdbproxy 0.2.4 Windows x64 quick start
+# uvdbproxy 0.2.5 Windows x64 quick start
 
 1. Extract the zip into a writable folder, e.g. `D:\uvdbproxy`.
 2. Double-click `run.bat`, or from cmd:
    ```
    uvdbproxy.exe --config proxy.ini --data-dir data
    ```
-   `run.bat` copies `proxy.ini.example` on first run; the defaults are enough
-   for the console to come up, no manual INI editing is required first.
+   `run.bat` copies the minimal `proxy.ini.example` (listeners only, no
+   primary/replica settings); no manual INI editing is required first.
 3. Open the console at <http://127.0.0.1:3308/setup> and set the admin password
    and the proxy account first. MySQL clients are rejected with 1045 until this
    step completes (expected security behavior).
@@ -26,8 +26,8 @@ Notes for this build:
   its auth plugins, and the MinGW runtime DLLs. Keep them next to `uvdbproxy.exe`.
 - Default listeners are loopback-only. Do not use `--allow-remote` on an
   untrusted network without a firewall/TLS.
-- 0.2.4 does not apply Windows NTFS ACL hardening to `data_dir` or credential
+- 0.2.5 does not apply Windows NTFS ACL hardening to `data_dir` or credential
   files (POSIX 0600 checks are skipped on Windows); restrict folder access
   yourself.
 - `replica_engine=mariadb` / `wodenbase` are experimental; only `mysql` is
-  fully validated in 0.2.4.
+  fully validated in 0.2.5.

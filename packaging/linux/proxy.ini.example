@@ -1,5 +1,7 @@
-# uvdbproxy 0.2.4 Linux x64 example configuration
-# Copy to proxy.ini and edit before first start.
+# uvdbproxy 0.2.5 default configuration
+# Do NOT pre-fill primary/replica connections here: start uvdbproxy, open
+# http://127.0.0.1:3308/setup, then configure primary and replica (host, port,
+# user, password, test connection, database) in the console Settings page.
 [proxy]
 listen_host = 127.0.0.1
 listen_port = 3307
@@ -8,27 +10,3 @@ web_port = 3308
 mode = mirror_test
 data_dir = data
 allow_remote = 0
-primary_engine = mysql
-# mysql is validated; mariadb / wodenbase are experimental replica engines
-replica_engine = mysql
-target_db = appdb
-
-[primary]
-engine = mysql
-host = 127.0.0.1
-port = 3306
-user = root
-password = change-me
-db = appdb
-# tls = disabled   # disabled | required | verify_ca | verify_identity
-# tls_ca = /path/to/ca.pem
-
-[mirror]
-engine = mysql
-host = 127.0.0.1
-port = 3307
-user = root
-password = change-me
-db = appdb
-# tls = disabled
-# tls_ca = /path/to/ca.pem

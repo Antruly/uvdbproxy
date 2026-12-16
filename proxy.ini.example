@@ -1,40 +1,12 @@
-# uvdbproxy 0.2.4 example configuration
-# Copy to proxy.ini and edit. Prefer environment variables for secrets in
-# production; never commit real passwords.
-
+# uvdbproxy 0.2.5 default configuration
+# Do NOT pre-fill primary/replica connections here: start uvdbproxy, open
+# http://127.0.0.1:3308/setup, then configure primary and replica (host, port,
+# user, password, test connection, database) in the console Settings page.
 [proxy]
 listen_host = 127.0.0.1
 listen_port = 3307
 web_host = 127.0.0.1
 web_port = 3308
 mode = mirror_test
-# Only `mysql` is validated in 0.2.4. `mariadb` and `wodenbase` are
-# experimental MySQL-protocol replica engines; they must be selected
-# explicitly and are not silently treated as mysql.
-primary_engine = mysql
-replica_engine = mysql
-target_db = appdb
-data_dir = /var/lib/uvdbproxy
+data_dir = data
 allow_remote = 0
-
-[primary]
-engine = mysql
-host = 127.0.0.1
-port = 3306
-user = root
-password = change-me
-db = appdb
-# Optional: disabled (default) or required. "required" encrypts the
-# connection but does not verify the server certificate in 0.2.4.
-# tls = disabled   # disabled | required | verify_ca | verify_identity
-# tls_ca = /path/to/ca.pem
-
-[mirror]
-engine = mysql
-host = 127.0.0.1
-port = 3307
-user = root
-password = change-me
-db = appdb
-# tls = disabled   # disabled | required | verify_ca | verify_identity
-# tls_ca = /path/to/ca.pem

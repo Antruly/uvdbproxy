@@ -1,7 +1,8 @@
-# uvdbproxy 0.2.4 Linux x64 quick start
+# uvdbproxy 0.2.5 Linux x64 quick start
 
 1. Extract the zip to a writable directory, e.g. `/opt/uvdbproxy`.
-2. Start:
+2. Start (no primary/replica entries are needed in `proxy.ini`; the default
+   example contains only proxy listeners):
    ```
    ./run.sh
    ```
@@ -9,8 +10,6 @@
    ```
    ./uvdbproxy --config proxy.ini --data-dir data
    ```
-   On the very first start you do not need to edit `proxy.ini` first; the
-   defaults are enough for the console to come up.
 3. Open `http://127.0.0.1:3308/setup` and create the admin password and proxy
    account first. MySQL clients are rejected with 1045 until this step is
    complete (expected security behavior).
@@ -34,4 +33,4 @@ Notes for this build:
 - Built on Ubuntu 22.04 (glibc 2.35) for Linux x86_64 compatibility; older
   glibc systems may not run it.
 - `replica_engine=mariadb` / `wodenbase` are experimental; only `mysql` is fully
-  validated in 0.2.4.
+  validated in 0.2.5.
