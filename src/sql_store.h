@@ -90,6 +90,8 @@ class SqlStore {
   bool is_open() const { return open_.load(); }
 
   void enqueue(SqlRecord rec);
+  // Wait until all records enqueued so far have been flushed to SQLite.
+  void flush();
   uint64_t dropped_count() const { return dropped_.load(); }
 
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
@@ -131,6 +133,8 @@ class SqlStore {
   bool stop_ = false;
   std::atomic<bool> open_{false};
   std::atomic<uint64_t> dropped_{0};
+  std::atomic<uint64_t> enqueued_{0};
+  std::atomic<uint64_t> written_{0};
   std::size_t max_queue_ = 10000;
 };
 

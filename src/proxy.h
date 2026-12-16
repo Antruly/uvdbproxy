@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <utility>
 #include <vector>
@@ -129,6 +130,8 @@ class ProxyContext {
                           uint64_t connection_id, BinlogPosition pos,
                           bool mirror);
   bool shutting_down() const { return shutting_down_.load(); }
+  // Run a short callback on the proxy loop thread (atomic with client commands).
+  void post_to_loop(std::function<void()> fn);
   void request_shutdown();
 
  private:
@@ -160,7 +163,7 @@ class ProxyContext {
 // it runs. Cancellation is signalled through the shared CancelToken.
 class WorkItem {
  public:
-  enum class Op { kQuery, kBinlog };
+  enum class Op { kQuery, kBinlog, kCallback };
 
   Op op = Op::kQuery;
   bool mirror = false;
@@ -200,6 +203,7 @@ class WorkItem {
   FailureCapture* failure = nullptr;  // owned by the context's shared_ptr
   uint64_t connection_id = 0;
   BinlogPosition binlog;
+  std::function<void()> callback;  // kCallback
 };
 
 struct QueuedCommand {

@@ -643,7 +643,19 @@ void SqlStore::enqueue(SqlRecord rec) {
     }
     queue_.push_back(std::move(rec));
   }
+  enqueued_.fetch_add(1);
   cv_.notify_one();
+}
+
+void SqlStore::flush() {
+  if (!open_.load()) return;
+  const uint64_t target = enqueued_.load();
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+  while (written_.load() < target &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 }
 
 void SqlStore::writer_loop() {
@@ -669,6 +681,7 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   std::string err;
   if (!exec_sql(db, "BEGIN IMMEDIATE", &err)) {
     dropped_.fetch_add(batch.size());
+    written_.fetch_add(batch.size());
     return;
   }
   static const char* kInsert =
@@ -679,6 +692,7 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   if (sqlite3_prepare_v2(db, kInsert, -1, &stmt, nullptr) != SQLITE_OK) {
     exec_sql(db, "ROLLBACK", nullptr);
     dropped_.fetch_add(batch.size());
+    written_.fetch_add(batch.size());
     return;
   }
   bool ok = true;
@@ -706,12 +720,14 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   if (!ok) {
     exec_sql(db, "ROLLBACK", nullptr);
     dropped_.fetch_add(batch.size());
+    written_.fetch_add(batch.size());
     return;
   }
   if (!exec_sql(db, "COMMIT", &err)) {
     exec_sql(db, "ROLLBACK", nullptr);
     dropped_.fetch_add(batch.size());
   }
+  written_.fetch_add(batch.size());
 }
 
 // ---------------------------------------------------------------------------

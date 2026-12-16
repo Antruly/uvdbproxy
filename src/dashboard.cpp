@@ -741,7 +741,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.16 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.17 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -889,7 +889,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.16 console and any existing
+  // `mirror` is kept as an alias so the 0.2.17 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1166,7 +1166,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.16 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.17 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1188,7 +1188,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.16 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.17 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1697,25 +1697,63 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
         }
         if (!any_write) break;
       }
-      if (failed == 0) {
-        std::string rerr;
-        if (!ctx_->resume_mirror(&rerr)) {
-          failed = 1;
-          msg = "积压写入已重试，但恢复从库失败: " + rerr;
-        } else {
-          msg = "积压重试完成：写入 " + std::to_string(replayed) +
-                " 条，跳过读取 " + std::to_string(reads_skipped) + " 条，已恢复从库同步";
-        }
-      }
     }
-    {
+    if (failed != 0) {
       std::lock_guard<std::mutex> lock(backlog_mu_);
       backlog_replayed_ = replayed;
       backlog_reads_skipped_ = reads_skipped;
       backlog_failed_ = failed;
       backlog_message_ = msg;
+      backlog_retry_running_.store(false);
+      return;
     }
-    backlog_retry_running_.store(false);
+    // Finalize on the proxy loop thread: flush pending SQL records, verify
+    // there are no un-replayed writes, then clear the latch. Because client
+    // commands also run on this loop, no live statement can be executed on
+    // the replica in between the check and the resume.
+    ctx_->post_to_loop([this, replayed, reads_skipped]() {
+      int failed = 0;
+      std::string msg;
+      std::string err;
+      int remaining = 0;
+      SqlStore* store = ctx_->sql_store();
+      if (store == nullptr || !store->is_open()) {
+        failed = 1;
+        msg = "SQL 记录存储不可用，无法确认积压已追平，从库保持锁定";
+      } else {
+        store->flush();
+        std::vector<SqlRecordRow> rows;
+        if (!store->list_skipped(&rows, &err)) {
+          failed = 1;
+          msg = "检查积压状态失败，从库保持锁定: " + err;
+        } else {
+          for (const SqlRecordRow& row : rows) {
+            if (row.record.kind != "SELECT") ++remaining;
+          }
+          if (remaining > 0) {
+            failed = 1;
+            msg = "仍有 " + std::to_string(remaining) +
+                  " 条积压写入未追平，从库保持锁定，未恢复实时同步";
+          }
+        }
+      }
+      if (failed == 0) {
+        if (!ctx_->resume_mirror(&err)) {
+          failed = 1;
+          msg = "积压已追平，但恢复从库失败: " + err;
+        } else {
+          msg = "积压已追平并强校验：写入 " + std::to_string(replayed) +
+                " 条，跳过读取 " + std::to_string(reads_skipped) +
+                " 条；已恢复实时同步";
+        }
+      }
+      std::lock_guard<std::mutex> lock(backlog_mu_);
+      backlog_replayed_ = replayed;
+      backlog_reads_skipped_ = reads_skipped;
+      backlog_failed_ = failed;
+      backlog_message_ = msg;
+      backlog_retry_running_.store(false);
+    });
   }).detach();
   send_json(resp, 200,
             "{\"ok\":true,\"message\":\"已开始重试积压写入，读取 SQL 将跳过并记录\"}",

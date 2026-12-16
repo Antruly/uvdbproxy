@@ -134,6 +134,7 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
       [](uvcpp::uvcpp_work* self) {
         WorkItem* it = static_cast<WorkItem*>(self->get_data());
         if (it == nullptr) return;
+        if (it->op == WorkItem::Op::kCallback) return;
         if (it->op == WorkItem::Op::kBinlog) {
           UpstreamConnection c;
           std::string err;
@@ -222,6 +223,12 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
         // the request object here is safe.
         delete self;
         if (it == nullptr) return;
+        if (it->op == WorkItem::Op::kCallback) {
+          auto fn = std::move(it->callback);
+          delete it;
+          if (fn) fn();
+          return;
+        }
         if (it->op == WorkItem::Op::kBinlog) {
           if (it->owner != nullptr) {
             it->owner->on_binlog_captured(it->owner, it->failure,
@@ -465,6 +472,17 @@ bool ProxyContext::resume_mirror(std::string* err) {
   failure_pending_.store(false);
   mirror_enabled_.store(true);
   return true;
+}
+
+void ProxyContext::post_to_loop(std::function<void()> fn) {
+  if (loop_ == nullptr) {
+    if (fn) fn();
+    return;
+  }
+  WorkItem* item = new WorkItem();
+  item->op = WorkItem::Op::kCallback;
+  item->callback = std::move(fn);
+  enqueue_work(loop_, item);
 }
 
 void ProxyContext::request_shutdown() {
@@ -827,7 +845,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.16 only speaks mysql_native_password. A client that asks for another
+  // 0.2.17 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -936,7 +954,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.16; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.17; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1048,7 +1066,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.16");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.17");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1061,7 +1079,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.16");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.17");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1072,7 +1090,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.16 "
+                "this command is not supported by uvdbproxy 0.2.17 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
