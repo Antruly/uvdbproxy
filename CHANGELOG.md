@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.2.20 — 2026-12-16
+
+- 修复视图同步报错（MySQL 1288）：`replica_handle_tables` 通过 `SHOW FULL TABLES` 标记 VIEW；差异同步/强制重建跳过视图并返回 `skipped_view`/`skipped_view=true`，不再对视图执行 DROP/INSERT/UPDATE/DELETE
+- 数据比对页表格重设计：表名 / 类型（表/视图）/ 从库是否存在 / 当前状态 / 差异与行数详情 / 操作列；比对或同步时当前表高亮并显示「比对中/同步中」，完成后逐表显示一致/不一致、主库行数/从库行数/行数差、插入/更新/删除行数、错误原因
+- 进度条、当前表、暂停/停止/详情移到表列表上方并吸顶（sticky），不再需要滚到底部查看；单表新增「同步差异」按钮，视图禁用同步/重建只保留比对
+- 本机验证视图：tables API `type=VIEW, view=true`；diffsync all/single 返回 `skipped_view` 无错误；resync all 返回 `skipped_view=true`
+
 ## 0.2.19 — 2026-12-16
 
 - 修复 CI 红灯：

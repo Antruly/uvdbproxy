@@ -104,6 +104,30 @@ bool fetch_tables(UpstreamConnection& conn, const std::string& db,
   return true;
 }
 
+bool fetch_table_types(UpstreamConnection& conn, const std::string& db,
+                       std::map<std::string, std::string>* out,
+                       std::string* err) {
+  out->clear();
+  QueryResult r = conn.run_query("SHOW FULL TABLES", db, nullptr);
+  if (!r.ok) {
+    if (r.error_code == 1049) return true;
+    *err = error_text(r);
+    return false;
+  }
+  for (const Row& row : r.rows) {
+    if (row.cells.size() < 2 || row.cells[0].is_null) continue;
+    const std::string name = row.cells[0].value;
+    std::string type = row.cells[1].is_null ? "" : row.cells[1].value;
+    for (char& c : type) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    (*out)[name] = type;
+  }
+  return true;
+}
+
+bool is_view_type(const std::string& type) {
+  return type.find("VIEW") != std::string::npos;
+}
+
 bool contains(const std::vector<std::string>& items, const std::string& value) {
   return std::find(items.begin(), items.end(), value) != items.end();
 }
@@ -376,6 +400,7 @@ struct ResyncEntry {
   bool ok = false;
   uint64_t rows_copied = 0;
   bool has_compare = false;
+  bool skipped_view = false;
   CompareEntry compare;
   std::string error;
 };
@@ -508,6 +533,7 @@ std::string resync_entry_json(const ResyncEntry& e) {
   std::ostringstream os;
   os << "{\"table\":" << json_quote(e.table)
      << ",\"ok\":" << (e.ok ? "true" : "false")
+     << ",\"skipped_view\":" << (e.skipped_view ? "true" : "false")
      << ",\"rows_copied\":" << e.rows_copied
      << ",\"compare\":"
      << (e.has_compare ? compare_entry_json(e.compare) : std::string("null"))
@@ -543,6 +569,10 @@ int replica_handle_tables(const Config& cfg, std::string* body) {
             json_quote("primary SHOW TABLES failed: " + err) + "}";
     return 500;
   }
+  std::map<std::string, std::string> ptypes;
+  if (!fetch_table_types(primary, source_db(cfg), &ptypes, &err)) {
+    ptypes.clear();
+  }
   std::vector<std::string> rtables;
   if (!fetch_tables(replica, dest_db(cfg), &rtables, &err)) {
     *body = "{\"ok\":false,\"error\":" +
@@ -553,9 +583,13 @@ int replica_handle_tables(const Config& cfg, std::string* body) {
   os << "{\"ok\":true,\"tables\":[";
   for (std::size_t i = 0; i < ptables.size(); ++i) {
     if (i) os << ",";
+    const auto tit = ptypes.find(ptables[i]);
+    const std::string ttype = tit == ptypes.end() ? std::string("BASE TABLE") : tit->second;
     os << "{\"name\":" << json_quote(ptables[i])
        << ",\"primary\":true"
        << ",\"replica\":" << (contains(rtables, ptables[i]) ? "true" : "false")
+       << ",\"type\":" << json_quote(ttype)
+       << ",\"view\":" << (is_view_type(ttype) ? "true" : "false")
        << "}";
   }
   os << "]}";
@@ -1056,6 +1090,8 @@ int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
             json_quote("primary SHOW TABLES failed: " + err) + "}";
     return 500;
   }
+  std::map<std::string, std::string> ptypes;
+  if (!fetch_table_types(primary, sdb, &ptypes, &err)) ptypes.clear();
   std::vector<std::string> targets;
   if (all || requested_table.empty()) {
     targets = ptables;
@@ -1097,7 +1133,12 @@ int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
     std::string terr;
     std::string pddl, rddl;
     uint16_t rcode = 0;
-    if (!fetch_create_table(primary, sdb, table, &pddl, nullptr, &terr)) {
+    const auto ttype_it = ptypes.find(table);
+    if (ttype_it != ptypes.end() && is_view_type(ttype_it->second)) {
+      // Views cannot be written with row DML; they are namespace objects,
+      // not synced tables (MySQL error 1288 otherwise).
+      action = "skipped_view";
+    } else if (!fetch_create_table(primary, sdb, table, &pddl, nullptr, &terr)) {
       action = "error";
     } else {
       bool has_replica = fetch_create_table(replica, ddb, table, &rddl, &rcode, &terr);
@@ -1197,6 +1238,8 @@ int replica_handle_resync(const Config& cfg, DiffLogger* logger,
             json_quote("primary SHOW TABLES failed: " + err) + "}";
     return 500;
   }
+  std::map<std::string, std::string> ptypes;
+  if (!fetch_table_types(primary, source_db(cfg), &ptypes, &err)) ptypes.clear();
 
   std::vector<std::string> targets;
   if (all) {
@@ -1219,10 +1262,19 @@ int replica_handle_resync(const Config& cfg, DiffLogger* logger,
   bool first = true;
   bool all_ok = true;
   for (const std::string& t : targets) {
-    ResyncEntry e = resync_table(primary, replica, cfg, t);
-    if (!e.ok) all_ok = false;
-    audit(logger, "resync", t, e.rows_copied, e.ok ? "ok" : "error",
-          e.error);
+    ResyncEntry e;
+    const auto tit = ptypes.find(t);
+    if (tit != ptypes.end() && is_view_type(tit->second)) {
+      e.table = t;
+      e.ok = true;
+      e.skipped_view = true;
+      audit(logger, "resync", t, 0, "skipped_view", "view skipped");
+    } else {
+      e = resync_table(primary, replica, cfg, t);
+      if (!e.ok) all_ok = false;
+      audit(logger, "resync", t, e.rows_copied, e.ok ? "ok" : "error",
+            e.error);
+    }
     if (!first) os << ",";
     first = false;
     os << resync_entry_json(e);
