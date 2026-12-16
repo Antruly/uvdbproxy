@@ -17,13 +17,13 @@
 namespace mdp {
 namespace {
 
-const char* const kStatusNames[4] = {"success", "inconsistent", "row_order",
-                                     "error"};
+const char* const kStatusNames[5] = {"success", "inconsistent", "row_order",
+                                     "error", "skipped"};
 const char* const kKindNames[6] = {"SELECT", "UPDATE", "INSERT",
                                    "DELETE", "DDL",    "OTHER"};
 
 int status_index(const std::string& s) {
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 5; ++i) {
     if (s == kStatusNames[i]) return i;
   }
   return -1;

@@ -827,7 +827,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.13 only speaks mysql_native_password. A client that asks for another
+  // 0.2.14 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -936,7 +936,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.13; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.14; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1048,7 +1048,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.13");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.14");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1061,7 +1061,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.13");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.14");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1072,7 +1072,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.13 "
+                "this command is not supported by uvdbproxy 0.2.14 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1699,7 +1699,10 @@ void ClientSession::on_write_mysql_done() {
     return;
   }
   if (ctx_->wodenbase_failed()) {
-    emit_sql_record(cmd_.sql, "skipped", write_primary_ms_, 0,
+    const std::string backlog_sql =
+        pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
+    pending_mirror_sql_.clear();
+    emit_sql_record(backlog_sql, "skipped", write_primary_ms_, 0,
                     write_primary_.affected_rows,
                     "从库未执行：已进入积压，可在数据比对页「重试积压并继续」补同步");
     send_result(cmd_.seq, write_primary_);
