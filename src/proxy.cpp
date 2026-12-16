@@ -845,7 +845,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.20 only speaks mysql_native_password. A client that asks for another
+  // 0.2.21 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -954,7 +954,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.20; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.21; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1066,7 +1066,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.20");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.21");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1079,7 +1079,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.20");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.21");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1090,7 +1090,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.20 "
+                "this command is not supported by uvdbproxy 0.2.21 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1189,6 +1189,33 @@ void ClientSession::start_command() {
   cmd_route_ = route_statement(cmd_.sql, current_db_, ctx_->cfg().target_db);
   cmd_is_read_ = cmd_class_.kind == StatementKind::kRead;
   binary_result_ = cmd_.binary_result;
+
+  // MySQL clients commonly send SET NAMES utf8mb4 as the very first command.
+  // Every upstream connection is already opened with utf8mb4, so acknowledge
+  // this exact session setting locally instead of waiting for a fresh primary
+  // connection/auth handshake before the client connection is usable.
+  {
+    std::string norm;
+    norm.reserve(cmd_.sql.size());
+    bool in_space = false;
+    for (char c : cmd_.sql) {
+      if (std::isspace(static_cast<unsigned char>(c))) {
+        if (!in_space && !norm.empty()) norm.push_back(' ');
+        in_space = true;
+      } else {
+        norm.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        in_space = false;
+      }
+    }
+    while (!norm.empty() && norm.back() == ' ') norm.pop_back();
+    if (norm == "SET NAMES UTF8MB4" || norm == "SET NAMES 'UTF8MB4'" ||
+        norm == "SET NAMES \"UTF8MB4\"") {
+      emit_sql_record(cmd_.sql, "success", 0, 0, 0, std::string());
+      write_ok(cmd_.seq, QueryResult());
+      finish_command();
+      return;
+    }
+  }
 
   const std::string& first_kw = cmd_class_.first_keyword;
   if (is_ddl_keyword(first_kw) && !current_allow_ddl()) {

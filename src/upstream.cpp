@@ -4,6 +4,7 @@
 
 #include <mysql/mysql.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cctype>
 #include <cstring>
@@ -157,15 +158,31 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
   const char* db = b.db.empty() ? nullptr : b.db.c_str();
   const unsigned long client_flags =
       multi_statements ? CLIENT_MULTI_STATEMENTS : 0;
-  if (mysql_real_connect(m, b.host.c_str(), b.user.c_str(), b.password.c_str(),
+  const auto connect_started = std::chrono::steady_clock::now();
+  const bool connected =
+      mysql_real_connect(m, b.host.c_str(), b.user.c_str(), b.password.c_str(),
                          db, static_cast<unsigned int>(b.port), nullptr,
-                         client_flags) == nullptr) {
+                         client_flags) != nullptr;
+  const long long connect_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - connect_started)
+          .count();
+  if (!connected) {
     char codebuf[24];
     std::snprintf(codebuf, sizeof(codebuf), " (errno %u)", mysql_errno(m));
     *err = std::string("connect to ") + b.host + ":" +
            std::to_string(b.port) + " failed: " + mysql_error(m) + codebuf;
+    std::fprintf(stderr,
+                 "[proxy] upstream connect %s:%d user=%s failed after %lld ms: %s%s\n",
+                 b.host.c_str(), b.port, b.user.c_str(), connect_ms,
+                 mysql_error(m), codebuf);
     mysql_close(m);
     return nullptr;
+  }
+  if (connect_ms >= 300) {
+    std::fprintf(stderr,
+                 "[proxy] upstream connect %s:%d user=%s ok in %lld ms\n",
+                 b.host.c_str(), b.port, b.user.c_str(), connect_ms);
   }
   if (mysql_set_character_set(m, "utf8mb4") != 0) {
     *err = std::string("SET NAMES utf8mb4 failed: ") + mysql_error(m);

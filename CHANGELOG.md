@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.21 — 2026-12-16
+
+- `SET NAMES utf8mb4` 本地快速应答：客户端连接后首个会话设置不再等待主库连接，所有上游连接本身就是 utf8mb4；避免主库连接慢/认证失败时连客户端连接初始化都被拖住或报错（实际业务 SQL 仍需主库连接成功）
+- 上游连接耗时日志：连接主库/从库超过 300ms 成功或失败时输出 `[proxy] upstream connect host:port user=... ok/failed after N ms`，便于定位连接慢/2003 认证握手问题
+- 排查建议：主库 2003 `reading authorization packet` + 约 12s 多为 MySQL 8 caching_sha2_password 与代理客户端库/TLS 问题，可在设置页将主库 TLS 设为 required 或改用 mysql_native_password 账号
+
 ## 0.2.20 — 2026-12-16
 
 - 修复视图同步报错（MySQL 1288）：`replica_handle_tables` 通过 `SHOW FULL TABLES` 标记 VIEW；差异同步/强制重建跳过视图并返回 `skipped_view`/`skipped_view=true`，不再对视图执行 DROP/INSERT/UPDATE/DELETE
