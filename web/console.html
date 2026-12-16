@@ -783,11 +783,11 @@
 
         <div class="grid-two even" style="margin-top:14px">
           <article class="card">
-            <div class="card-head"><div><h2>主库配置</h2><p>连接与引擎</p></div><span class="tag ok" id="primaryTag">-</span></div>
+            <div class="card-head"><div><h2 id="primaryCardTitle">主库配置</h2><p>连接与引擎</p></div><span class="tag ok" id="primaryTag">-</span></div>
             <div class="settings-list" id="primaryInfoList"></div>
           </article>
           <article class="card">
-            <div class="card-head"><div><h2>从库配置</h2><p>对比与引擎</p></div><span class="tag neutral" id="replicaTag">-</span></div>
+            <div class="card-head"><div><h2 id="replicaCardTitle">从库配置</h2><p>对比与引擎</p></div><span class="tag neutral" id="replicaTag">-</span></div>
             <div class="settings-list" id="replicaInfoList"></div>
           </article>
         </div>
@@ -1231,20 +1231,48 @@
         (f.html !== undefined ? f.html : esc(f.value)) + '</b></div>'
       ).join('') + '</div>');
     }
+    const copyBtn = (attr) => '<button type="button" class="btn" data-' + attr + ' style="padding:4px 9px;font-size:12px">复制</button>';
+    const blockTitle = (title, attr) => '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><h3 style="margin:0">' + title + '</h3>' + copyBtn(attr) + '</div>';
     if (opts.summary) {
-      parts.push('<div class="detail-block"><h3>说明</h3><div>' + esc(opts.summary) + '</div></div>');
+      parts.push('<div class="detail-block">' + blockTitle('说明', 'copy-summary') + '<div>' + esc(opts.summary) + '</div></div>');
     }
     if (opts.sql) {
-      parts.push('<div class="detail-block"><h3>SQL</h3><pre class="sql-full">' + esc(opts.sql) + '</pre></div>');
+      parts.push('<div class="detail-block">' + blockTitle('SQL', 'copy-sql') + '<pre class="sql-full">' + esc(opts.sql) + '</pre></div>');
     }
     if (opts.error) {
-      parts.push('<div class="detail-block"><h3>错误</h3><div class="detail-error">' + esc(opts.error) + '</div></div>');
+      parts.push('<div class="detail-block">' + blockTitle('错误', 'copy-error') + '<div class="detail-error">' + esc(opts.error) + '</div></div>');
     }
+    let drawerRawText = '';
     if (opts.raw !== undefined && opts.raw !== null) {
-      const rawText = typeof opts.raw === 'string' ? opts.raw : JSON.stringify(opts.raw, null, 2);
-      parts.push('<details class="raw-details"><summary>原始 JSON</summary><pre class="sql-full">' + esc(rawText) + '</pre></details>');
+      drawerRawText = typeof opts.raw === 'string' ? opts.raw : JSON.stringify(opts.raw, null, 2);
+      parts.push('<details class="raw-details"><summary>原始 JSON</summary><div style="display:flex;justify-content:flex-end;margin-top:6px">' + copyBtn('copy-raw') + '</div><pre class="sql-full">' + esc(drawerRawText) + '</pre></details>');
     }
     $('drawerBody').innerHTML = parts.join('');
+    async function copyToClipboard(text, btn) {
+      if (!text) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+          document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        if (btn) { const old = btn.textContent; btn.textContent = '已复制'; setTimeout(() => { btn.textContent = old; }, 1200); }
+        toast('已复制');
+      } catch (e) {
+        toast('复制失败，请手动选择文本');
+      }
+    }
+    const drawerBody = $('drawerBody');
+    const bindCopy = (attr, text) => {
+      const btn = drawerBody.querySelector('[data-' + attr + ']');
+      if (btn) btn.addEventListener('click', () => copyToClipboard(text, btn));
+    };
+    bindCopy('copy-sql', opts.sql || '');
+    bindCopy('copy-summary', opts.summary || '');
+    bindCopy('copy-error', opts.error || '');
+    bindCopy('copy-raw', drawerRawText);
     $('detailDrawer').classList.add('is-open');
     $('detailDrawer').setAttribute('aria-hidden', 'false');
     $('drawerBackdrop').classList.add('is-open');
@@ -1505,8 +1533,11 @@
       } else {
         cls = 'banner ok';
         title = '代理运行正常';
-        text = '模式 ' + (s.mode || '-') + ' · 主库 ' + (s.primary_engine || '-') +
-          ' · 从库 ' + (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '') +
+        const pName = s.primary_alias || s.primary_engine || '主库';
+        const rName = s.replica_alias || s.replica_engine || '从库';
+        text = '模式 ' + (s.mode || '-') + ' · 主库 ' + pName +
+          '（' + (s.primary_engine || '-') + '） · 从库 ' + rName +
+          '（' + (s.replica_engine || '-') + '）' + (s.experimental ? '（实验性）' : '') +
           ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
         action = '<button class="btn" data-banner-action="control">前往代理控制</button>';
       }
@@ -1610,7 +1641,7 @@
       $('ctrlListen').textContent = s.listen || '-';
       $('ctrlTarget').textContent = s.target_db || '-';
       $('ctrlMode').textContent = s.mode || '-';
-      $('ctrlReplicaEngine').textContent = (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '（已验证）');
+      $('ctrlReplicaEngine').textContent = (s.replica_alias ? s.replica_alias + ' · ' : '') + (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '（已验证）');
       $('ctrlReason').textContent = s.failed ? reasonCn(s.reason) : '-';
       $('mirrorSwitch').setAttribute('aria-checked', String(s.mirror_enabled !== false));
       $('mirrorSwitch').disabled = actionBusy;
@@ -1622,11 +1653,16 @@
       $('mismatchToggle').disabled = actionBusy;
       $('testMirrorBtn').disabled = actionBusy;
       $('mismatchToggle').textContent = s.stop_on_mismatch === false ? '恢复：差异时停止' : '差异不停止（继续采集）';
-      $('primaryTag').textContent = s.primary_engine || '-';
+      const pAlias = s.primary_alias || '主库';
+      const rAlias = s.replica_alias || '从库';
+      $('primaryTag').textContent = pAlias !== '主库' ? pAlias : (s.primary_engine || '-');
       $('primaryTag').className = 'tag ok';
-      $('replicaTag').textContent = s.experimental ? '实验性' : '已验证';
+      $('replicaTag').textContent = rAlias !== '从库' ? rAlias : (s.experimental ? '实验性' : '已验证');
       $('replicaTag').className = 'tag ' + (s.experimental ? 'warn' : 'ok');
+      const pt = $('primaryCardTitle'); if (pt) pt.textContent = s.primary_alias || '主库配置';
+      const rt = $('replicaCardTitle'); if (rt) rt.textContent = s.replica_alias || '从库配置';
       $('primaryInfoList').innerHTML = [
+        infoRow('别名备注', '<span class="mono">' + esc(s.primary_alias || '-') + '</span>'),
         infoRow('连接', '<span class="mono">' + esc(s.primary || '-') + '</span>'),
         infoRow('引擎', '<span class="mono">' + esc(s.primary_engine || '-') + '</span>'),
         infoRow('target_db', '<span class="mono">' + esc(s.target_db || '-') + '</span>'),
@@ -1634,6 +1670,7 @@
         infoRow('运行模式', '<span class="mono">' + esc(s.mode || '-') + '</span>')
       ].join('');
       $('replicaInfoList').innerHTML = [
+        infoRow('别名备注', '<span class="mono">' + esc(s.replica_alias || '-') + '</span>'),
         infoRow('连接', '<span class="mono">' + esc(s.replica || s.mirror || '-') + '</span>'),
         infoRow('引擎', '<span class="mono">' + esc(s.replica_engine || '-') + '</span>'),
         infoRow('对比开关', '<span class="tag ' + (s.mirror_enabled === false ? 'warn' : 'ok') + '">' + (s.mirror_enabled === false ? '已暂停' : '运行中') + '</span>'),
@@ -2156,6 +2193,7 @@
     { name: 'web_port', label: '控制台监听端口 (web_port)', type: 'number' },
     { name: 'read_join_ms', label: '读比对等待 (read_join_ms)', type: 'number' },
     { name: 'write_timeout_ms', label: '写从库超时 (write_timeout_ms)', type: 'number' },
+    { name: 'primary_alias', label: '主库别名备注 (primary_alias)' },
     { name: 'primary_engine', label: '主库引擎 (primary_engine)', type: 'select', options: ['mysql'] },
     { name: 'primary_host', label: '主库地址 (primary_host)' },
     { name: 'primary_port', label: '主库端口 (primary_port)', type: 'number' },
@@ -2165,6 +2203,7 @@
     { name: 'primary_tls', label: '主库 TLS (primary_tls)', type: 'select', options: ['disabled', 'required', 'verify_ca', 'verify_identity'] },
     { name: 'primary_tls_ca', label: '主库 CA 文件 (primary_tls_ca)' },
     { name: 'primary_sql_mode', label: '主库 sql_mode (primary_sql_mode)' },
+    { name: 'replica_alias', label: '从库别名备注 (replica_alias)' },
     { name: 'replica_engine', label: '从库引擎 (replica_engine)', type: 'select', options: ['mysql', 'mariadb', 'wodenbase'] },
     { name: 'replica_host', label: '从库地址 (replica_host)' },
     { name: 'replica_port', label: '从库端口 (replica_port)', type: 'number' },
@@ -2176,9 +2215,9 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode (replica_sql_mode)' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.3 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
-    { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
-    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.4 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
+    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
   ];
   let cfgData = null;

@@ -216,9 +216,11 @@ bool read_config_file(const std::string& path, FileValues* values,
 bool load_backend(const char* prefix, int default_port, BackendConfig* b,
                   std::string* err, std::map<std::string, std::string>* sources,
                   const char* source_name) {
-  std::ostringstream host_key, port_key, user_key, pass_key, db_key, engine_key;
+  std::ostringstream host_key, port_key, user_key, pass_key, db_key, engine_key,
+      alias_key;
   const std::string prefix8(prefix);
   const bool is_primary = prefix8.find("PRIMARY") != std::string::npos;
+  alias_key << prefix << "_ALIAS";
   host_key << prefix << "_HOST";
   port_key << prefix << "_PORT";
   user_key << prefix << "_USER";
@@ -226,6 +228,7 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
   db_key << prefix << "_DB";
   engine_key << prefix << "_ENGINE";
 
+  b->alias = env_or_sourced(alias_key.str().c_str(), "").value;
   const Sourced host = env_or_sourced(host_key.str().c_str(), "127.0.0.1");
   b->host = host.value;
   (*sources)[source_name] = host.source;
@@ -493,9 +496,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.3. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.4. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.3 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.4 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -656,11 +659,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.3";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.4";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.3; only mysql is accepted";
+           " is not supported in 0.2.4; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {

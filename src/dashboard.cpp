@@ -727,7 +727,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.3 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.4 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -854,6 +854,8 @@ std::string Dashboard::build_status_json() {
   os << ",\"mode\":" << json_quote(cfg.mode);
   os << ",\"primary_engine\":" << json_quote(cfg.primary.engine);
   os << ",\"replica_engine\":" << json_quote(cfg.mirror.engine);
+  os << ",\"primary_alias\":" << json_quote(cfg.primary.alias);
+  os << ",\"replica_alias\":" << json_quote(cfg.mirror.alias);
   os << ",\"engine_status\":"
      << json_quote(experimental ? "experimental" : "validated");
   os << ",\"experimental\":" << bool_json(experimental);
@@ -873,7 +875,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.3 console and any existing
+  // `mirror` is kept as an alias so the 0.2.4 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -965,6 +967,8 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_str("target_db", cfg.target_db, "derived");
   add_str("primary_engine", cfg.primary.engine, lookup("primary"));
   add_str("replica_engine", cfg.mirror.engine, lookup("replica"));
+  add_str("primary_alias", cfg.primary.alias, lookup("primary"));
+  add_str("replica_alias", cfg.mirror.alias, lookup("replica"));
   add_str("primary_host", cfg.primary.host, lookup("primary"));
   add_int("primary_port", cfg.primary.port, lookup("primary"));
   add_str("primary_user", cfg.primary.user, lookup("primary"));
@@ -1024,6 +1028,8 @@ bool map_config_field(const std::string& name, std::string* key,
       {"web_port", "PROXY_WEB_PORT"},
       {"primary_engine", "PROXY_PRIMARY_ENGINE"},
       {"replica_engine", "PROXY_REPLICA_ENGINE"},
+      {"primary_alias", "PROXY_PRIMARY_ALIAS"},
+      {"replica_alias", "PROXY_MIRROR_ALIAS"},
       {"primary_host", "PROXY_PRIMARY_HOST"},
       {"primary_port", "PROXY_PRIMARY_PORT"},
       {"primary_user", "PROXY_PRIMARY_USER"},
@@ -1143,7 +1149,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.3 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.4 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "primary_tls" || member.first == "replica_tls") {
@@ -1156,7 +1162,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.3 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.4 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
