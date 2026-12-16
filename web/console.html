@@ -608,6 +608,14 @@
       </button>
 
       <div class="nav-section-label">系统</div>
+      <button class="nav-item" data-page="replica">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/></svg></span>
+        <span class="nav-label">数据比对</span>
+      </button>
+      <button class="nav-item" data-page="users">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+        <span class="nav-label">用户管理</span>
+      </button>
       <button class="nav-item" data-page="settings">
         <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.1.4.4.8.9 1 .3.2.7.3 1.1.3H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.7z"/></svg></span>
         <span class="nav-label">设置</span>
@@ -970,52 +978,13 @@
         </div>
       </section>
 
-      <!-- ============ SETTINGS ============ -->
-      <section class="page" id="page-settings">
+
+      <!-- ============ REPLICA COMPARE / DIFF SYNC ============ -->
+      <section class="page" id="page-replica">
         <div class="section-head" style="margin-top:0">
-          <div><h2>设置</h2><p>通用 / 主库 / 从库分组配置与从库维护</p></div>
-          <span class="muted" id="cfgFile" style="font-size:11.5px"></span>
+          <div><h2>数据比对</h2><p>从库表比对、差异同步、重新同步；进度与日志默认 WebSocket 推送</p></div>
         </div>
-
-        <div class="notice" id="cfgNotice" style="display:none"></div>
-
-        <article class="card" style="margin-bottom:14px">
-          <div class="card-head">
-            <div><h2>配置编辑</h2><p>按「通用 / 主库 / 从库」分组；主从密码可点击显示/隐藏并修改；主库与从库都支持「测试连接」并下拉选择数据库；保存后写入配置文件，需要重启生效</p></div>
-            <div class="head-actions">
-              <button class="btn" id="cfgReload">重新读取</button>
-              <button class="btn primary" id="cfgSave">保存配置</button>
-            </div>
-          </div>
-          <div class="card-pad">
-            <div class="muted" id="cfgHint" style="font-size:11.5px;margin-bottom:14px">每个字段显示当前生效值与配置来源（default / cli / env / file）。</div>
-            <div class="form-grid" id="cfgForm"><div class="empty-inline">加载中…</div></div>
-            <div class="muted" style="font-size:11px;margin-top:16px;color:var(--faint)">只读字段</div>
-            <div class="settings-list" id="cfgReadonly" style="padding-left:0;padding-right:0"></div>
-            <div class="form-msg" id="cfgMsg"></div>
-          </div>
-        </article>
-
-        <article class="card" style="margin-bottom:14px">
-          <div class="card-head">
-            <div><h2>代理访问用户</h2><p>支持多个 MySQL 代理账号；每个账号可单独配置 DDL 权限（CREATE / ALTER / DROP / TRUNCATE / RENAME）</p></div>
-            <div class="head-actions">
-              <button class="btn" id="usersReload">刷新</button>
-            </div>
-          </div>
-          <div class="card-pad">
-            <div class="form-grid">
-              <label class="form-field"><span>新用户名</span><input id="userNewName" maxlength="64" autocomplete="off" /></label>
-              <label class="form-field"><span>密码（不限长度，可简单）</span><input id="userNewPass" type="password" autocomplete="off" /></label>
-              <label class="form-field"><span>DDL 权限</span><select id="userNewDdl"><option value="1">允许 DDL</option><option value="0">禁止 DDL</option></select></label>
-              <div style="display:flex;align-items:flex-end"><button class="btn primary" id="userAdd">添加代理用户</button></div>
-            </div>
-            <div class="form-msg" id="usersMsg"></div>
-            <div class="settings-list" id="usersList" style="padding-left:0;padding-right:0"></div>
-          </div>
-        </article>
-
-        <article class="card">
+<article class="card">
           <div class="card-head">
             <div><h2>从库数据比对与重新同步</h2><p>只读主库、只写从库；重新同步会 DROP 后重建从库对应表，需要确认</p></div>
             <div class="head-actions">
@@ -1040,11 +1009,66 @@
               <div style="height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:10px">
                 <div id="compareBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s"></div>
               </div>
-              <div id="compareDetails" style="display:none;margin-top:10px;max-height:260px;overflow:auto"></div>
+              <div id="compareDetails" style="display:none;margin-top:10px;max-height:260px;overflow:auto"><div id="compareEntries"></div></div>
             </div>
             <div class="result-list" id="replicaResult"></div>
           </div>
         </article>
+      </section>
+
+      <!-- ============ USERS ============ -->
+      <section class="page" id="page-users">
+        <div class="section-head" style="margin-top:0">
+          <div><h2>用户管理</h2><p>多个 MySQL 代理访问账号与每用户 DDL 权限</p></div>
+        </div>
+<article class="card" style="margin-bottom:14px">
+          <div class="card-head">
+            <div><h2>代理访问用户</h2><p>支持多个 MySQL 代理账号；每个账号可单独配置 DDL 权限（CREATE / ALTER / DROP / TRUNCATE / RENAME）</p></div>
+            <div class="head-actions">
+              <button class="btn" id="usersReload">刷新</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="form-grid">
+              <label class="form-field"><span>新用户名</span><input id="userNewName" maxlength="64" autocomplete="off" /></label>
+              <label class="form-field"><span>密码（不限长度，可简单）</span><input id="userNewPass" type="password" autocomplete="off" /></label>
+              <label class="form-field"><span>DDL 权限</span><select id="userNewDdl"><option value="1">允许 DDL</option><option value="0">禁止 DDL</option></select></label>
+              <div style="display:flex;align-items:flex-end"><button class="btn primary" id="userAdd">添加代理用户</button></div>
+            </div>
+            <div class="form-msg" id="usersMsg"></div>
+            <div class="settings-list" id="usersList" style="padding-left:0;padding-right:0"></div>
+          </div>
+        </article>
+      </section>
+      <!-- ============ SETTINGS ============ -->
+      <section class="page" id="page-settings">
+        <div class="section-head" style="margin-top:0">
+          <div><h2>设置</h2><p>代理设置 / 主库设置 / 从库设置 / 通用设置</p></div>
+          <span class="muted" id="cfgFile" style="font-size:11.5px"></span>
+        </div>
+
+        <div class="notice" id="cfgNotice" style="display:none"></div>
+
+        <article class="card" style="margin-bottom:14px">
+          <div class="card-head">
+            <div><h2>配置编辑</h2><p>按「代理设置 / 主库设置 / 从库设置 / 通用设置」四组；主从密码可点击显示/隐藏并修改；主库与从库都支持「测试连接」并下拉选择数据库；保存后写入配置文件，需要重启生效</p></div>
+            <div class="head-actions">
+              <button class="btn" id="cfgReload">重新读取</button>
+              <button class="btn primary" id="cfgSave">保存配置</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="muted" id="cfgHint" style="font-size:11.5px;margin-bottom:14px">每个字段显示当前生效值与配置来源（default / cli / env / file）。</div>
+            <div class="form-grid" id="cfgForm"><div class="empty-inline">加载中…</div></div>
+            <div class="muted" style="font-size:11px;margin-top:16px;color:var(--faint)">只读字段</div>
+            <div class="settings-list" id="cfgReadonly" style="padding-left:0;padding-right:0"></div>
+            <div class="form-msg" id="cfgMsg"></div>
+          </div>
+        </article>
+
+        
+
+        
       </section>
 
     </div>
@@ -1080,9 +1104,11 @@
     control: ['代理控制', '启停、同步策略与从库连接控制'],
     data: ['数据列表', '全部 SQL 执行明细与耗时'],
     analytics: ['数据分析', '按类型、表数量和耗时区间拆解'],
-    settings: ['设置', '代理配置与从库维护']
+    replica: ['数据比对', '从库表比对、差异同步与重新同步'],
+    users: ['用户管理', '代理访问账号与 DDL 权限'],
+    settings: ['设置', '代理 / 主库 / 从库 / 通用四组配置']
   };
-  const pageKeys = ['overview', 'control', 'data', 'analytics', 'settings'];
+  const pageKeys = ['overview', 'control', 'data', 'analytics', 'replica', 'users', 'settings'];
   let currentPage = 'overview';
 
   // ---------- theme ----------
@@ -1911,7 +1937,9 @@
     if (page === 'overview') loadOverviewAnalysis();
     else if (page === 'data') loadData();
     else if (page === 'analytics') loadAnalysis();
-    else if (page === 'settings') loadSettings();
+    else if (page === 'replica') loadReplicaTables(true);
+    else if (page === 'users') loadUsers();
+    else if (page === 'settings') loadConfig();
   }
 
   // ---------- data list ----------
@@ -2215,7 +2243,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode (replica_sql_mode)' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.5 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.6 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2854,8 +2882,6 @@
   }
   function loadSettings() {
     loadConfig();
-    loadUsers();
-    loadReplicaTables(true);
   }
 
   // ---------- wiring ----------
@@ -2954,8 +2980,12 @@
       loadData();
     } else if (currentPage === 'analytics') {
       loadAnalysis();
+    } else if (currentPage === 'replica') {
+      loadReplicaTables(true);
+    } else if (currentPage === 'users') {
+      loadUsers();
     } else if (currentPage === 'settings') {
-      loadSettings();
+      loadConfig();
     }
     toast('已刷新');
   });
