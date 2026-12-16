@@ -664,6 +664,56 @@ StatementRoute route_statement(const std::string& sql,
   return route;
 }
 
+bool is_session_sql_mode_set(const std::string& sql) {
+  const std::vector<SqlToken> tokens = lex_statement(sql);
+  if (tokens.size() < 4) return false;
+  if (tokens[0].kind != SqlToken::Kind::Word ||
+      tokens[0].keyword != "SET") {
+    return false;
+  }
+  std::size_t i = 1;
+  auto is_kw = [&](const char* k) {
+    return i < tokens.size() && tokens[i].kind == SqlToken::Kind::Word &&
+           tokens[i].keyword == k;
+  };
+  if (is_kw("GLOBAL") || is_kw("PERSIST") || is_kw("PERSIST_ONLY")) {
+    return false;
+  }
+  if (is_kw("SESSION") || is_kw("LOCAL")) ++i;
+  if (i < tokens.size() && tokens[i].kind == SqlToken::Kind::Symbol &&
+      tokens[i].text == "@") {
+    if (i + 1 >= tokens.size() || tokens[i + 1].text != "@") return false;
+    i += 2;
+    if (i < tokens.size() && tokens[i].kind == SqlToken::Kind::Word) {
+      if (tokens[i].keyword == "GLOBAL" || tokens[i].keyword == "PERSIST" ||
+          tokens[i].keyword == "PERSIST_ONLY") {
+        return false;
+      }
+      if (tokens[i].keyword == "SESSION" || tokens[i].keyword == "LOCAL") {
+        ++i;
+        if (i >= tokens.size() || tokens[i].text != ".") return false;
+        ++i;
+      }
+    }
+  }
+  if (i >= tokens.size() || tokens[i].kind != SqlToken::Kind::Word ||
+      tokens[i].keyword != "SQL_MODE") {
+    return false;
+  }
+  ++i;
+  if (i >= tokens.size() || tokens[i].text != "=") return false;
+  ++i;
+  if (i >= tokens.size()) return false;
+  // Only one assignment is supported; a top-level comma means a second
+  // session variable is being changed too.
+  for (std::size_t j = i; j < tokens.size(); ++j) {
+    if (tokens[j].kind == SqlToken::Kind::Symbol && tokens[j].text == ",") {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool sql_use_database(const std::string& sql, std::string* db) {
   const std::vector<SqlToken> tokens = lex_statement(sql);
   if (tokens.size() < 2 || tokens[0].kind != SqlToken::Kind::Word ||

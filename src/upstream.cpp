@@ -171,14 +171,19 @@ MYSQL* do_connect(const BackendConfig& b, const Config& cfg,
   bool set_sql_mode = false;
   std::string session_mode = b.session_sql_mode;
   if (!session_mode.empty()) {
+    // Explicit per-backend sql_mode wins.
+    set_sql_mode = true;
+  } else if (!cfg.sql_mode.empty()) {
+    // Proxy-wide configured default session sql_mode: apply to this backend
+    // (primary and replica) before the first statement of the connection.
+    session_mode = cfg.sql_mode;
     set_sql_mode = true;
   } else if (b.host == cfg.mirror.host && b.port == cfg.mirror.port &&
              b.user == cfg.mirror.user && b.db == cfg.mirror.db &&
              b.engine == cfg.mirror.engine) {
-    // Align replica session sql_mode with the primary authority exactly.
-    // Never strip ONLY_FULL_GROUP_BY for Wodenbase: a replica SQL error must
-    // be surfaced in the console (status=error + original error text), not
-    // masked by silently weakening the authority's sql_mode.
+    // No configured mode: read the primary's session sql_mode and apply the
+    // exact same mode to the replica session. Never strip ONLY_FULL_GROUP_BY;
+    // replica execution errors must be surfaced with their original message.
     std::string probed;
     if (probe_primary_sql_mode(cfg, &probed)) {
       session_mode = probed;

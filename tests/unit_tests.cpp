@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "auth.h"
+#include "compare.h"
 #include "config.h"
 #include "crypto.h"
 #include "fsutil.h"
@@ -284,7 +285,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.23") != std::string::npos);
+                       "in 0.2.24") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -695,6 +696,27 @@ void test_sql_backlog_store() {
   rmdir(dir.c_str());
 }
 
+void test_session_sql_mode_helpers() {
+  CHECK(is_session_sql_mode_set("SET sql_mode='STRICT_TRANS_TABLES'"));
+  CHECK(is_session_sql_mode_set("set session sql_mode = 'A,B'"));
+  CHECK(is_session_sql_mode_set("SET @@session.sql_mode='A'"));
+  CHECK(is_session_sql_mode_set("SET @@sql_mode = 'A,B'"));
+  CHECK(!is_session_sql_mode_set("SET GLOBAL sql_mode='A'"));
+  CHECK(!is_session_sql_mode_set("SET PERSIST sql_mode='A'"));
+  CHECK(!is_session_sql_mode_set("SET @@global.sql_mode='A'"));
+  CHECK(!is_session_sql_mode_set("SET sql_mode='A', autocommit=0"));
+  CHECK(!is_session_sql_mode_set("SET NAMES utf8mb4"));
+  std::string out;
+  std::string err;
+  CHECK(normalize_sql_mode_value(" strict_trans_tables, no_engine_substitution ", &out, &err));
+  CHECK_EQ(out, std::string("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"));
+  CHECK(normalize_sql_mode_value("STRICT_TRANS_TABLES,STRICT_TRANS_TABLES", &out, &err));
+  CHECK_EQ(out, std::string("STRICT_TRANS_TABLES"));
+  CHECK(!normalize_sql_mode_value("BAD FLAG", &out, &err));
+  CHECK(normalize_sql_mode_value("", &out, &err));
+  CHECK_EQ(out, std::string(""));
+}
+
 }  // namespace
 
 int main() {
@@ -708,6 +730,7 @@ int main() {
   test_password_rules();
   test_paths();
   test_sql_store_helpers();
+  test_session_sql_mode_helpers();
   test_sql_backlog_store();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -131,6 +132,48 @@ bool parse_engine(const char* key, const std::string& value, std::string* out,
   *err = std::string("invalid ") + key + " '" + value +
          "': expected mysql, mariadb or wodenbase";
   return false;
+}
+
+// Normalize a comma-separated sql_mode list: trim, uppercase, drop empty
+// entries and duplicates. Allows standard MySQL mode names; unknown names are
+// passed through after syntax validation so newer modes are not blocked.
+bool normalize_sql_mode(const std::string& in, std::string* out,
+                        std::string* err) {
+  std::string result;
+  std::vector<std::string> seen;
+  std::size_t start = 0;
+  while (start <= in.size()) {
+    std::size_t end = in.find(',', start);
+    if (end == std::string::npos) end = in.size();
+    std::string part = trim(in.substr(start, end - start));
+    for (char& ch : part) {
+      if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (!part.empty()) {
+      bool valid = true;
+      for (char ch : part) {
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              ch == '_')) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) {
+        *err = "invalid sql_mode flag '" + part +
+               "': expected comma-separated names like STRICT_TRANS_TABLES";
+        return false;
+      }
+      if (std::find(seen.begin(), seen.end(), part) == seen.end()) {
+        seen.push_back(part);
+        if (!result.empty()) result.push_back(',');
+        result += part;
+      }
+    }
+    if (end == in.size()) break;
+    start = end + 1;
+  }
+  *out = result;
+  return true;
 }
 
 // Read a small INI file. Section names are case-insensitive. Both
@@ -310,6 +353,11 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
 }
 
 }  // namespace
+
+bool normalize_sql_mode_value(const std::string& in, std::string* out,
+                              std::string* err) {
+  return normalize_sql_mode(in, out, err);
+}
 
 std::string canonical_host(std::string host) {
   host = trim(host);
@@ -505,9 +553,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.23. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.24. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.23 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.24 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -515,6 +563,14 @@ bool load_config(Config* out, std::string* err, const char* config_path,
   c.target_db = env_or_sourced("PROXY_TARGET_DB", "").value;
   if (c.target_db.empty()) c.target_db = c.primary.db;
   if (c.target_db.empty()) c.target_db = c.mirror.db;
+
+  {
+    const Sourced mode = env_or_sourced("PROXY_SQL_MODE", "");
+    if (!normalize_sql_mode(mode.value, &c.sql_mode, err)) {
+      return finish(false);
+    }
+    c.field_sources["sql_mode"] = mode.source;
+  }
 
   {
     Sourced host = env_or_sourced("PROXY_WEB_HOST", "127.0.0.1");
@@ -616,6 +672,7 @@ std::string describe_config(const Config& cfg) {
   os << "mode=" << cfg.mode << "\n";
   os << "listen=" << cfg.listen_host << ":" << cfg.listen_port << "\n";
   os << "target_db=" << cfg.target_db << "\n";
+  if (!cfg.sql_mode.empty()) os << "sql_mode=" << cfg.sql_mode << "\n";
   os << "dashboard=http://" << cfg.web_host << ":" << cfg.web_port << "\n";
   os << "primary(" << cfg.primary.engine << ")=" << cfg.primary.user << "@"
      << cfg.primary.host << ":" << cfg.primary.port << " db='"
@@ -668,11 +725,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.23";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.24";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.23; only mysql is accepted";
+           " is not supported in 0.2.24; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {

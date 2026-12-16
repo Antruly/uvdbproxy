@@ -741,7 +741,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.23 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.24 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -889,7 +889,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.23 console and any existing
+  // `mirror` is kept as an alias so the 0.2.24 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -979,6 +979,7 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   add_int("web_port", cfg.web_port, lookup("web_port"));
   add_str("data_dir", cfg.data_dir, lookup("data_dir"));
   add_str("target_db", cfg.target_db, "derived");
+  add_str("proxy_sql_mode", cfg.sql_mode, lookup("sql_mode"));
   add_str("primary_engine", cfg.primary.engine, lookup("primary"));
   add_str("replica_engine", cfg.mirror.engine, lookup("replica"));
   add_str("primary_alias", cfg.primary.alias, lookup("primary"));
@@ -1062,6 +1063,7 @@ bool map_config_field(const std::string& name, std::string* key,
       {"replica_tls", "PROXY_MIRROR_TLS"},
       {"replica_tls_ca", "PROXY_MIRROR_TLS_CA"},
       {"replica_sql_mode", "PROXY_MIRROR_SQL_MODE"},
+      {"proxy_sql_mode", "PROXY_SQL_MODE"},
       {"stop_on_read_mismatch", "PROXY_STOP_ON_READ_MISMATCH"},
       {"read_join_ms", "PROXY_READ_JOIN_MS"},
       {"write_timeout_ms", "PROXY_WRITE_TIMEOUT_MS"},
@@ -1166,7 +1168,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.23 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.24 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1185,10 +1187,19 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
                   "{\"ok\":false,\"error\":\"TLS 模式无效\"}", "");
         return;
       }
+    } else if (member.first == "proxy_sql_mode") {
+      std::string normalized;
+      if (!normalize_sql_mode_value(value, &normalized, &err)) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+                  "");
+        return;
+      }
+      value = normalized;
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.23 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.24 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {

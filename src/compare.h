@@ -43,6 +43,11 @@ struct StatementRoute {
   bool dual = false;
   std::string reason;
 };
+// True for a single session-level sql_mode assignment:
+// SET [SESSION|LOCAL] sql_mode = ... / SET @@[session.]sql_mode = ...
+// GLOBAL/PERSIST assignments and multi-assignment SETs return false.
+bool is_session_sql_mode_set(const std::string& sql);
+
 StatementRoute route_statement(const std::string& sql,
                                const std::string& current_db,
                                const std::string& target_db);

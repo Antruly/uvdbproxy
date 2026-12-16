@@ -15,7 +15,7 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Database engine, chosen explicitly. 0.2.23 accepts mysql for the primary
+  // Database engine, chosen explicitly. 0.2.24 accepts mysql for the primary
   // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
   std::string engine = "mysql";
   // Optional session SQL mode applied immediately after connecting. 从库
@@ -39,6 +39,11 @@ struct Config {
   // Only statements scoped to this database run on both backends. Everything
   // else is answered by MySQL alone.
   std::string target_db;
+  // Optional proxy-wide session sql_mode (comma-separated flags). When empty,
+  // primary connections keep the server default and the replica probes and
+  // copies the primary session sql_mode. When set, it is applied to both
+  // upstream connections; per-backend sql_mode still overrides it.
+  std::string sql_mode;
   std::string web_host = "127.0.0.1";
   int web_port = 3308;  // local dashboard; 0 disables it
 
@@ -85,6 +90,10 @@ struct ConfigOverrides {
   bool allow_remote = false;
 };
 
+// Normalizes a comma-separated sql_mode list (trim, uppercase, dedupe).
+bool normalize_sql_mode_value(const std::string& in, std::string* out,
+                              std::string* err);
+
 // Loads an optional INI config file, then overlays PROXY_* environment
 // variables, then the command-line overrides. Returns false and fills *err on
 // an invalid configuration. Passwords are never included in *err or
@@ -111,7 +120,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready);
 bool has_remote_listen(const Config& cfg);
 std::string remote_warning(const Config& cfg);
 
-// True when the replica engine is not fully validated in 0.2.23.
+// True when the replica engine is not fully validated in 0.2.24.
 bool engine_is_experimental(const std::string& engine);
 
 // Applies flat PROXY_* key/value updates to the INI file at `path`, preserving

@@ -152,12 +152,20 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           // reconnect once so a batch can use one round trip.
           it->conn->disconnect();
         }
-        if (!it->conn->connected() &&
-            !it->conn->connect(it->backend, it->config, &it->connect_error,
-                               it->multi_statements)) {
-          it->connect_failed = true;
-          it->result.set_error(2003, "HY000", it->connect_error);
-          return;
+        bool freshly_connected = false;
+        if (!it->conn->connected()) {
+          if (!it->conn->connect(it->backend, it->config, &it->connect_error,
+                                 it->multi_statements)) {
+            it->connect_failed = true;
+            it->result.set_error(2003, "HY000", it->connect_error);
+            return;
+          }
+          freshly_connected = true;
+        }
+        if (freshly_connected && !it->session_sql_mode_sql.empty()) {
+          it->result =
+              it->conn->run_query(it->session_sql_mode_sql, it->db, nullptr);
+          if (!it->result.ok) return;
         }
         if (it->prepare_only) {
           it->result = it->conn->prepare_metadata(it->sql, it->db);
@@ -845,7 +853,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.23 only speaks mysql_native_password. A client that asks for another
+  // 0.2.24 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -954,7 +962,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.23; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.24; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1066,7 +1074,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.23");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.24");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1079,7 +1087,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.23");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.24");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1090,7 +1098,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.23 "
+                "this command is not supported by uvdbproxy 0.2.24 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1189,6 +1197,14 @@ void ClientSession::start_command() {
   cmd_route_ = route_statement(cmd_.sql, current_db_, ctx_->cfg().target_db);
   cmd_is_read_ = cmd_class_.kind == StatementKind::kRead;
   binary_result_ = cmd_.binary_result;
+  cmd_sets_session_sql_mode_ = is_session_sql_mode_set(cmd_.sql);
+  if (cmd_sets_session_sql_mode_) {
+    // A client connection commonly sets SESSION sql_mode at startup. Mirror it
+    // to the replica session and remember it for every newly opened upstream
+    // connection of this client session.
+    cmd_route_.dual = true;
+    cmd_route_.reason = "SET sql_mode mirrored to replica";
+  }
 
   // MySQL clients commonly send SET NAMES utf8mb4 as the very first command.
   // Every upstream connection is already opened with utf8mb4, so acknowledge
@@ -1311,6 +1327,7 @@ void ClientSession::start_mysql(const std::string& sql) {
   item->config = ctx_->cfg();
   item->sql = sql;
   item->db = current_db_;
+  if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
   item->outbox = ctx_->tx_outbox();
   item->outbox_tx_id = pending_outbox_tx_id_;
   item->outbox_db = pending_outbox_db_;
@@ -1340,6 +1357,7 @@ void ClientSession::start_mysql_prepare(const std::string& sql,
   item->config = ctx_->cfg();
   item->sql = sql;
   item->db = current_db_;
+  if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
   item->session = this;
   item->alive = alive_;
   item->token = ++token_seq_;
@@ -1533,6 +1551,16 @@ void ClientSession::on_write_mysql_done() {
               write_primary_.sqlstate, write_primary_.error_message);
     finish_command();
     return;
+  }
+  if (cmd_sets_session_sql_mode_) {
+    has_session_sql_mode_ = true;
+    session_sql_mode_sql_ = cmd_.sql;
+    // The separate mirror read connection must pick up the new mode.
+    if (read_link_busy_) {
+      mirror_read_reset_pending_ = true;
+    } else {
+      mirror_read_.conn.reset();
+    }
   }
   const std::string& out_kw = cmd_class_.first_keyword;
   std::string out_lower = lower_sql_copy(cmd_.sql);
@@ -1836,6 +1864,7 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     item->config = ctx_->cfg();
     item->sql = job->sql;
     item->db = current_db_;
+    if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
     item->batch_sql = job->batch_sqls;
     item->multi_statements = job->batch;
     item->session = this;
@@ -1874,6 +1903,7 @@ void ClientSession::pump_mirror() {
   item->config = ctx_->cfg();
   item->sql = job->sql;
   item->db = current_db_;
+  if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
   item->session = this;
   item->alive = alive_;
   item->token = job->token;
@@ -1919,14 +1949,21 @@ void ClientSession::on_mirror_done(WorkItem* item) {
     // (job is the running read; token identifies it)
   }
   if (!job || job->token != token) {
-    // Completion for a job already abandoned; hand the connection back.
-    if (conn && conn->connected()) mirror_read_.conn = std::move(conn);
+    // Completion for a job already abandoned; hand the connection back
+    // unless a session sql_mode change invalidated it.
+    if (conn && conn->connected() && !mirror_read_reset_pending_) {
+      mirror_read_.conn = std::move(conn);
+    } else if (mirror_read_reset_pending_) {
+      mirror_read_.conn.reset();
+      mirror_read_reset_pending_ = false;
+    }
     pump_mirror();
     return;
   }
-  if (conn && conn->connected()) {
+  if (conn && conn->connected() && !mirror_read_reset_pending_) {
     mirror_read_.conn = std::move(conn);
   } else {
+    mirror_read_reset_pending_ = false;
     mirror_read_.conn.reset(new UpstreamConnection());
   }
   job->have_result = true;

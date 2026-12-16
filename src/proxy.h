@@ -172,6 +172,9 @@ class WorkItem {
   Config config;
   std::string sql;
   std::string db;
+  // Raw SET SESSION sql_mode statement from this client session, applied to a
+  // newly opened upstream connection before its first statement.
+  std::string session_sql_mode_sql;
   std::shared_ptr<CancelToken> cancel;  // may be null (never cancels)
   bool write_link = false;  // uses the dedicated write connection
   QueryResult result;
@@ -406,6 +409,13 @@ class ClientSession {
   StatementRoute cmd_route_;
   bool cmd_is_read_ = false;
   bool binary_result_ = false;
+  bool cmd_sets_session_sql_mode_ = false;
+  // Client-issued SET SESSION sql_mode captured for this client session. New
+  // upstream connections replay it; the mirror read connection is dropped so
+  // subsequent reads reconnect with the new mode.
+  bool has_session_sql_mode_ = false;
+  std::string session_sql_mode_sql_;
+  bool mirror_read_reset_pending_ = false;
   std::map<uint32_t, PreparedStmt> prepared_;
   uint32_t next_stmt_id_ = 1;
   uint64_t token_seq_ = 0;

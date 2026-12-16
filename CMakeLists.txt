@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uvdbproxy VERSION 0.2.23 LANGUAGES CXX)
+project(uvdbproxy VERSION 0.2.24 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -110,6 +110,7 @@ message(STATUS "libmysqlclient headers: ${MYSQLCLIENT_INCLUDE_DIR}")
 # unit tests link exactly the code the binary runs.
 add_library(uvdbproxy_core STATIC
   src/auth.cpp
+  src/compare.cpp
   src/config.cpp
   src/crypto.cpp
   src/fsutil.cpp
@@ -134,7 +135,6 @@ add_custom_command(
 add_executable(uvdbproxy
   src/main.cpp
   src/auth_pages.cpp
-  src/compare.cpp
   src/dashboard.cpp
   src/replica_ops.cpp
   src/on_update.cpp
