@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.2.22 — 2026-12-16
+
+- SQLite 数据分析性能优化（按百万行/天场景）：
+  - 新增覆盖索引 `idx_sql_records_analytics(ts,status,kind,table_count,mysql_ms)`，统计/状态/类型/耗时分布合并为 **一次索引扫描**（原来 3 次全表范围扫描）；
+  - 新增 `idx_sql_records_ms_id_ts(mysql_ms,id,ts)`，P50/P95 与 Top 慢 SQL 强制走该索引，避免对百万行做临时 B 树排序（本机 100 万行基准：P50 0.04s、P95 0.05s、Top 0.001s，原排序方式 0.43~0.63s）；
+  - 数据列表筛选新增 `idx_sql_records_status_ts`、`idx_sql_records_kind_ts` 复合索引；老库启动自动 `CREATE INDEX IF NOT EXISTS` 一次性建索引（100 万行索引构建实测约 3s）；
+- 上游连接耗时日志与 SET NAMES 本地应答保持 0.2.21 行为。
+
 ## 0.2.21 — 2026-12-16
 
 - `SET NAMES utf8mb4` 本地快速应答：客户端连接后首个会话设置不再等待主库连接，所有上游连接本身就是 utf8mb4；避免主库连接慢/认证失败时连客户端连接初始化都被拖住或报错（实际业务 SQL 仍需主库连接成功）

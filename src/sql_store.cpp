@@ -588,7 +588,19 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "ON sql_records(status);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_kind ON sql_records(kind);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_mysql_ms "
-      "ON sql_records(mysql_ms);";
+      "ON sql_records(mysql_ms);"
+      // Covering index for the single-pass analytics aggregate (ts range +
+      // status/kind/table_count/mysql_ms) and an ms-ordered covering index
+      // for exact percentiles / top-slow, avoiding temp B-tree sorts on
+      // million-row days.
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_analytics "
+      "ON sql_records(ts, status, kind, table_count, mysql_ms);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_ms_id_ts "
+      "ON sql_records(mysql_ms, id, ts);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_status_ts "
+      "ON sql_records(status, ts);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_kind_ts "
+      "ON sql_records(kind, ts);";
   if (!exec_sql(db, kSchema, err)) return false;
   // Migration for databases created before the db column existed.
   char* alter_msg = nullptr;
@@ -978,13 +990,26 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
   SqlAnalysis result;
   result.dropped = dropped_.load();
 
-  // Totals, table split, duration buckets, max.
+  // Totals, status, kind, table split, duration buckets, max in ONE scan.
+  // The covering idx_sql_records_analytics index serves this query without
+  // touching the big sql text/error columns.
   {
     const std::string sql =
         "SELECT COUNT(*),"
         "COALESCE(MAX(mysql_ms),0),"
         "COALESCE(SUM(CASE WHEN table_count > 1 THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN table_count <= 1 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'inconsistent' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'row_order' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'SELECT' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'UPDATE' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'INSERT' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'DELETE' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'DDL' THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN kind = 'OTHER' THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN mysql_ms < 100 THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN mysql_ms >= 100 AND mysql_ms < 1000 "
         "THEN 1 ELSE 0 END),0),"
@@ -1010,55 +1035,19 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
       result.multi_table = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
       result.single_table = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
       for (int i = 0; i < 5; ++i) {
-        result.duration_buckets[i] =
+        result.status_counts[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 4 + i));
+      }
+      for (int i = 0; i < 6; ++i) {
+        result.kind_counts[i] =
+            static_cast<uint64_t>(sqlite3_column_int64(stmt, 9 + i));
+      }
+      for (int i = 0; i < 5; ++i) {
+        result.duration_buckets[i] =
+            static_cast<uint64_t>(sqlite3_column_int64(stmt, 15 + i));
       }
     }
     sqlite3_finalize(stmt);
-  }
-
-  // Status counts.
-  {
-    sqlite3_stmt* stmt = nullptr;
-    const std::string sql =
-        std::string("SELECT status, COUNT(*) FROM sql_records") +
-        (where.sql.empty() ? "" : " WHERE " + where.sql) + " GROUP BY status";
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-      for (std::size_t i = 0; i < where.args.size(); ++i) {
-        bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
-      }
-      while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const int idx = status_index(column_text(stmt, 0));
-        if (idx >= 0) {
-          result.status_counts[idx] =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
-        }
-      }
-      sqlite3_finalize(stmt);
-    }
-  }
-
-  // Kind counts.
-  {
-    sqlite3_stmt* stmt = nullptr;
-    const std::string sql =
-        std::string("SELECT kind, COUNT(*) FROM sql_records") +
-        (where.sql.empty() ? "" : " WHERE " + where.sql) + " GROUP BY kind";
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-      for (std::size_t i = 0; i < where.args.size(); ++i) {
-        bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
-      }
-      while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const int idx = kind_index(column_text(stmt, 0));
-        if (idx >= 0) {
-          result.kind_counts[idx] =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
-        }
-      }
-      sqlite3_finalize(stmt);
-    }
   }
 
   // p50 / p95 via nearest-rank.
@@ -1068,7 +1057,7 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         (result.total * static_cast<uint64_t>(pct) + 99) / 100;
     const uint64_t offset = rank > 0 ? rank - 1 : 0;
     const std::string sql =
-        std::string("SELECT mysql_ms FROM sql_records") +
+        std::string("SELECT mysql_ms FROM sql_records INDEXED BY idx_sql_records_ms_id_ts") +
         (where.sql.empty() ? "" : " WHERE " + where.sql) +
         " ORDER BY mysql_ms ASC LIMIT 1 OFFSET ?";
     sqlite3_stmt* stmt = nullptr;
@@ -1094,7 +1083,7 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
   // Top slow statements.
   {
     const std::string sql = std::string("SELECT ") + kSelectColumns +
-                            " FROM sql_records" +
+                            " FROM sql_records INDEXED BY idx_sql_records_ms_id_ts" +
                             (where.sql.empty() ? "" : " WHERE " + where.sql) +
                             " ORDER BY mysql_ms DESC, id DESC LIMIT 10";
     sqlite3_stmt* stmt = nullptr;
