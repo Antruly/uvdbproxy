@@ -309,6 +309,7 @@ class ClientSession {
   void emit_sql_record(const std::string& sql, const std::string& status,
                        uint64_t mysql_ms, uint64_t replica_ms,
                        uint64_t affected_rows, const std::string& error);
+  void emit_skipped_batch(const std::vector<std::string>& sqls);
   void emit_job_record(const std::shared_ptr<MirrorJob>& job,
                        const std::string& status, uint64_t replica_ms,
                        const std::string& error);

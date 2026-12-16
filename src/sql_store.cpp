@@ -558,7 +558,8 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "replica_ms INTEGER NOT NULL DEFAULT 0,"
       "affected_rows INTEGER NOT NULL DEFAULT 0,"
       "error TEXT NOT NULL DEFAULT '',"
-      "replica_engine TEXT NOT NULL DEFAULT ''"
+      "replica_engine TEXT NOT NULL DEFAULT '',"
+      "db TEXT NOT NULL DEFAULT ''"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
@@ -566,7 +567,14 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "CREATE INDEX IF NOT EXISTS idx_sql_records_kind ON sql_records(kind);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_mysql_ms "
       "ON sql_records(mysql_ms);";
-  return exec_sql(db, kSchema, err);
+  if (!exec_sql(db, kSchema, err)) return false;
+  // Migration for databases created before the db column existed.
+  char* alter_msg = nullptr;
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN db TEXT NOT NULL DEFAULT ''",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  return true;
 }
 
 void SqlStore::close() {
@@ -643,8 +651,8 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   }
   static const char* kInsert =
       "INSERT INTO sql_records (ts, connection_id, kind, sql, table_count, "
-      "status, mysql_ms, replica_ms, affected_rows, error, replica_engine) "
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "status, mysql_ms, replica_ms, affected_rows, error, replica_engine, db) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db, kInsert, -1, &stmt, nullptr) != SQLITE_OK) {
     exec_sql(db, "ROLLBACK", nullptr);
@@ -666,6 +674,7 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
     sqlite3_bind_int64(stmt, 9, static_cast<sqlite3_int64>(r.affected_rows));
     bind_text(stmt, 10, r.error);
     bind_text(stmt, 11, r.replica_engine);
+    bind_text(stmt, 12, r.db);
     if (sqlite3_step(stmt) != SQLITE_DONE) {
       ok = false;
       break;
@@ -775,7 +784,7 @@ bool prepare_where(sqlite3* db, const std::string& base,
 
 const char* const kSelectColumns =
     "id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-    "replica_ms, affected_rows, error, replica_engine";
+    "replica_ms, affected_rows, error, replica_engine, db";
 
 }  // namespace
 
@@ -795,6 +804,7 @@ SqlRecord read_record_from(sqlite3_stmt* stmt, int base) {
       static_cast<uint64_t>(sqlite3_column_int64(stmt, base + 8));
   r.error = column_text(stmt, base + 9);
   r.replica_engine = column_text(stmt, base + 10);
+  r.db = column_text(stmt, base + 11);
   return r;
 }
 }  // namespace
@@ -869,7 +879,7 @@ bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
   sqlite3_stmt* st = nullptr;
   const char* sql =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-      "replica_ms, affected_rows, error, replica_engine FROM sql_records "
+      "replica_ms, affected_rows, error, replica_engine, db FROM sql_records "
       "WHERE status='skipped' ORDER BY id ASC LIMIT 2000";
   bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
   if (ok) {

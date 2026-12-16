@@ -27,6 +27,7 @@ struct SqlRecord {
   uint64_t affected_rows = 0;
   std::string error;
   std::string replica_engine;
+  std::string db;  // session current database when the statement ran
 };
 
 struct SqlRecordRow {
@@ -102,7 +103,7 @@ class SqlStore {
                              uint64_t replica_ms, const std::string& error,
                              std::string* err);
 
-  static const std::size_t kMaxSqlBytes = 8192;
+  static const std::size_t kMaxSqlBytes = 65536;
   static const std::size_t kMaxErrorBytes = 1024;
 
   static std::string classify_kind(const std::string& sql);

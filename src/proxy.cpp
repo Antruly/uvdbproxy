@@ -827,7 +827,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.14 only speaks mysql_native_password. A client that asks for another
+  // 0.2.15 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -936,7 +936,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.14; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.15; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1048,7 +1048,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.14");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.15");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1061,7 +1061,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.14");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.15");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1072,7 +1072,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.14 "
+                "this command is not supported by uvdbproxy 0.2.15 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1527,6 +1527,7 @@ void ClientSession::on_write_mysql_done() {
       if (had_buffer && !ctx_->wodenbase_failed()) {
         start_tx_buffer_replay("SET autocommit=1 flush");
       } else {
+        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
         tx_buffer_.clear();
       tx_buffer_bytes_ = 0;
         send_result(cmd_.seq, write_primary_);
@@ -1598,6 +1599,9 @@ void ClientSession::on_write_mysql_done() {
       // implicit one (the primary already committed it).
       emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
                       write_primary_.affected_rows, std::string());
+      if (ctx_->wodenbase_failed() && !tx_buffer_.empty()) {
+        emit_skipped_batch(tx_buffer_);
+      }
       tx_buffer_.clear();
       tx_buffer_bytes_ = 0;
       tx_savepoints_.clear();
@@ -1618,6 +1622,7 @@ void ClientSession::on_write_mysql_done() {
       if (had_buffer && !ctx_->wodenbase_failed()) {
         start_tx_buffer_replay("COMMIT flush");
       } else {
+        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
         tx_buffer_.clear();
       tx_buffer_bytes_ = 0;
         send_result(cmd_.seq, write_primary_);
@@ -1656,6 +1661,7 @@ void ClientSession::on_write_mysql_done() {
       if (!tx_buffer_.empty() && !ctx_->wodenbase_failed()) {
         start_tx_buffer_replay("DDL flush");
       } else {
+        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
         tx_buffer_.clear();
         tx_buffer_bytes_ = 0;
         send_result(cmd_.seq, write_primary_);
@@ -2405,7 +2411,16 @@ void ClientSession::emit_sql_record(const std::string& sql,
   rec.affected_rows = affected_rows;
   rec.error = error;
   rec.replica_engine = ctx_->cfg().mirror.engine;
+  rec.db = current_db_;
   store->enqueue(std::move(rec));
+}
+
+void ClientSession::emit_skipped_batch(
+    const std::vector<std::string>& sqls) {
+  for (const std::string& sql : sqls) {
+    emit_sql_record(sql, "skipped", 0, 0, 0,
+                    "从库未执行：事务缓冲内的写入已进入积压，可重试补同步");
+  }
 }
 
 void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
@@ -2431,6 +2446,7 @@ void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
   rec.replica_engine = job->replica_engine.empty()
                            ? ctx_->cfg().mirror.engine
                            : job->replica_engine;
+  rec.db = current_db_;
   store->enqueue(std::move(rec));
 }
 
