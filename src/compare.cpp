@@ -604,6 +604,11 @@ StatementRoute route_statement(const std::string& sql,
     route.reason = "session setting (MySQL-only)";
     return route;
   }
+  if (first == "ANALYZE" || first == "OPTIMIZE" || first == "REPAIR" ||
+      first == "CHECK") {
+    route.reason = "table maintenance statement (MySQL-only)";
+    return route;
+  }
 
   bool table_scope = false;
   if (first == "SELECT" || first == "WITH" || first == "EXPLAIN") {

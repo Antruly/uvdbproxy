@@ -273,10 +273,19 @@ struct MirrorJob {
   bool record_emitted = false;
   bool batch = false;
   std::vector<std::string> batch_sqls;
+  // Transactional writes already live-mirrored before a DDL that implicitly
+  // committed them on MySQL. If the replica DDL fails/latches, these must be
+  // added to the ordered backlog too (the replica connection is rolled back).
+  std::vector<std::string> tx_buffer_prior;
   // Live transaction mirroring: a statement executed on the same replica
   // write connection while the client transaction is open.
   bool tx_read = false;
   bool tx_control = false;
+  bool primary_failed_reply = false;  // commit mirror tx after a failed
+                                      // primary DDL implicitly committed it
+  bool primary_only_reply = false;    // primary-only implicit-commit stmt:
+                                      // commit mirror tx then report primary-only
+  std::string primary_only_note;
   bool tx_close_after = false;
   std::string exec_sql;  // mirror SQL when it differs from the recorded SQL
   std::string pre_sql;   // lazy BEGIN executed before the main statement
@@ -336,6 +345,9 @@ class ClientSession {
   void start_tx_read_mirror();
   bool start_tx_control_mirror(const std::string& exec_sql, bool pre_begin,
                                bool close_after);
+  bool start_tx_error_commit_mirror();
+  bool start_primary_only_commit_mirror(std::vector<std::string> prior,
+                                        const std::string& note);
   void pump_mirror();
   void on_mirror_done(WorkItem* item);
   void after_write_mirror_result(const QueryResult& result,
