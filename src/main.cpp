@@ -2,6 +2,7 @@
 #include <handle/uvcpp_signal.h>
 #include <net/uvcpp_tcp_client.h>
 #include <net/uvcpp_tcp_server.h>
+#include <uvcpp/uvcpp_threadpool.h>
 
 #include <mysql/mysql.h>
 
@@ -103,7 +104,7 @@ bool parse_port(const std::string& text, int lo, int hi, int* out,
   return true;
 }
 
-// Parses the 0.2.30 argument set. --config is located separately (it feeds
+// Parses the 0.2.31 argument set. --config is located separately (it feeds
 // load_config), but is accepted here so the parser does not reject it.
 bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
                 std::string* err) {
@@ -127,7 +128,7 @@ bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
     std::string value;
     if (arg == "--help" || arg == "-h") {
       std::cout
-          << "uvdbproxy 0.2.30\n"
+          << "uvdbproxy 0.2.31\n"
              "Usage: uvdbproxy [options]\n"
              "  --data-dir PATH      default $XDG_DATA_HOME/uvdbproxy or "
              "~/.local/share/uvdbproxy\n"
@@ -228,6 +229,21 @@ bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Must happen before the first libuv threadpool submission: the proxy runs
+  // blocking MySQL handshakes/queries on the libuv worker pool, so default 4
+  // threads can starve upstream traffic. Size it to the CPUs available to
+  // this process (respects cpuset/affinity).
+  const unsigned int uv_cpu_threads = uvcpp::uvcpp_default_threadpool_size();
+  const int uv_tp_rc =
+      uvcpp::uvcpp_set_threadpool_size(static_cast<int>(uv_cpu_threads));
+  const unsigned int uv_tp_size = uvcpp::uvcpp_threadpool_size();
+  if (uv_tp_rc != 0) {
+    std::fprintf(stderr,
+                 "[proxy] WARNING: failed to set libuv threadpool size to %u "
+                 "(rc=%d, effective=%u)\n",
+                 uv_cpu_threads, uv_tp_rc, uv_tp_size);
+  }
+
   // libmysqlclient's global state must be initialized before any worker
   // thread calls mysql_init(). Doing it lazily on the libuv thread pool makes
   // concurrent first queries race and intermittently fail with
@@ -334,7 +350,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::cout << "uvdbproxy 0.2.30\n" << mdp::describe_config(cfg);
+  std::cout << "uvdbproxy 0.2.31\n"
+            << "uv threadpool: " << uv_tp_size << " (cpu cores)\n"
+            << mdp::describe_config(cfg);
   if (mdp::has_remote_listen(cfg)) {
     std::cout << mdp::remote_warning(cfg);
     std::cout << "WARNING: allow_remote is enabled; the listeners are not "
@@ -344,7 +362,7 @@ int main(int argc, char** argv) {
   }
   if (mdp::engine_is_experimental(cfg.mirror.engine)) {
     std::cout << "WARNING: replica_engine=" << cfg.mirror.engine
-              << " is experimental in 0.2.30; only mysql is validated.\n";
+              << " is experimental in 0.2.31; only mysql is validated.\n";
   }
   if (!auth_ready) {
     std::cout << "FIRST RUN: admin/proxy accounts are not initialized yet. "

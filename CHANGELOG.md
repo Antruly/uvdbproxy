@@ -1,5 +1,8 @@
 # 更新日志
 
+## 0.2.31 — 2026-12-17
+
+- 启动时把 libuv 线程池设置为本进程可用 CPU 核心数：调用 `uvcpp::uvcpp_set_threadpool_size(uvcpp::uvcpp_default_threadpool_size())`（在任何 libuv 线程池投递之前），遵循 cpuset/亲和性；避免默认 4 线程被阻塞的 MySQL 建连/查询占满导致上游转发排队。启动输出增加 `uv threadpool: N (cpu cores)`，设置失败时打印 WARNING。
 ## 0.2.30 — 2026-12-17
 
 - 数据比对页按表卡片支持内联进度、持久化状态与逐表操作：
