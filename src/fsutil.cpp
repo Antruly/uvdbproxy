@@ -145,7 +145,7 @@ bool write_file_atomic(const std::string& path, const std::string& content,
     *err = "cannot replace " + path;
     return false;
   }
-  (void)mode;  // Windows ACLs are out of scope for 0.2.28.
+  (void)mode;  // Windows ACLs are out of scope for 0.2.29.
   return true;
 #else
   std::string tmp = path + ".tmp.XXXXXX";

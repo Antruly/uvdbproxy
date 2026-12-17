@@ -8,7 +8,7 @@
 namespace mdp {
 
 // Admin password hashing parameters. 210000 PBKDF2-HMAC-SHA256 iterations is
-// the 0.2.28 floor; stored files keep their own count so a future increase
+// the 0.2.29 floor; stored files keep their own count so a future increase
 // still verifies existing credentials.
 constexpr uint32_t kAdminMinIterations = 210000;
 
@@ -42,7 +42,7 @@ class AuthStore {
 
   // Loads auth.json. An absent file is a normal "not initialized" state
   // (returns true, initialized() false). A malformed file, an unreadable
-  // file, or one with permissions wider than 0600 is an error: 0.2.28 fails
+  // file, or one with permissions wider than 0600 is an error: 0.2.29 fails
   // closed rather than guessing.
   bool load(std::string* err);
 

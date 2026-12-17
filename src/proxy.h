@@ -69,6 +69,7 @@ struct FailureCapture {
   std::string sql;
   std::string started;
   uint64_t connection_id = 0;
+  uint64_t generation = 0;
   BinlogPosition mysql;
   BinlogPosition mirror;
   int captured = 0;
@@ -124,6 +125,7 @@ class ProxyContext {
   // the proxy mode (mirror_enabled=false) is not a failure and must not fill the
   // pending backlog with every primary-only statement.
   bool replica_locked() const;
+  bool failure_pending() const { return failure_pending_.load(); }
   bool mirror_enabled() const { return mirror_enabled_.load(); }
   // Dashboard controls: pause/resume only the 从库 side. MySQL traffic is
   // never interrupted.
@@ -160,6 +162,10 @@ class ProxyContext {
   std::string server_version_ = "8.0.46-dualproxy-0.1";
   Stats stats_;
   std::atomic<bool> failure_pending_{false};
+  // Incremented whenever a failure starts or is cleared. Binlog capture
+  // callbacks from an older failure must not finalize (re-latch) a state that
+  // the operator already cleared with "清除错误状态并继续".
+  std::atomic<uint64_t> failure_generation_{0};
   std::atomic<bool> mirror_enabled_{false};
   std::atomic<bool> stop_on_mismatch_{false};
   std::atomic<bool> shutting_down_{false};

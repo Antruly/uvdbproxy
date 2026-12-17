@@ -511,6 +511,7 @@ bool ProxyContext::resume_mirror(std::string* err) {
     if (!state_->clear(err)) return false;
   }
   failure_pending_.store(false);
+  failure_generation_.fetch_add(1);
   mirror_enabled_.store(true);
   return true;
 }
@@ -537,6 +538,7 @@ void ProxyContext::begin_failure(const std::string& reason,
   bool expected = false;
   if (!failure_pending_.compare_exchange_strong(expected, true)) return;
   std::shared_ptr<FailureCapture> cap(new FailureCapture());
+  cap->generation = failure_generation_.fetch_add(1) + 1;
   cap->reason = reason;
   cap->connection_id = connection_id;
   cap->sql = sql;
@@ -590,7 +592,12 @@ void ProxyContext::on_binlog_captured(ProxyContext* owner, FailureCapture* cap,
     ready = cap->captured >= 2;
   }
   if (!ready) return;
-  finalize_failure(cap);
+  // A capture that belongs to a failure already cleared by the operator must
+  // not write FAILED back into the state file / re-lock the replica branch.
+  if (failure_pending_.load() &&
+      cap->generation == failure_generation_.load()) {
+    finalize_failure(cap);
+  }
   {
     std::lock_guard<std::mutex> lock(pending_mu_);
     for (auto it = pending_captures_.begin(); it != pending_captures_.end();
@@ -907,7 +914,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.28 only speaks mysql_native_password. A client that asks for another
+  // 0.2.29 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1016,7 +1023,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.28; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.29; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1128,7 +1135,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.28");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.29");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1141,7 +1148,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.28");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.29");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1152,7 +1159,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.28 "
+                "this command is not supported by uvdbproxy 0.2.29 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {

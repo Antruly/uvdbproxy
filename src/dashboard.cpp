@@ -757,7 +757,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.28 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.29 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -905,7 +905,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.28 console and any existing
+  // `mirror` is kept as an alias so the 0.2.29 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -929,7 +929,12 @@ std::string Dashboard::build_status_json() {
   os << "]}";
   os << ",\"mirror_enabled\":" << bool_json(ctx_->mirror_enabled());
   os << ",\"stop_on_mismatch\":" << bool_json(ctx_->stop_on_mismatch());
-  os << ",\"failed\":" << bool_json(state != nullptr && state->failed());
+  // `failed` drives the console lock banner; include failure_pending_ so a
+  // latch whose binlog positions are still being captured is already shown as
+  // locked (instead of looking unlocked while new SQL is being queued).
+  os << ",\"failed\":" << bool_json(ctx_->replica_locked());
+  os << ",\"failure_pending\":" << bool_json(ctx_->failure_pending());
+  os << ",\"replica_locked\":" << bool_json(ctx_->replica_locked());
   os << ",\"reason\":" << nullable(state ? state->reason() : "");
   os << ",\"stopped_at\":" << nullable(state ? state->stopped_at() : "");
   os << ",\"last_sql\":" << nullable(state ? state->last_sql() : "");
@@ -1238,7 +1243,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.28 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.29 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1269,7 +1274,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.28 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.29 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
