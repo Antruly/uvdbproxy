@@ -553,9 +553,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.27. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.28. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.27 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.28 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -632,7 +632,7 @@ bool load_config(Config* out, std::string* err, const char* config_path,
   c.write_timeout_ms = static_cast<int>(v);
 
   if (!parse_bool("PROXY_STOP_ON_READ_MISMATCH",
-                  env_or_sourced("PROXY_STOP_ON_READ_MISMATCH", "1")
+                  env_or_sourced("PROXY_STOP_ON_READ_MISMATCH", "0")
                       .value.c_str(),
                   &c.stop_on_read_mismatch, err)) {
     return finish(false);
@@ -731,11 +731,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.27";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.28";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.27; only mysql is accepted";
+           " is not supported in 0.2.28; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {

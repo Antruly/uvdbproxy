@@ -907,7 +907,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.27 only speaks mysql_native_password. A client that asks for another
+  // 0.2.28 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1016,7 +1016,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.27; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.28; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1128,7 +1128,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.27");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.28");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1141,7 +1141,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.27");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.28");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1152,7 +1152,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.27 "
+                "this command is not supported by uvdbproxy 0.2.28 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -2112,7 +2112,28 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
                                               const std::string& note) {
   arm_timer(2, 0);  // disarm write only
   const uint64_t elapsed = write_job_->elapsed_ms;
+  // 非写入数据类 SQL（典型是 SET 会话设置）即使从库执行失败/超时/不一致，
+  // 也不影响库内数据一致性：忽略失败继续主流程，不能锁死从库代理。
+  auto ignored_non_data_write = [&](const std::string& reason) -> bool {
+    const ClassifiedStatement write_cls = classify_sql(write_job_->sql);
+    if (write_job_->batch ||
+        (write_cls.first_keyword != "SET" &&
+         write_cls.kind == StatementKind::kWrite)) {
+      return false;
+    }
+    emit_job_record(write_job_, "success", elapsed, reason);
+    emit_sql_record(write_job_->sql, "success", write_primary_ms_, elapsed,
+                    write_primary_.affected_rows, reason, std::string(), true);
+    ctx_->stats().primary_only++;
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return true;
+  };
   if (!note.empty() && note != "cancelled") {
+    if (ignored_non_data_write("非写入数据操作 SQL 在从库执行失败，不影响数据，已忽略: " +
+                               note)) {
+      return;
+    }
     QueryResult failed = result;
     if (failed.ok) {
       failed.set_error(0, "HY000", note);
@@ -2139,8 +2160,14 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     return;
   }
   if (!result.ok) {
+    const std::string err_note = note.empty() ? "error" : note;
+    if (ignored_non_data_write(
+            "非写入数据操作 SQL 从库执行失败，不影响数据，已忽略: " +
+            query_error_text(result, err_note))) {
+      return;
+    }
     emit_job_record(write_job_, "error", elapsed,
-                    query_error_text(result, note.empty() ? "error" : note));
+                    query_error_text(result, err_note));
     report_write_failure(result, elapsed, note.empty() ? "error" : note,
                          std::string());
     if (write_job_->batch) {
@@ -2188,6 +2215,10 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   if (why == "affected_rows") {
     detail += " (mysql=" + std::to_string(write_primary_.affected_rows) +
               ", wodenbase=" + std::to_string(result.affected_rows) + ")";
+  }
+  if (ignored_non_data_write(
+          "非写入数据操作 SQL 在从库结果不一致，不影响数据，已忽略: " + detail)) {
+    return;
   }
   emit_job_record(write_job_, "inconsistent", elapsed, detail);
   report_write_failure(result, elapsed, "affected_rows_mismatch", detail);

@@ -15,7 +15,7 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Database engine, chosen explicitly. 0.2.27 accepts mysql for the primary
+  // Database engine, chosen explicitly. 0.2.28 accepts mysql for the primary
   // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
   std::string engine = "mysql";
   // Optional session SQL mode applied immediately after connecting. 从库
@@ -56,7 +56,8 @@ struct Config {
   int read_join_ms = 200;         // wait this long for the mirror before answering
   int read_background_ms = 30000; // give up on / report a missing mirror read here
   int write_timeout_ms = 30000;   // mirror write deadline after MySQL succeeded
-  bool stop_on_read_mismatch = true;
+  // 差异时停止：默认关闭；关闭时读差异只记录不锁从库支路，开启后才因读差异锁定。
+  bool stop_on_read_mismatch = false;
   // Persisted main-page 开始代理/关闭代理 state. First install defaults off so
   // the operator explicitly starts mirroring after configuring primary/replica.
   bool proxy_enabled = false;
@@ -123,7 +124,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready);
 bool has_remote_listen(const Config& cfg);
 std::string remote_warning(const Config& cfg);
 
-// True when the replica engine is not fully validated in 0.2.27.
+// True when the replica engine is not fully validated in 0.2.28.
 bool engine_is_experimental(const std::string& engine);
 
 // Applies flat PROXY_* key/value updates to the INI file at `path`, preserving

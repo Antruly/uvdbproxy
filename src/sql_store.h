@@ -111,6 +111,11 @@ class SqlStore {
   // counts and future retry passes.
   bool mark_manual_skip(int64_t id, bool* changed, std::string* err);
   bool is_manual_skip(int64_t id, bool* out, std::string* err);
+  // Auto-skip a statement that carries no data semantics (e.g. unsupported SET
+  // session setting): keep it in history as skipped, mark manual_skip=1 so it
+  // never blocks pending/retry, and store the reason.
+  bool mark_auto_skip(int64_t id, uint64_t replica_ms,
+                      const std::string& reason, std::string* err);
   // 清除错误状态并继续：不修改历史 SQL 记录，只标记“当前时间点”为新的
   // 待执行/判断起点；起点之前的未执行 SQL 全部忽略，之后的新 SQL 才进入
   // 待执行列表、重试与追平判定。返回被忽略的旧待执行条数和标记时间。

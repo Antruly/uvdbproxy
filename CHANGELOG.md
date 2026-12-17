@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.28 — 2026-12-17
+
+- 「差异时停止」默认改为关闭（`PROXY_STOP_ON_READ_MISMATCH` 默认 `0`）：读差异只记录 `inconsistent`，不再默认锁定从库支路；需要读差异即锁定时可在代理控制页打开该开关。
+- 只有**写入数据类 SQL**（INSERT/UPDATE/DELETE/DDL 等）失败才会中断追平并保持锁定；非写入数据操作（所有 SET、USE、SELECT/SHOW 等）失败只把该条自动标记跳过（`status=skipped`+`manual_skip=1`，错误说明原因），继续后续 SQL，绝不锁死从库代理。
+- 重试待执行队列时，所有 `SET` 设置类 SQL **仍按顺序在从库实际执行**；若从库不支持该设置（如 `SET PROFILING`、`SET @@...` 返回 1193 等），自动标记跳过并继续，不中断重试、不锁死从库代理。
+
 ## 0.2.27 — 2026-12-17
 
 - 修复从库重试被 MySQL-only 会话设置卡死：重放 `SET ...` 时若从库返回 1193/1191（如 Connector/J 的 `SET PROFILING = 1` → Unknown system variable 'profiling'），自动将该条记为成功并跳过继续，不再中断整个待执行队列。

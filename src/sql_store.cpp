@@ -1259,6 +1259,37 @@ bool SqlStore::set_pending_cutoff_now(int64_t* ignored,
   return ok;
 }
 
+bool SqlStore::mark_auto_skip(int64_t id, uint64_t replica_ms,
+                              const std::string& reason,
+                              std::string* err) {
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  const char* sql =
+      "UPDATE sql_records SET status='skipped', manual_skip=1, "
+      "replica_ms=?, error=? WHERE id=?";
+  bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_int64(st, 1, static_cast<sqlite3_int64>(replica_ms));
+    bind_text(st, 2, reason);
+    sqlite3_bind_int64(st, 3, id);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (!ok && err != nullptr) *err = sqlite3_errmsg(db);
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
 bool SqlStore::pending_cutoff(std::string* cutoff_ts, std::string* err) {
   if (cutoff_ts != nullptr) cutoff_ts->clear();
   sqlite3* db = nullptr;

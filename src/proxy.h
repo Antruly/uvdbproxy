@@ -161,7 +161,7 @@ class ProxyContext {
   Stats stats_;
   std::atomic<bool> failure_pending_{false};
   std::atomic<bool> mirror_enabled_{false};
-  std::atomic<bool> stop_on_mismatch_{true};
+  std::atomic<bool> stop_on_mismatch_{false};
   std::atomic<bool> shutting_down_{false};
   std::mutex pending_mu_;
   std::vector<std::shared_ptr<FailureCapture>> pending_captures_;
