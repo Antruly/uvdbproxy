@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.25 Windows x64 quick start
+# uvdbproxy 0.2.26 Windows x64 quick start
 
 1. Extract the zip into a writable folder, e.g. `D:\uvdbproxy`.
 2. Double-click `run.bat`, or from cmd:
@@ -26,8 +26,8 @@ Notes for this build:
   its auth plugins, and the MinGW runtime DLLs. Keep them next to `uvdbproxy.exe`.
 - Default listeners are loopback-only. Do not use `--allow-remote` on an
   untrusted network without a firewall/TLS.
-- 0.2.25 does not apply Windows NTFS ACL hardening to `data_dir` or credential
+- 0.2.26 does not apply Windows NTFS ACL hardening to `data_dir` or credential
   files (POSIX 0600 checks are skipped on Windows); restrict folder access
   yourself.
 - `replica_engine=mariadb` / `wodenbase` are experimental; only `mysql` is
-  fully validated in 0.2.25.
+  fully validated in 0.2.26.

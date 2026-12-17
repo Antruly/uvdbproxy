@@ -97,8 +97,11 @@ class Dashboard {
                      uvcpp::uvcpp_http_response& resp);
   void route_pause(uvcpp::uvcpp_http_request& req,
                    uvcpp::uvcpp_http_response& resp);
+  void route_mirror_resume(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp);
   void route_resume(uvcpp::uvcpp_http_request& req,
                     uvcpp::uvcpp_http_response& resp);
+  int64_t ignore_pending_for_resume(std::string* cutoff_ts, std::string* err);
   void route_mismatch_continue(uvcpp::uvcpp_http_request& req,
                                uvcpp::uvcpp_http_response& resp);
   void route_mismatch_stop(uvcpp::uvcpp_http_request& req,
@@ -125,6 +128,8 @@ class Dashboard {
                                   uvcpp::uvcpp_http_response& resp);
   void route_replica_pending(uvcpp::uvcpp_http_request& req,
                              uvcpp::uvcpp_http_response& resp);
+  void route_replica_skip(uvcpp::uvcpp_http_request& req,
+                          uvcpp::uvcpp_http_response& resp);
   void route_replica_resync(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
   void route_replica_diffsync(uvcpp::uvcpp_http_request& req,

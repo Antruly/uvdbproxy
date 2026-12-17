@@ -553,9 +553,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.25. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.26. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.25 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.26 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -637,6 +637,11 @@ bool load_config(Config* out, std::string* err, const char* config_path,
                   &c.stop_on_read_mismatch, err)) {
     return finish(false);
   }
+  if (!parse_bool("PROXY_ENABLED",
+                  env_or_sourced("PROXY_ENABLED", "0").value.c_str(),
+                  &c.proxy_enabled, err)) {
+    return finish(false);
+  }
   if (!parse_bool("PROXY_RESET_FAILURE",
                   env_or_sourced("PROXY_RESET_FAILURE", "0").value.c_str(),
                   &c.reset_failure, err)) {
@@ -670,6 +675,7 @@ std::string describe_config(const Config& cfg) {
   if (!cfg.config_file.empty()) os << "config=" << cfg.config_file << "\n";
   os << "data_dir=" << cfg.data_dir << "\n";
   os << "mode=" << cfg.mode << "\n";
+  os << "proxy_enabled=" << (cfg.proxy_enabled ? "1" : "0") << "\n";
   os << "listen=" << cfg.listen_host << ":" << cfg.listen_port << "\n";
   os << "target_db=" << cfg.target_db << "\n";
   if (!cfg.sql_mode.empty()) os << "sql_mode=" << cfg.sql_mode << "\n";
@@ -725,11 +731,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.25";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.26";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.25; only mysql is accepted";
+           " is not supported in 0.2.26; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.25.
+"""Integration tests for uvdbproxy 0.2.26.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -82,6 +82,10 @@ class Proxy:
             if k.startswith("PROXY_") or k.startswith("UVDBPROXY_"):
                 del env[k]
         if self.env:
+            # Legacy integration scenarios exercise mirroring; keep them
+            # enabled explicitly. Passing PROXY_ENABLED=0 in self.env still
+            # overrides this default.
+            env["PROXY_ENABLED"] = "1"
             env.update(self.env)
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -696,7 +700,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.25" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.26" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.

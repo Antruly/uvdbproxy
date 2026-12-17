@@ -760,8 +760,8 @@
               <span class="tag neutral" id="controlTag">-</span>
             </div>
             <div class="control-actions">
-              <button class="btn primary" id="pauseProxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 5v14M16 5v14"/></svg>暂停对比</button>
-              <button class="btn" id="resumeMirror"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>启动/继续</button>
+              <button class="btn primary" id="pauseProxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 5v14M16 5v14"/></svg>关闭代理</button>
+              <button class="btn" id="resumeMirror"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>开始代理</button>
               <button class="btn good" id="resumeProxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>清错误状态</button>
               <button class="btn" id="mismatchToggle">差异不停止</button>
               <button class="btn" id="testMirrorBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>测试从库连接</button>
@@ -778,7 +778,7 @@
             <div class="card-head"><div><h2>同步策略</h2><p>实时状态 · 点击开关执行对应操作</p></div></div>
             <div class="settings-list">
               <div class="setting-row">
-                <div class="s-label">从库对比<span>关闭后所有 SQL 只走 MySQL</span></div>
+                <div class="s-label">代理模式<span>开启后才会同步/代理到测试从库；关闭仅主库直连，不影响主库</span></div>
                 <button class="switch" id="mirrorSwitch" aria-checked="false" role="switch" aria-label="从库对比"></button>
               </div>
               <div class="setting-row">
@@ -868,6 +868,7 @@
             <option value="row_order">排序差异</option>
             <option value="error">错误</option>
             <option value="skipped">从库未执行</option>
+            <option value="manual_skip">跳过（手动跳过/忽略）</option>
           </select>
           <select class="filter" id="durationFilter" aria-label="执行耗时">
             <option value="">全部耗时</option>
@@ -891,6 +892,7 @@
           <button class="chip" data-filter="slow">≥1s</button>
           <button class="chip" data-filter="multi">多表</button>
           <button class="chip" data-filter="skipped">从库未执行</button>
+          <button class="chip" data-filter="manual_skip">跳过</button>
         </div>
 
         <div class="card table-card">
@@ -1049,8 +1051,8 @@
             <div id="retryCurrent" class="muted" style="display:none;margin-bottom:10px;font-size:12px"></div>
             <div class="table-wrap" style="max-height:320px;overflow:auto">
               <table class="stat-table">
-                <thead><tr><th>#</th><th>时间</th><th>连接</th><th>类型</th><th>库</th><th>SQL</th><th>状态</th></tr></thead>
-                <tbody id="pendingBody"><tr><td colspan="7" class="empty-inline">正在加载…</td></tr></tbody>
+                <thead><tr><th>#</th><th>时间</th><th>连接</th><th>类型</th><th>库</th><th>SQL</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody id="pendingBody"><tr><td colspan="8" class="empty-inline">正在加载…</td></tr></tbody>
               </table>
             </div>
             <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
@@ -1096,14 +1098,14 @@
 
         <article class="card" style="margin-bottom:14px">
           <div class="card-head">
-            <div><h2>配置编辑</h2><p>按「代理设置 / 主库设置 / 从库设置 / 通用设置」四组；主从密码可点击显示/隐藏并修改；主库与从库都支持「测试连接」并下拉选择数据库；保存后写入配置文件，需要重启生效</p></div>
+            <div><h2>配置编辑</h2><p>按「代理设置 / 主库设置 / 从库设置 / 通用设置」四组；主从密码可点击显示/隐藏并修改；主库与从库都支持「测试连接」并下拉选择数据库；保存后实时生效（监听/控制台端口修改需重启）；代理运行中必须先点击「关闭代理」才能修改主库/从库设置</p></div>
             <div class="head-actions">
               <button class="btn" id="cfgReload">重新读取</button>
               <button class="btn primary" id="cfgSave">保存配置</button>
             </div>
           </div>
           <div class="card-pad">
-            <div class="muted" id="cfgHint" style="font-size:11.5px;margin-bottom:14px">每个字段显示当前生效值与配置来源（default / cli / env / file）。</div>
+            <div class="muted" id="cfgHint" style="font-size:11.5px;margin-bottom:14px">每个字段显示当前生效值与配置来源（default / cli / env / file）；保存后实时生效（监听/控制台端口修改需重启）。</div>
             <div class="form-grid" id="cfgForm"><div class="empty-inline">加载中…</div></div>
             <div class="muted" style="font-size:11px;margin-top:16px;color:var(--faint)">只读字段</div>
             <div class="settings-list" id="cfgReadonly" style="padding-left:0;padding-right:0"></div>
@@ -1589,7 +1591,7 @@
   function stateInfo(s) {
     if (!s) return { kind: 'loading', label: '连接中', orb: 'ok', tagCls: 'neutral', tagText: '-', pillCls: '', pillText: '连接中…' };
     if (s.failed) return { kind: 'failed', label: '已锁定', orb: 'stopped', tagCls: 'danger', tagText: 'LATCHED', pillCls: 'danger', pillText: '从库已锁定' };
-    if (s.mirror_enabled === false) return { kind: 'paused', label: '对比已暂停', orb: 'paused', tagCls: 'warn', tagText: 'PAUSED', pillCls: 'warn', pillText: '对比已暂停' };
+    if (s.mirror_enabled === false) return { kind: 'paused', label: '代理已关闭', orb: 'paused', tagCls: 'warn', tagText: 'OFF', pillCls: 'warn', pillText: '代理已关闭' };
     return { kind: 'ok', label: '正常', orb: 'ok', tagCls: 'ok', tagText: 'HEALTHY', pillCls: '', pillText: '代理运行中' };
   }
   function renderPill(cls, text) {
@@ -1620,9 +1622,9 @@
         action = '<button class="btn primary" data-banner-action="resume">清错误状态并继续</button>';
       } else if (info.kind === 'paused') {
         cls = 'banner warn';
-        title = '从库对比已暂停';
-        text = '当前所有 SQL 只走 MySQL 主库；可随时恢复从库对比。';
-        action = '<button class="btn primary" data-banner-action="mirror-resume">启动/继续对比</button>';
+        title = '代理已关闭（仅主库直连模式）';
+        text = '所有 SQL 只走 MySQL 主库，不影响主库直连；配置完成后点击「开始代理」启动到测试从库的代理模式。';
+        action = '<button class="btn primary" data-banner-action="mirror-resume">开始代理</button>';
       } else {
         cls = 'banner ok';
         title = '代理运行正常';
@@ -1642,8 +1644,11 @@
     el.querySelectorAll('[data-banner-action]').forEach(btn => {
       btn.addEventListener('click', () => {
         const a = btn.dataset.bannerAction;
-        if (a === 'resume') doAction('/api/resume', '已清除错误状态');
-        else if (a === 'mirror-resume') doAction('/api/mirror/resume', '从库对比已恢复');
+        if (a === 'resume') {
+          if (!confirmClearAndContinue()) return;
+          doAction('/api/resume', '已清除错误状态并继续');
+        }
+        else if (a === 'mirror-resume') doAction('/api/mirror/resume', '代理已开始并保存状态');
         else if (a === 'control') go('control');
       });
     });
@@ -1700,7 +1705,7 @@
     const orb = $('controlOrb');
     if (orb) orb.className = 'state-orb ' + info.orb;
     const title = $('controlTitle');
-    if (title) title.textContent = info.kind === 'failed' ? '从库支路已锁定' : (info.kind === 'paused' ? '从库对比已暂停' : (info.kind === 'ok' ? '代理运行中' : '正在加载状态…'));
+    if (title) title.textContent = info.kind === 'failed' ? '从库支路已锁定' : (info.kind === 'paused' ? '代理已关闭（仅主库直连）' : (info.kind === 'ok' ? '代理运行中' : '正在加载状态…'));
     const sub = $('controlSub');
     if (sub && s) {
       sub.textContent = 'MySQL 主库作为唯一权威，从库同步比对 · 引擎 ' + (s.replica_engine || '-') +
@@ -1721,8 +1726,8 @@
         $('controlBannerText').textContent = '停止时间 ' + formatTime(s.stopped_at) + (s.last_sql ? ' · ' + shortSql(s.last_sql, 120) : '');
       } else if (info.kind === 'paused') {
         banner.className = 'banner warn';
-        $('controlBannerTitle').textContent = '从库对比已暂停';
-        $('controlBannerText').textContent = '所有 SQL 只走 MySQL 主库；点击“启动/继续”可恢复对比。';
+        $('controlBannerTitle').textContent = '代理已关闭（仅主库直连模式）';
+        $('controlBannerText').textContent = '所有 SQL 只走 MySQL 主库，不影响主库直连；点击“开始代理”启动到测试从库的代理模式。';
       } else {
         banner.className = 'banner ok';
         $('controlBannerTitle').textContent = '代理运行正常';
@@ -1740,9 +1745,9 @@
       $('mirrorSwitch').disabled = actionBusy;
       $('mismatchSwitch').setAttribute('aria-checked', String(s.stop_on_mismatch !== false));
       $('mismatchSwitch').disabled = actionBusy;
-      $('pauseProxy').disabled = actionBusy || info.kind === 'paused' || info.kind === 'failed';
-      $('resumeMirror').disabled = actionBusy || info.kind === 'ok';
-      $('resumeProxy').disabled = actionBusy || info.kind === 'ok';
+      $('pauseProxy').disabled = actionBusy || s.mirror_enabled === false;
+      $('resumeMirror').disabled = actionBusy || (s.mirror_enabled !== false) || s.failed;
+      $('resumeProxy').disabled = actionBusy || !s.failed;
       $('mismatchToggle').disabled = actionBusy;
       $('testMirrorBtn').disabled = actionBusy;
       $('mismatchToggle').textContent = s.stop_on_mismatch === false ? '恢复：差异时停止' : '差异不停止（继续采集）';
@@ -1772,7 +1777,7 @@
       ].join('');
     }
     const badge = $('controlNavBadge');
-    if (badge) badge.textContent = info.kind === 'failed' ? '锁定' : (info.kind === 'paused' ? '暂停' : (info.kind === 'ok' ? '运行' : '-'));
+    if (badge) badge.textContent = info.kind === 'failed' ? '锁定' : (info.kind === 'paused' ? '关闭' : (info.kind === 'ok' ? '运行' : '-'));
   }
   function renderStatusAll() {
     const s = lastStatus;
@@ -1781,12 +1786,13 @@
     const dot = $('sidebarDot');
     dot.className = 'status-dot' + (info.kind === 'failed' || info.kind === 'paused' ? ' ' + (info.kind === 'failed' ? 'danger' : 'warn') : '');
     $('sidebarFootText').textContent = s
-      ? ('MySQL 主库' + (s.failed ? '锁定' : (s.mirror_enabled === false ? '暂停' : '正常')) +
+      ? ('MySQL 主库' + (s.failed ? '锁定' : (s.mirror_enabled === false ? '代理已关闭' : '正常')) +
          ' · 从库 ' + (s.replica_engine || '-') + (info.kind === 'failed' ? ' · ' + reasonCn(s.reason) : ''))
       : '连接中…';
     renderOverviewBanner(s);
     renderSyncHealth(s);
     renderControl(s);
+    applyConfigLockHint();
   }
   let wsClient = null;
   let wsWanted = false;
@@ -1880,6 +1886,9 @@
     el.textContent = text || '';
     el.className = 'action-msg' + (cls ? ' ' + cls : '');
   }
+  function confirmClearAndContinue() {
+    return confirm('清除错误状态并继续：\n将把判断起点更新为当前时间，忽略此前全部未执行 SQL（不修改历史 SQL 记录，也不会补执行），从现在开始实时同步。\n如需补执行旧 SQL，请改用「重试积压并继续」。\n确认继续？');
+  }
   async function doAction(path, okText) {
     if (actionBusy) return;
     actionBusy = true;
@@ -1927,9 +1936,9 @@
     }
   }
   function toggleMirror() {
-    if (actionBusy || !lastStatus) return;
-    if (lastStatus.mirror_enabled === false) doAction('/api/mirror/resume', '从库对比已恢复');
-    else doAction('/api/mirror/pause', '从库对比已暂停');
+    if (actionBusy) return;
+    if (lastStatus && lastStatus.mirror_enabled === false) doAction('/api/mirror/resume', '代理已开始并保存状态');
+    else doAction('/api/mirror/pause', '代理已关闭');
   }
   function toggleMismatch() {
     if (actionBusy || !lastStatus) return;
@@ -2060,6 +2069,8 @@
     if (status === 'error') return 'error';
     if (status === 'inconsistent') return 'diff';
     if (status === 'row_order') return 'order';
+    if (status === 'skipped') return 'skipped';
+    if (status === 'manual_skip') return 'manual_skip';
     if (duration === 'lt1') return 'fast';
     if (duration === '1') return 'slow';
     if (tables === 'multi') return 'multi';
@@ -2080,6 +2091,7 @@
     else if (filter === 'slow') $('durationFilter').value = '1';
     else if (filter === 'multi') $('tableFilter').value = 'multi';
     else if (filter === 'skipped') $('statusFilter').value = 'skipped';
+    else if (filter === 'manual_skip') $('statusFilter').value = 'manual_skip';
     setChipActive(filter || 'all');
     dataOffset = 0;
     loadData();
@@ -2104,8 +2116,8 @@
           '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + '</div></td>' +
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
-          '<td class="num">' + (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : esc(formatMs(r.replica_ms)))) + '</td>' +
-          '<td>' + statusTag(r.status) + '</td>' +
+          '<td class="num">' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : esc(formatMs(r.replica_ms))))) + '</td>' +
+          '<td>' + (r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status)) + '</td>' +
           '<td class="num">' + esc(fmtNum(r.affected_rows)) + '</td>' +
           '</tr>';
       }).join('');
@@ -2145,17 +2157,17 @@
     openDrawer({
       title: 'SQL 详情',
       sub: '#' + r.id + ' · ' + (r.replica_engine || '-'),
-      badge: statusTag(r.status),
+      badge: r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status),
       fields: [
         { label: '时间', value: formatTime(r.ts) },
         { label: '类型', value: r.kind },
-        { label: '状态', html: statusTag(r.status) },
+        { label: '状态', html: r.manual_skip ? '<span class="tag warn">跳过（手动跳过/忽略）</span>' : statusTag(r.status) },
         { label: '连接 ID', value: r.connection_id },
         { label: '数据库', value: r.db || '-' },
         { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
-        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.status === 'skipped' ? '—（从库未执行）' : formatMs(r.replica_ms)) },
-        { label: '从库结果', value: statusCn(r.status) },
+        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : formatMs(r.replica_ms))) },
+        { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : statusCn(r.status) },
         { label: '影响行数', value: r.affected_rows }
       ],
       sql: r.sql || '',
@@ -2334,13 +2346,27 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.25 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.26 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
   ];
   let cfgData = null;
   let cfgBusy = false;
+  function applyConfigLockHint() {
+    const locked = !!(lastStatus && lastStatus.mirror_enabled !== false);
+    document.querySelectorAll('#cfgForm [data-field]').forEach(el => {
+      const n = el.dataset.field || '';
+      if (n.indexOf('primary_') === 0 || n.indexOf('replica_') === 0) el.disabled = locked;
+    });
+    document.querySelectorAll('#cfgForm [data-test-db]').forEach(btn => { btn.disabled = locked; });
+    const hint = $('cfgHint');
+    if (hint) {
+      hint.textContent = locked
+        ? '代理运行中：主库/从库设置已锁定，请先到「代理控制」点击「关闭代理」后再修改保存（关闭代理不影响主库直连）。'
+        : '每个字段显示当前生效值与配置来源；主库/从库/通用设置保存后实时生效，无需重启（监听/控制台地址与端口修改需重启）。';
+    }
+  }
   function setFormMsg(text, cls) {
     const el = $('cfgMsg');
     if (!el) return;
@@ -2410,6 +2436,7 @@
         '</div>');
     });
     $('cfgForm').innerHTML = html.join('') || '<div class="empty-inline">没有可编辑字段</div>';
+    applyConfigLockHint();
     document.querySelectorAll('#cfgForm [data-pw-toggle]').forEach(btn => {
       btn.addEventListener('click', () => {
         const inp = btn.parentElement.querySelector('input');
@@ -2978,13 +3005,14 @@
   let pendingRecords = [];
   let pendingTotal = 0;
   let pendingLoading = false;
+  let pendingCutoff = '';
   function renderPendingRows() {
     const body = $('pendingBody');
     const count = $('pendingCount');
     if (count) count.textContent = pendingTotal + ' 条';
     if (!body) return;
     if (!pendingRecords.length) {
-      body.innerHTML = '<tr><td colspan="7" class="empty-inline">暂无待执行 SQL</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="empty-inline">暂无待执行 SQL</td></tr>';
       return;
     }
     body.innerHTML = pendingRecords.map(r => {
@@ -2999,6 +3027,7 @@
         '<td><div class="sql-cell" title="' + esc(r.sql) + '">' + esc(shortSql(r.sql, 260)) +
           (r.error ? '<div class="row-sub" style="color:var(--danger)">' + esc(shortSql(r.error, 160)) + '</div>' : '') + '</div></td>' +
         '<td>' + status + '</td>' +
+        '<td><button class="btn" data-pending-skip="' + esc(r.id) + '" title="标记该 SQL 为手动跳过，后续重试自动跳过">跳过</button></td>' +
         '</tr>';
     }).join('');
   }
@@ -3011,10 +3040,14 @@
       const d = r.data || {};
       if (!d.ok) { if ($('pendingNote')) $('pendingNote').textContent = d.error || '读取待执行列表失败'; return; }
       pendingTotal = Number(d.total || 0);
+      pendingCutoff = d.cutoff_ts || '';
       const rows = d.records || [];
       pendingRecords = append ? pendingRecords.concat(rows) : rows;
       renderPendingRows();
-      if ($('pendingNote')) $('pendingNote').textContent = pendingRecords.length >= pendingTotal ? ('共 ' + pendingTotal + ' 条，已全部显示') : ('已显示 ' + pendingRecords.length + ' / ' + pendingTotal + ' 条');
+      if ($('pendingNote')) {
+        const mark = pendingCutoff ? ('判断起点 ' + pendingCutoff + '（按此点统计未执行 SQL） · ') : '';
+        $('pendingNote').textContent = mark + (pendingRecords.length >= pendingTotal ? ('共 ' + pendingTotal + ' 条，已全部显示') : ('已显示 ' + pendingRecords.length + ' / ' + pendingTotal + ' 条'));
+      }
       if ($('pendingLoadMore')) $('pendingLoadMore').style.display = pendingRecords.length < pendingTotal ? '' : 'none';
     } catch (e) {
       if (e.message !== 'unauthorized' && $('pendingNote')) $('pendingNote').textContent = '读取待执行列表失败：' + e.message;
@@ -3022,13 +3055,39 @@
       pendingLoading = false;
     }
   }
+  async function skipPendingSql(id, label) {
+    if (!id) return;
+    if (!confirm('确认将待执行 SQL #' + id + ' 标记为手动跳过？\n该 SQL 不会在后续重试中执行，仍会保留在 SQL 记录中。')) return;
+    try {
+      const r = await requestJson('/api/replica/skip', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: Number(id) })
+      });
+      const d = r.data || {};
+      if (!d.ok) {
+        toast('跳过失败：' + (d.error || ('HTTP ' + r.status)));
+        if ($('replicaMsg')) $('replicaMsg').textContent = '跳过失败：' + (d.error || ('HTTP ' + r.status));
+        return;
+      }
+      toast(d.message || ('已标记跳过 #' + id));
+      if ($('replicaMsg')) $('replicaMsg').textContent = d.message || ('已标记跳过 #' + id);
+      loadPendingSql();
+      loadReplicaTables(false);
+    } catch (e) {
+      if (e.message !== 'unauthorized') {
+        toast('跳过失败：' + e.message);
+        if ($('replicaMsg')) $('replicaMsg').textContent = '跳过失败：' + e.message;
+      }
+    }
+  }
   function renderRetryCurrent(st) {
     const box = $('retryCurrent');
     if (!box) return;
     if (st && st.current_sql) {
       box.style.display = '';
-      box.innerHTML = '当前执行 #' + esc(st.current_id) + ' [' + esc(st.current_kind || '') + ']' +
-        '：<code style="word-break:break-all">' + esc(st.current_sql) + '</code>';
+      box.innerHTML = '<span>当前执行 #' + esc(st.current_id) + ' [' + esc(st.current_kind || '') + ']' +
+        '：<code style="word-break:break-all">' + esc(st.current_sql) + '</code></span> ' +
+        '<button class="btn" data-current-skip="' + esc(st.current_id) + '" title="标记当前 SQL 为手动跳过；若本次失败将自动跳过继续">跳过当前 SQL</button>';
     } else if (st && st.running) {
       box.style.display = '';
       box.textContent = '正在准备执行下一条待执行 SQL…';
@@ -3192,9 +3251,12 @@
   document.querySelectorAll('.nav-item').forEach(n => n.addEventListener('click', () => go(n.dataset.page)));
   document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
 
-  $('pauseProxy').addEventListener('click', () => doAction('/api/mirror/pause', '从库对比已暂停'));
-  $('resumeMirror').addEventListener('click', () => doAction('/api/mirror/resume', '从库对比已恢复'));
-  $('resumeProxy').addEventListener('click', () => doAction('/api/resume', '已清除错误状态'));
+  $('pauseProxy').addEventListener('click', () => {
+    if (!confirm('确认关闭代理？\n仅关闭到测试从库的代理模式，所有 SQL 仍走 MySQL 主库，不影响主库直连；关闭后可以修改主库/从库配置。')) return;
+    doAction('/api/mirror/pause', '代理已关闭');
+  });
+  $('resumeMirror').addEventListener('click', () => doAction('/api/mirror/resume', '代理已开始并保存状态'));
+  $('resumeProxy').addEventListener('click', () => { if (!confirmClearAndContinue()) return; doAction('/api/resume', '已清除错误状态并继续'); });
   $('mismatchToggle').addEventListener('click', toggleMismatch);
   $('mirrorSwitch').addEventListener('click', toggleMirror);
   $('mismatchSwitch').addEventListener('click', toggleMismatch);
@@ -3275,6 +3337,14 @@
   $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
   $('replicaRetryBacklog').addEventListener('click', retryBacklog);
   $('replicaRefreshPending').addEventListener('click', () => loadPendingSql());
+  $('pendingBody').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-pending-skip]');
+    if (btn) skipPendingSql(btn.getAttribute('data-pending-skip'));
+  });
+  $('retryCurrent').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-current-skip]');
+    if (btn) skipPendingSql(btn.getAttribute('data-current-skip'));
+  });
   $('pendingLoadMore').addEventListener('click', () => loadPendingSql(true));
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
   $('replicaDiffSync').addEventListener('click', diffSyncAll);

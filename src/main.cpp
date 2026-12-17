@@ -103,7 +103,7 @@ bool parse_port(const std::string& text, int lo, int hi, int* out,
   return true;
 }
 
-// Parses the 0.2.25 argument set. --config is located separately (it feeds
+// Parses the 0.2.26 argument set. --config is located separately (it feeds
 // load_config), but is accepted here so the parser does not reject it.
 bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
                 std::string* err) {
@@ -127,7 +127,7 @@ bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
     std::string value;
     if (arg == "--help" || arg == "-h") {
       std::cout
-          << "uvdbproxy 0.2.25\n"
+          << "uvdbproxy 0.2.26\n"
              "Usage: uvdbproxy [options]\n"
              "  --data-dir PATH      default $XDG_DATA_HOME/uvdbproxy or "
              "~/.local/share/uvdbproxy\n"
@@ -299,6 +299,21 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,
                    "[proxy] SQLite store disabled (%s): %s\n",
                    sql_path.c_str(), store_err.c_str());
+    } else {
+      // First healthy start records the judging marker; it is only moved by
+      // 清除错误状态并继续, never by retries/restarts. If startup is already
+      // locked/failed, keep any existing marker and let retry/clear-error decide.
+      if (!state.failed() && cfg.proxy_enabled) {
+        std::string marker;
+        bool marker_created = false;
+        if (!sql_store.ensure_pending_marker(&marker, &marker_created, &store_err)) {
+          std::fprintf(stderr, "[proxy] pending marker unavailable: %s\n",
+                       store_err.c_str());
+        } else if (marker_created) {
+          std::fprintf(stderr, "[proxy] pending marker initialized %s\n",
+                       marker.c_str());
+        }
+      }
     }
   }
 
@@ -319,7 +334,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::cout << "uvdbproxy 0.2.25\n" << mdp::describe_config(cfg);
+  std::cout << "uvdbproxy 0.2.26\n" << mdp::describe_config(cfg);
   if (mdp::has_remote_listen(cfg)) {
     std::cout << mdp::remote_warning(cfg);
     std::cout << "WARNING: allow_remote is enabled; the listeners are not "
@@ -329,7 +344,7 @@ int main(int argc, char** argv) {
   }
   if (mdp::engine_is_experimental(cfg.mirror.engine)) {
     std::cout << "WARNING: replica_engine=" << cfg.mirror.engine
-              << " is experimental in 0.2.25; only mysql is validated.\n";
+              << " is experimental in 0.2.26; only mysql is validated.\n";
   }
   if (!auth_ready) {
     std::cout << "FIRST RUN: admin/proxy accounts are not initialized yet. "

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 
@@ -536,7 +537,7 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
                                          uvcpp::uvcpp_http_response& resp,
                                          uvcpp::uvcpp_tcp_client*) {
     if (!post_guard(req, resp)) return;
-    route_resume(req, resp);
+    route_mirror_resume(req, resp);
   });
   server_->post("/api/resume", [this, post_guard](
                                   uvcpp::uvcpp_http_request& req,
@@ -616,6 +617,13 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
                                                     uvcpp::uvcpp_tcp_client*) {
     if (!post_guard(req, resp)) return;
     route_replica_retry_backlog(req, resp);
+  });
+  server_->post("/api/replica/skip", [this, post_guard](
+                                                   uvcpp::uvcpp_http_request& req,
+                                                   uvcpp::uvcpp_http_response& resp,
+                                                   uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_replica_skip(req, resp);
   });
   server_->get("/api/replica/retry/status", [this](
                                                 uvcpp::uvcpp_http_request& req,
@@ -749,7 +757,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.25 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.26 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -897,7 +905,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.25 console and any existing
+  // `mirror` is kept as an alias so the 0.2.26 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1109,6 +1117,58 @@ bool numeric_in_range(const std::string& field, long v, std::string* err) {
   return true;
 }
 
+bool is_primary_replica_field(const std::string& field) {
+  return field.rfind("primary_", 0) == 0 || field.rfind("replica_", 0) == 0;
+}
+
+void apply_config_field_values(Config* candidate, const Config& old_cfg,
+                               const std::map<std::string, std::string>& vals) {
+  for (const auto& kv : vals) {
+    const std::string& f = kv.first;
+    const std::string& v = kv.second;
+    if (f == "mode") candidate->mode = v;
+    else if (f == "listen_host") candidate->listen_host = v;
+    else if (f == "listen_port") candidate->listen_port = std::atoi(v.c_str());
+    else if (f == "web_host") candidate->web_host = v;
+    else if (f == "web_port") candidate->web_port = std::atoi(v.c_str());
+    else if (f == "read_join_ms") candidate->read_join_ms = std::atoi(v.c_str());
+    else if (f == "write_timeout_ms") candidate->write_timeout_ms = std::atoi(v.c_str());
+    else if (f == "stop_on_read_mismatch") candidate->stop_on_read_mismatch = (v == "1");
+    else if (f == "proxy_sql_mode") candidate->sql_mode = v;
+    else if (f == "primary_engine") candidate->primary.engine = v;
+    else if (f == "primary_alias") candidate->primary.alias = v;
+    else if (f == "primary_host") candidate->primary.host = v;
+    else if (f == "primary_port") candidate->primary.port = std::atoi(v.c_str());
+    else if (f == "primary_user") candidate->primary.user = v;
+    else if (f == "primary_password") candidate->primary.password = v;
+    else if (f == "primary_db") candidate->primary.db = v;
+    else if (f == "primary_tls") candidate->primary.tls_mode = v;
+    else if (f == "primary_tls_ca") candidate->primary.tls_ca = v;
+    else if (f == "primary_sql_mode") candidate->primary.session_sql_mode = v;
+    else if (f == "replica_engine") candidate->mirror.engine = v;
+    else if (f == "replica_alias") candidate->mirror.alias = v;
+    else if (f == "replica_host") candidate->mirror.host = v;
+    else if (f == "replica_port") candidate->mirror.port = std::atoi(v.c_str());
+    else if (f == "replica_user") candidate->mirror.user = v;
+    else if (f == "replica_password") candidate->mirror.password = v;
+    else if (f == "replica_db") candidate->mirror.db = v;
+    else if (f == "replica_tls") candidate->mirror.tls_mode = v;
+    else if (f == "replica_tls_ca") candidate->mirror.tls_ca = v;
+    else if (f == "replica_sql_mode") candidate->mirror.session_sql_mode = v;
+  }
+  // target_db follows a primary/mirror db edit when it previously pointed at
+  // the old primary or mirror database (or was empty).
+  const bool uses_primary = candidate->target_db.empty() ||
+                            candidate->target_db == old_cfg.primary.db;
+  const bool uses_mirror = candidate->target_db.empty() ||
+                           candidate->target_db == old_cfg.mirror.db;
+  if (vals.count("primary_db") && uses_primary && !candidate->primary.db.empty()) {
+    candidate->target_db = candidate->primary.db;
+  } else if (vals.count("replica_db") && uses_mirror && !candidate->mirror.db.empty()) {
+    candidate->target_db = candidate->mirror.db;
+  }
+}
+
 }  // namespace
 
 void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
@@ -1125,6 +1185,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
 
   ConfigPatch patch;
   std::map<std::string, std::string> field_values;  // for the non-loopback test
+  bool touches_primary_or_replica = false;
   for (const auto& member : fields->members) {
     std::string key;
     std::string err;
@@ -1133,6 +1194,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
                 "");
       return;
     }
+    if (is_primary_replica_field(member.first)) touches_primary_or_replica = true;
     std::string value;
     if (member.second.is_string()) {
       value = member.second.text;
@@ -1176,7 +1238,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.25 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.26 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1207,7 +1269,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.25 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.26 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1233,41 +1295,52 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     return;
   }
 
-  // Non-loopback listen requires the explicit opt-in that startup checks.
-  const std::string new_listen = patch.has("PROXY_LISTEN_HOST")
-                                     ? patch.flat["PROXY_LISTEN_HOST"]
-                                     : ctx_->cfg().listen_host;
-  const std::string new_web = patch.has("PROXY_WEB_HOST")
-                                  ? patch.flat["PROXY_WEB_HOST"]
-                                  : ctx_->cfg().web_host;
-  const int new_web_port = patch.has("PROXY_WEB_PORT")
-                               ? std::atoi(patch.flat["PROXY_WEB_PORT"].c_str())
-                               : ctx_->cfg().web_port;
-  const bool remote = !is_loopback_host(new_listen) ||
-                      (new_web_port > 0 && !is_loopback_host(new_web));
-  if (remote && !ctx_->cfg().allow_remote) {
+  // 代理运行期间禁止修改/保存主库和从库设置；必须先关闭代理模式。
+  if (touches_primary_or_replica && ctx_->mirror_enabled()) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"代理运行中，无法修改主库/从库设置；请先点击「关闭代理」（仅关闭到测试从库的代理模式，不影响主库直连），再保存配置\"}",
+              "");
+    return;
+  }
+
+  // Build the resulting live config and validate it before touching the file:
+  // non-loopback listener opt-in, topology, no port collisions.
+  Config old_cfg = ctx_->cfg();
+  Config candidate = old_cfg;
+  apply_config_field_values(&candidate, old_cfg, field_values);
+  candidate.proxy_enabled = ctx_->mirror_enabled();
+  // Keep runtime-only mismatch toggle if this request did not set it.
+  if (!field_values.count("stop_on_read_mismatch")) {
+    candidate.stop_on_read_mismatch = ctx_->stop_on_mismatch();
+  }
+  candidate.config_file = old_cfg.config_file;
+  const bool remote = !is_loopback_host(candidate.listen_host) ||
+                      (candidate.web_port > 0 &&
+                       !is_loopback_host(candidate.web_host));
+  if (remote && !candidate.allow_remote) {
     send_json(resp, 400,
               "{\"ok\":false,\"error\":\"非回环监听需要先显式开启 allow_remote"
               "（启动时 --allow-remote 或 UVDBPROXY_ALLOW_REMOTE=1）\"}",
               "");
     return;
   }
-
-  // Validate the resulting topology before touching the file: no primary ==
-  // replica endpoint, no upstream pointing back at this service, and no
-  // listen/web port collision.
-  Config candidate = ctx_->cfg();
-  if (patch.has("PROXY_LISTEN_HOST")) candidate.listen_host = patch.flat["PROXY_LISTEN_HOST"];
-  if (patch.has("PROXY_LISTEN_PORT")) candidate.listen_port = std::atoi(patch.flat["PROXY_LISTEN_PORT"].c_str());
-  if (patch.has("PROXY_WEB_HOST")) candidate.web_host = patch.flat["PROXY_WEB_HOST"];
-  if (patch.has("PROXY_WEB_PORT")) candidate.web_port = std::atoi(patch.flat["PROXY_WEB_PORT"].c_str());
-  if (patch.has("PROXY_PRIMARY_HOST")) candidate.primary.host = patch.flat["PROXY_PRIMARY_HOST"];
-  if (patch.has("PROXY_PRIMARY_PORT")) candidate.primary.port = std::atoi(patch.flat["PROXY_PRIMARY_PORT"].c_str());
-  if (patch.has("PROXY_MIRROR_HOST")) candidate.mirror.host = patch.flat["PROXY_MIRROR_HOST"];
-  if (patch.has("PROXY_MIRROR_PORT")) candidate.mirror.port = std::atoi(patch.flat["PROXY_MIRROR_PORT"].c_str());
   {
     std::string topology_err;
     if (!validate_topology(candidate, &topology_err)) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":" + json_quote(topology_err) + "}",
+                "");
+      return;
+    }
+    // Listener host/port changes take effect only after a process restart.
+    // Validate the still-bound current listener view too, so an upstream
+    // cannot point at the port this process is actually listening on now.
+    Config bound_view = candidate;
+    bound_view.listen_host = old_cfg.listen_host;
+    bound_view.listen_port = old_cfg.listen_port;
+    bound_view.web_host = old_cfg.web_host;
+    bound_view.web_port = old_cfg.web_port;
+    if (!validate_topology(bound_view, &topology_err)) {
       send_json(resp, 400,
                 "{\"ok\":false,\"error\":" + json_quote(topology_err) + "}",
                 "");
@@ -1278,12 +1351,12 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
   // The file the editor writes is the one actually loaded at startup. When
   // none was given (env/defaults only), create proxy.ini under the data
   // directory so the next restart picks it up via --config.
-  std::string path = ctx_->cfg().config_file;
+  std::string path = old_cfg.config_file;
   const char* env_CONFIG = std::getenv("PROXY_CONFIG");
   if (path.empty() && env_CONFIG != nullptr && env_CONFIG[0] != '\0') {
     path = env_CONFIG;
   }
-  if (path.empty()) path = ctx_->cfg().data_dir + "/proxy.ini";
+  if (path.empty()) path = old_cfg.data_dir + "/proxy.ini";
   if (path.empty()) {
     send_json(resp, 500, "{\"ok\":false,\"error\":\"无法确定配置文件路径\"}", "");
     return;
@@ -1294,11 +1367,59 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
     return;
   }
-  send_json(resp, 200,
-            "{\"ok\":true,\"restart_required\":true,\"config_file\":" +
-                json_quote(path) +
-                ",\"message\":\"配置已写入，重启生效\"}",
-            "");
+
+  // Apply live on the proxy loop thread: no process restart needed. Listener
+  // host/port changes still require a process restart because the sockets are
+  // already bound, but primary/replica/general settings take effect now.
+  std::string apply_err;
+  bool applied = false;
+  // Listener addresses/ports are already bound; keep them at the active
+  // runtime values while applying all other fields live. A later process
+  // restart reads the newly saved listener values from proxy.ini.
+  Config live_candidate = candidate;
+  live_candidate.listen_host = old_cfg.listen_host;
+  live_candidate.listen_port = old_cfg.listen_port;
+  live_candidate.web_host = old_cfg.web_host;
+  live_candidate.web_port = old_cfg.web_port;
+  if (ctx_->loop() == nullptr) {
+    ctx_->apply_config(live_candidate);
+    applied = true;
+  } else {
+    auto prom = std::make_shared<std::promise<void>>();
+    std::future<void> fut = prom->get_future();
+    ProxyContext* ctx = ctx_;
+    ctx_->post_to_loop([ctx, live_candidate, prom]() {
+      ctx->apply_config(live_candidate);
+      prom->set_value();
+    });
+    if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+      fut.get();
+      applied = true;
+    } else {
+      apply_err = "应用配置超时";
+    }
+  }
+  if (!applied) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"配置已写入，但实时生效失败：") +
+                  json_quote(apply_err) + "\"}",
+              "");
+    return;
+  }
+  const bool listener_changed =
+      candidate.listen_host != old_cfg.listen_host ||
+      candidate.listen_port != old_cfg.listen_port ||
+      candidate.web_host != old_cfg.web_host ||
+      candidate.web_port != old_cfg.web_port;
+  std::ostringstream os;
+  os << "{\"ok\":true,\"restart_required\":"
+     << (listener_changed ? "true" : "false")
+     << ",\"applied_live\":true,\"config_file\":" << json_quote(path)
+     << ",\"message\":\"" << (listener_changed
+            ? "配置已写入并实时生效（监听/控制台地址或端口修改需重启 uvdbproxy 后生效）"
+            : "配置已写入并实时生效，无需重启")
+     << "\"}";
+  send_json(resp, 200, os.str(), "");
 }
 
 void Dashboard::route_users_list(uvcpp::uvcpp_http_request&,
@@ -1497,25 +1618,150 @@ void Dashboard::route_failure(uvcpp::uvcpp_http_request&,
   send_json(resp, 200, os.str(), "");
 }
 
+namespace {
+bool persist_proxy_enabled(ProxyContext* ctx, bool enabled, std::string* err);
+}  // namespace
+
 void Dashboard::route_pause(uvcpp::uvcpp_http_request&,
                             uvcpp::uvcpp_http_response& resp) {
+  std::string err;
+  if (!persist_proxy_enabled(ctx_, false, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"保存关闭代理状态失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
   ctx_->set_mirror_enabled(false);
   send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"从库 对比已暂停；所有 SQL 只走 "
-            "MySQL\"}",
+            "{\"ok\":true,\"message\":\"代理已关闭：仅主库直连模式（所有 SQL 只走 MySQL 主库，不影响主库直连）；可修改主库/从库配置，下次启动保持关闭状态\"}",
             "");
+}
+
+void Dashboard::route_mirror_resume(uvcpp::uvcpp_http_request&,
+                                    uvcpp::uvcpp_http_response& resp) {
+  if (backlog_retry_running_.load()) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"积压重试正在运行，请等待其完成后再启动/继续对比\"}",
+              "");
+    return;
+  }
+  const FailureState* st = ctx_->state();
+  const bool locked =
+      (st != nullptr && st->failed()) ||
+      (ctx_->mirror_enabled() && ctx_->wodenbase_failed());
+  if (locked) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"从库支路已锁定：如需忽略此前未执行 SQL 请使用「清除错误状态并继续」，如需补执行请使用「重试积压并继续」\"}",
+              "");
+    return;
+  }
+  if (!ctx_->mirror_enabled()) ctx_->set_mirror_enabled(true);
+  std::string marker;
+  bool created = false;
+  std::string err;
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store != nullptr && store->is_open()) {
+    if (!store->ensure_pending_marker(&marker, &created, &err)) {
+      send_json(resp, 500,
+                std::string("{\"ok\":false,\"error\":\"记录判断起点失败：") +
+                    json_quote(err) + "\"}",
+                "");
+      return;
+    }
+  }
+  if (!persist_proxy_enabled(ctx_, true, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"保存开启代理状态失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(backlog_mu_);
+    if (created) {
+      backlog_message_ = "已开始代理并记录判断起点 " + marker;
+    } else if (!marker.empty()) {
+      backlog_message_ = "代理已开启，判断起点保持 " + marker;
+    }
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"created\":" << (created ? "true" : "false")
+     << ",\"marker_ts\":" << json_quote(marker)
+     << ",\"message\":\"" << (created ? "已开始代理并记录判断起点 " : "代理已开启，判断起点保持 ")
+     << marker << "；状态已保存，重启后保持开启\"}";
+  send_json(resp, 200, os.str(), "");
+}
+
+int64_t Dashboard::ignore_pending_for_resume(std::string* cutoff_ts,
+                                             std::string* err) {
+  if (err != nullptr) err->clear();
+  if (cutoff_ts != nullptr) cutoff_ts->clear();
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  int64_t ignored = 0;
+  if (store != nullptr && store->is_open()) {
+    if (!store->set_pending_cutoff_now(&ignored, cutoff_ts, err)) return -1;
+  }
+  {
+    std::lock_guard<std::mutex> lock(backlog_mu_);
+    backlog_replayed_ = 0;
+    backlog_reads_skipped_ = 0;
+    backlog_failed_ = 0;
+    backlog_current_id_ = 0;
+    backlog_current_sql_.clear();
+    backlog_current_kind_.clear();
+    backlog_current_db_.clear();
+    backlog_current_conn_ = 0;
+    backlog_total_ = 0;
+    backlog_remaining_ = 0;
+    backlog_message_ =
+        "已清除错误状态并继续：判断起点更新为 " +
+        (cutoff_ts != nullptr ? *cutoff_ts : std::string()) +
+        "，忽略此前 " + std::to_string(ignored) +
+        " 条未执行 SQL，历史 SQL 记录保持不变";
+  }
+  return ignored;
 }
 
 void Dashboard::route_resume(uvcpp::uvcpp_http_request&,
                              uvcpp::uvcpp_http_response& resp) {
+  if (backlog_retry_running_.load()) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"积压重试正在运行；如要放弃待执行 SQL，请等待重试停止后再点击「清除错误状态并继续」\"}",
+              "");
+    return;
+  }
   std::string err;
+  if (!persist_proxy_enabled(ctx_, true, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"保存开启代理状态失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
+  std::string cutoff_ts;
+  // 清除错误状态并继续：不修改历史 SQL 记录，只把当前时间点标记为新的
+  // 待执行/判断起点；起点之前的未执行 SQL 全部忽略，补执行仍由
+  // 「重试积压并继续」完成，两者不混用。
+  const int64_t ignored = ignore_pending_for_resume(&cutoff_ts, &err);
+  if (ignored < 0) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"标记忽略起点失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
   if (!ctx_->resume_mirror(&err)) {
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
     return;
   }
-  send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"已清空错误状态，从库 对比已启动\"}",
-            "");
+  std::ostringstream os;
+  os << "{\"ok\":true,\"ignored\":" << ignored
+     << ",\"cutoff_ts\":" << json_quote(cutoff_ts)
+     << ",\"message\":\"已清除错误状态并继续：判断起点更新为 " << cutoff_ts
+     << "，忽略此前 " << ignored
+     << " 条未执行 SQL，历史 SQL 记录保持不变（不会补执行；如需补执行请使用「重试积压并继续」）\"}";
+  send_json(resp, 200, os.str(), "");
 }
 
 namespace {
@@ -1530,11 +1776,45 @@ bool persist_stop_on_mismatch(ProxyContext* ctx, bool stop, std::string* err) {
   patch["PROXY_STOP_ON_READ_MISMATCH"] = stop ? "1" : "0";
   return update_config_file(path, patch, err);
 }
+
+bool persist_proxy_enabled(ProxyContext* ctx, bool enabled, std::string* err) {
+  std::string path = ctx->cfg().config_file;
+  const char* env_config = std::getenv("PROXY_CONFIG");
+  if (path.empty() && env_config != nullptr && env_config[0] != '\0') {
+    path = env_config;
+  }
+  if (path.empty()) path = ctx->cfg().data_dir + "/proxy.ini";
+  std::map<std::string, std::string> patch;
+  patch["PROXY_ENABLED"] = enabled ? "1" : "0";
+  return update_config_file(path, patch, err);
+}
 }  // namespace
 
 void Dashboard::route_mismatch_continue(uvcpp::uvcpp_http_request&,
                                         uvcpp::uvcpp_http_response& resp) {
+  if (backlog_retry_running_.load()) {
+    send_json(resp, 409,
+              "{\"ok\":false,\"error\":\"积压重试正在运行，请等待其完成或停止后再切换为差异继续\"}",
+              "");
+    return;
+  }
   std::string err;
+  if (!persist_proxy_enabled(ctx_, true, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"保存开启代理状态失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
+  std::string cutoff_ts;
+  const int64_t ignored = ignore_pending_for_resume(&cutoff_ts, &err);
+  if (ignored < 0) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":\"标记忽略起点失败：") +
+                  json_quote(err) + "\"}",
+              "");
+    return;
+  }
   if (!ctx_->resume_mirror(&err)) {
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
     return;
@@ -1665,6 +1945,9 @@ void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
   }
   int64_t total = 0;
   if (!store->count_skipped(&total, &err)) total = static_cast<int64_t>(rows.size());
+  std::string cutoff_ts;
+  std::string cerr;
+  store->pending_cutoff(&cutoff_ts, &cerr);
   bool running = false;
   int64_t current_id = 0;
   {
@@ -1674,7 +1957,9 @@ void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
   }
   std::ostringstream os;
   os << "{\"ok\":true,\"running\":" << (running ? "true" : "false")
-     << ",\"current_id\":" << current_id << ",\"total\":" << total
+     << ",\"current_id\":" << current_id
+     << ",\"cutoff_ts\":" << json_quote(cutoff_ts)
+     << ",\"total\":" << total
      << ",\"count\":" << rows.size() << ",\"records\":[";
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const SqlRecordRow& row = rows[i];
@@ -1691,6 +1976,61 @@ void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
        << ",\"error\":" << json_quote(row.record.error) << "}";
   }
   os << "]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_replica_skip(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store == nullptr || !store->is_open()) {
+    send_json(resp, 503,
+              "{\"ok\":false,\"error\":\"SQL 记录存储不可用，无法跳过待执行 SQL\"}",
+              "");
+    return;
+  }
+  JsonValue body;
+  if (!parse_body(req, resp, &body)) return;
+  int64_t id = 0;
+  if (const JsonValue* iv = body.find("id")) {
+    if (iv->is_number()) {
+      id = static_cast<int64_t>(iv->number);
+    } else if (iv->is_string()) {
+      id = static_cast<int64_t>(std::strtoll(iv->text.c_str(), nullptr, 10));
+    }
+  }
+  if (id <= 0) {
+    // Allow skipping whichever SQL the retry thread is currently executing.
+    std::lock_guard<std::mutex> lock(backlog_mu_);
+    id = backlog_current_id_;
+  }
+  if (id <= 0) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"请指定要跳过的待执行 SQL，当前没有正在执行的 SQL\"}",
+              "");
+    return;
+  }
+  bool changed = false;
+  std::string err;
+  if (!store->mark_manual_skip(id, &changed, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":") + json_quote(err) + "}",
+              "");
+    return;
+  }
+  if (!changed) {
+    send_json(resp, 404,
+              std::string("{\"ok\":false,\"error\":\"待执行 SQL #") +
+                  std::to_string(id) + " 不存在、已执行或已跳过\"}",
+              "");
+    return;
+  }
+  int64_t remaining = 0;
+  std::string cerr;
+  store->count_skipped(&remaining, &cerr);
+  std::ostringstream os;
+  os << "{\"ok\":true,\"id\":" << id << ",\"remaining\":" << remaining
+     << ",\"message\":\"已标记 #" << id
+     << " 为手动跳过，后续重试将自动跳过该 SQL\"}";
   send_json(resp, 200, os.str(), "");
 }
 
@@ -1782,10 +2122,24 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
           QueryResult r = conn.run_query(row.record.sql, query_db, nullptr);
           const uint64_t elapsed = now_ms() - t0;
           if (!r.ok) {
-            failed = 1;
             std::string e = "重试失败: " + std::to_string(r.error_code) +
                             (r.error_message.empty() ? std::string()
                                                      : ": " + r.error_message);
+            bool manual = false;
+            std::string merr;
+            const bool marked =
+                store->is_manual_skip(row.id, &manual, &merr) && manual;
+            if (marked) {
+              // Operator marked this row skipped while it was executing; do not
+              // stop the drain for it, leave manual_skip=1 so later passes
+              // skip it, and continue with the remaining ordered backlog.
+              std::string uerr;
+              store->update_record_outcome(
+                  row.id, "skipped", elapsed, "手动跳过（执行失败）: " + e,
+                  &uerr);
+              continue;
+            }
+            failed = 1;
             std::string uerr;
             // Keep the row in the backlog (status skipped + error) so the next
             // retry starts again from this first failed statement.
@@ -1844,7 +2198,12 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
         }
       }
       if (failed == 0) {
-        if (!ctx_->resume_mirror(&err)) {
+        std::string marker;
+        bool marker_created = false;
+        if (!store->ensure_pending_marker(&marker, &marker_created, &err)) {
+          failed = 1;
+          msg = "积压已追平，但记录判断起点失败: " + err;
+        } else if (!ctx_->resume_mirror(&err)) {
           failed = 1;
           msg = "积压已追平，但恢复从库失败: " + err;
         } else {
@@ -2313,6 +2672,7 @@ std::string record_to_json(const SqlRecordRow& row) {
      << ",\"error\":" << json_quote(row.record.error)
      << ",\"replica_engine\":" << json_quote(row.record.replica_engine)
      << ",\"db\":" << json_quote(row.record.db)
+     << ",\"manual_skip\":" << (row.record.manual_skip != 0 ? "true" : "false")
      << "}";
   return os.str();
 }

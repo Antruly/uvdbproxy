@@ -48,6 +48,37 @@ std::string column_text(sqlite3_stmt* stmt, int idx) {
                      static_cast<std::size_t>(sqlite3_column_bytes(stmt, idx)));
 }
 
+bool load_pending_cutoff(sqlite3* db, std::string* ts, int64_t* id,
+                         std::string* err) {
+  if (ts != nullptr) ts->clear();
+  if (id != nullptr) *id = 0;
+  auto read_meta = [&](const char* key, std::string* out) -> bool {
+    if (out != nullptr) out->clear();
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM sql_meta WHERE key=?", -1,
+                           &st, nullptr) != SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+      return false;
+    }
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      const unsigned char* p = sqlite3_column_text(st, 0);
+      if (p != nullptr && out != nullptr) {
+        *out = reinterpret_cast<const char*>(p);
+      }
+    }
+    sqlite3_finalize(st);
+    return true;
+  };
+  std::string id_str;
+  if (!read_meta("pending_cutoff_ts", ts)) return false;
+  if (!read_meta("pending_cutoff_id", &id_str)) return false;
+  if (id != nullptr && !id_str.empty()) {
+    *id = static_cast<int64_t>(std::strtoll(id_str.c_str(), nullptr, 10));
+  }
+  return true;
+}
+
 bool exec_sql(sqlite3* db, const char* sql, std::string* err) {
   char* msg = nullptr;
   const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &msg);
@@ -581,7 +612,8 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "affected_rows INTEGER NOT NULL DEFAULT 0,"
       "error TEXT NOT NULL DEFAULT '',"
       "replica_engine TEXT NOT NULL DEFAULT '',"
-      "db TEXT NOT NULL DEFAULT ''"
+      "db TEXT NOT NULL DEFAULT '',"
+      "manual_skip INTEGER NOT NULL DEFAULT 0"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
@@ -602,12 +634,27 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status_ts "
       "ON sql_records(status, ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_kind_ts "
-      "ON sql_records(kind, ts);";
+      "ON sql_records(kind, ts);"
+      "CREATE TABLE IF NOT EXISTS sql_meta ("
+      "key TEXT PRIMARY KEY,"
+      "value TEXT NOT NULL"
+      ");";
   if (!exec_sql(db, kSchema, err)) return false;
   // Migration for databases created before the db column existed.
   char* alter_msg = nullptr;
   sqlite3_exec(db,
                "ALTER TABLE sql_records ADD COLUMN db TEXT NOT NULL DEFAULT ''",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  // Migration for databases created before manual_skip existed.
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN manual_skip INTEGER NOT NULL DEFAULT 0",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  sqlite3_exec(db,
+               "CREATE INDEX IF NOT EXISTS idx_sql_records_pending "
+               "ON sql_records(status, manual_skip, id)",
                nullptr, nullptr, &alter_msg);
   if (alter_msg != nullptr) sqlite3_free(alter_msg);
   return true;
@@ -790,7 +837,15 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
       add("ts >= ?", filter_bound);
     }
     if (!filter.kind.empty()) add("kind = ?", filter.kind);
-    if (!filter.status.empty()) add("status = ?", filter.status);
+    if (!filter.status.empty()) {
+      if (filter.status == "manual_skip" || filter.status == "skip") {
+        // 筛选“跳过”：手动标记跳过 / 忽略的 SQL（保留在历史记录中，不参与重试）
+        w.sql += (w.sql.empty() ? "" : " AND ");
+        w.sql += "manual_skip = 1";
+      } else {
+        add("status = ?", filter.status);
+      }
+    }
     if (!filter.duration.empty()) {
       if (filter.duration == "lt1") {
         w.sql += (w.sql.empty() ? "" : " AND ");
@@ -836,7 +891,7 @@ bool prepare_where(sqlite3* db, const std::string& base,
 
 const char* const kSelectColumns =
     "id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-    "replica_ms, affected_rows, error, replica_engine, db";
+    "replica_ms, affected_rows, error, replica_engine, db, manual_skip";
 
 }  // namespace
 
@@ -857,6 +912,7 @@ SqlRecord read_record_from(sqlite3_stmt* stmt, int base) {
   r.error = column_text(stmt, base + 9);
   r.replica_engine = column_text(stmt, base + 10);
   r.db = column_text(stmt, base + 11);
+  r.manual_skip = sqlite3_column_int(stmt, base + 12) != 0 ? 1 : 0;
   return r;
 }
 }  // namespace
@@ -931,15 +987,31 @@ bool SqlStore::list_skipped_page(int64_t after_id, int limit,
     return false;
   }
   sqlite3_busy_timeout(db, 3000);
+  std::string cutoff_ts;
+  int64_t cutoff_id = 0;
+  if (!load_pending_cutoff(db, &cutoff_ts, &cutoff_id, err)) {
+    sqlite3_close(db);
+    return false;
+  }
   sqlite3_stmt* st = nullptr;
-  const char* sql =
+  std::string query =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-      "replica_ms, affected_rows, error, replica_engine, db FROM sql_records "
-      "WHERE status='skipped' AND id > ? ORDER BY id ASC LIMIT ?";
-  bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
+      "replica_ms, affected_rows, error, replica_engine, db, manual_skip FROM sql_records "
+      "WHERE status='skipped' AND manual_skip=0 AND id > ?";
+  if (!cutoff_ts.empty()) {
+    query += " AND (ts > ? OR (ts = ? AND id > ?))";
+  }
+  query += " ORDER BY id ASC LIMIT ?";
+  bool ok = sqlite3_prepare_v2(db, query.c_str(), -1, &st, nullptr) == SQLITE_OK;
   if (ok) {
     sqlite3_bind_int64(st, 1, static_cast<sqlite3_int64>(after_id));
-    sqlite3_bind_int(st, 2, limit);
+    int idx = 2;
+    if (!cutoff_ts.empty()) {
+      sqlite3_bind_text(st, idx++, cutoff_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, idx++, cutoff_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, idx++, static_cast<sqlite3_int64>(cutoff_id));
+    }
+    sqlite3_bind_int(st, idx, limit);
     while (sqlite3_step(st) == SQLITE_ROW) {
       SqlRecordRow row;
       row.id = sqlite3_column_int64(st, 0);
@@ -970,19 +1042,267 @@ bool SqlStore::count_skipped(int64_t* count, std::string* err) {
     return false;
   }
   sqlite3_busy_timeout(db, 3000);
+  std::string cutoff_ts;
+  int64_t cutoff_id = 0;
+  if (!load_pending_cutoff(db, &cutoff_ts, &cutoff_id, err)) {
+    sqlite3_close(db);
+    return false;
+  }
+  std::string query =
+      "SELECT COUNT(*) FROM sql_records WHERE status='skipped' AND manual_skip=0";
+  if (!cutoff_ts.empty()) {
+    query += " AND (ts > ? OR (ts = ? AND id > ?))";
+  }
   sqlite3_stmt* st = nullptr;
-  bool ok = sqlite3_prepare_v2(
-      db, "SELECT COUNT(*) FROM sql_records WHERE status='skipped'", -1, &st,
-      nullptr) == SQLITE_OK;
-  if (ok && sqlite3_step(st) == SQLITE_ROW) {
-    *count = sqlite3_column_int64(st, 0);
-  } else {
-    ok = false;
-    if (err != nullptr) *err = sqlite3_errmsg(db);
+  bool ok = sqlite3_prepare_v2(db, query.c_str(), -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    if (!cutoff_ts.empty()) {
+      sqlite3_bind_text(st, 1, cutoff_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, cutoff_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, 3, static_cast<sqlite3_int64>(cutoff_id));
+    }
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      *count = sqlite3_column_int64(st, 0);
+    } else {
+      ok = false;
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+    }
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
   }
   if (st != nullptr) sqlite3_finalize(st);
   sqlite3_close(db);
   return ok;
+}
+
+bool SqlStore::mark_manual_skip(int64_t id, bool* changed, std::string* err) {
+  if (changed != nullptr) *changed = false;
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  const char* sql =
+      "UPDATE sql_records SET manual_skip=1, "
+      "error=CASE WHEN error='' THEN '手动跳过：不再执行' "
+      "ELSE '手动跳过：不再执行 · ' || error END "
+      "WHERE id=? AND status='skipped' AND manual_skip=0";
+  bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_int64(st, 1, id);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (ok && changed != nullptr) *changed = sqlite3_changes(db) > 0;
+    if (!ok && err != nullptr) *err = sqlite3_errmsg(db);
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::is_manual_skip(int64_t id, bool* out, std::string* err) {
+  if (out == nullptr) return false;
+  *out = false;
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+      db, "SELECT manual_skip FROM sql_records WHERE id=?", -1, &st,
+      nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_int64(st, 1, id);
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      *out = sqlite3_column_int(st, 0) != 0;
+    } else if (rc != SQLITE_DONE) {
+      ok = false;
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+    }
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::set_pending_cutoff_now(int64_t* ignored,
+                                      std::string* cutoff_ts,
+                                      std::string* err) {
+  if (ignored != nullptr) *ignored = 0;
+  if (cutoff_ts != nullptr) cutoff_ts->clear();
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  // Read the previous cutoff so `ignored` counts only rows that were still
+  // pending (visible) before this clear-error action.
+  std::string old_ts;
+  int64_t old_id = 0;
+  auto load_cutoff = [&]() -> bool {
+    old_ts.clear();
+    old_id = 0;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM sql_meta WHERE key=?",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+      return false;
+    }
+    sqlite3_bind_text(st, 1, "pending_cutoff_ts", -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      const unsigned char* t = sqlite3_column_text(st, 0);
+      if (t != nullptr) old_ts = reinterpret_cast<const char*>(t);
+    }
+    sqlite3_finalize(st);
+    st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM sql_meta WHERE key=?",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+      return false;
+    }
+    sqlite3_bind_text(st, 1, "pending_cutoff_id", -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      const unsigned char* t = sqlite3_column_text(st, 0);
+      if (t != nullptr) old_id = std::strtoll(reinterpret_cast<const char*>(t), nullptr, 10);
+    }
+    sqlite3_finalize(st);
+    return true;
+  };
+  if (!load_cutoff()) { sqlite3_close(db); return false; }
+
+  int64_t old_pending = 0;
+  {
+    std::string q = "SELECT COUNT(*) FROM sql_records WHERE status='skipped' AND manual_skip=0";
+    if (!old_ts.empty()) q += " AND (ts > ? OR (ts = ? AND id > ?))";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, q.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(db);
+      sqlite3_close(db);
+      return false;
+    }
+    int idx = 1;
+    if (!old_ts.empty()) {
+      sqlite3_bind_text(st, idx++, old_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, idx++, old_ts.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, idx++, static_cast<sqlite3_int64>(old_id));
+    }
+    if (sqlite3_step(st) == SQLITE_ROW) old_pending = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+
+  const std::string now = iso8601_now();
+  int64_t max_id = 0;
+  {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(id),0) FROM sql_records",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) max_id = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_stmt* st = nullptr;
+    const char* upsert = "INSERT OR REPLACE INTO sql_meta(key,value) VALUES(?,?)";
+    ok = sqlite3_prepare_v2(db, upsert, -1, &st, nullptr) == SQLITE_OK;
+    if (ok) {
+      sqlite3_bind_text(st, 1, "pending_cutoff_ts", -1, SQLITE_STATIC);
+      sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+      if (!ok) { if (err != nullptr) *err = sqlite3_errmsg(db); }
+      sqlite3_finalize(st);
+      st = nullptr;
+    } else if (err != nullptr) *err = sqlite3_errmsg(db);
+    if (ok) {
+      ok = sqlite3_prepare_v2(db, upsert, -1, &st, nullptr) == SQLITE_OK;
+      if (ok) {
+        const std::string id_str = std::to_string(max_id);
+        sqlite3_bind_text(st, 1, "pending_cutoff_id", -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, id_str.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        if (!ok) { if (err != nullptr) *err = sqlite3_errmsg(db); }
+        sqlite3_finalize(st);
+      } else if (err != nullptr) *err = sqlite3_errmsg(db);
+    }
+    if (ok) {
+      ok = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+      if (!ok && err != nullptr) *err = sqlite3_errmsg(db);
+    } else {
+      sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  sqlite3_close(db);
+  if (ok) {
+    if (ignored != nullptr) *ignored = old_pending;
+    if (cutoff_ts != nullptr) *cutoff_ts = now;
+  }
+  return ok;
+}
+
+bool SqlStore::pending_cutoff(std::string* cutoff_ts, std::string* err) {
+  if (cutoff_ts != nullptr) cutoff_ts->clear();
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  int64_t id = 0;
+  const bool ok = load_pending_cutoff(db, cutoff_ts, &id, err);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::ensure_pending_marker(std::string* cutoff_ts, bool* created,
+                                     std::string* err) {
+  if (cutoff_ts != nullptr) cutoff_ts->clear();
+  if (created != nullptr) *created = false;
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  std::string ts;
+  int64_t id = 0;
+  const bool ok = load_pending_cutoff(db, &ts, &id, err);
+  sqlite3_close(db);
+  if (!ok) return false;
+  if (!ts.empty()) {
+    if (cutoff_ts != nullptr) *cutoff_ts = ts;
+    return true;
+  }
+  bool ignored = false;
+  bool set_ok = set_pending_cutoff_now(nullptr, cutoff_ts, err);
+  if (set_ok && created != nullptr) *created = true;
+  (void)ignored;
+  return set_ok;
 }
 
 bool SqlStore::update_record_outcome(int64_t id, const std::string& status,

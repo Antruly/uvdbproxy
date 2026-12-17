@@ -83,7 +83,12 @@ class ProxyContext {
                TxOutbox* tx_outbox = nullptr);
   ~ProxyContext();
 
-  const Config& cfg() const { return cfg_; }
+  Config cfg() const;
+  // Apply a validated config change at runtime (called on the proxy loop
+  // thread). Existing client sessions switch their backend snapshots and drop
+  // idle upstream connections so the new primary/replica settings take effect
+  // immediately instead of requiring a process restart.
+  void apply_config(const Config& cfg);
   DiffLogger* logger() const { return logger_; }
   FailureState* state() const { return state_; }
   AuthStore* auth() const { return auth_; }
@@ -115,6 +120,10 @@ class ProxyContext {
 
   // True when 从库 must receive nothing (latch set or failure pending).
   bool wodenbase_failed() const;
+  // True only for the real failure latch/pending state; intentionally closing
+  // the proxy mode (mirror_enabled=false) is not a failure and must not fill the
+  // pending backlog with every primary-only statement.
+  bool replica_locked() const;
   bool mirror_enabled() const { return mirror_enabled_.load(); }
   // Dashboard controls: pause/resume only the 从库 side. MySQL traffic is
   // never interrupted.
@@ -138,6 +147,7 @@ class ProxyContext {
   void finalize_failure(FailureCapture* cap);
 
   Config cfg_;
+  mutable std::mutex cfg_mu_;
   DiffLogger* logger_;
   FailureState* state_;
   AuthStore* auth_;
@@ -150,7 +160,7 @@ class ProxyContext {
   std::string server_version_ = "8.0.46-dualproxy-0.1";
   Stats stats_;
   std::atomic<bool> failure_pending_{false};
-  std::atomic<bool> mirror_enabled_{true};
+  std::atomic<bool> mirror_enabled_{false};
   std::atomic<bool> stop_on_mismatch_{true};
   std::atomic<bool> shutting_down_{false};
   std::mutex pending_mu_;
@@ -275,6 +285,8 @@ class ClientSession {
   void on_data(const char* data, size_t len);
   void on_closed();
   void abort_mirror();
+  // Config changed at runtime while this session exists (loop thread only).
+  void on_config_updated();
   bool closed() const { return closed_; }
 
   uint64_t connection_id() const { return connection_id_; }
@@ -418,6 +430,7 @@ class ClientSession {
   bool has_session_sql_mode_ = false;
   std::string session_sql_mode_sql_;
   bool mirror_read_reset_pending_ = false;
+  bool config_refresh_pending_ = false;
   std::map<uint32_t, PreparedStmt> prepared_;
   uint32_t next_stmt_id_ = 1;
   uint64_t token_seq_ = 0;

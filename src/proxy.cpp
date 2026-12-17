@@ -22,10 +22,20 @@ namespace mdp {
 namespace {
 
 std::mutex g_log_mu;
-// The replica engine for every JSONL record. Set once at startup; records are
-// written from worker completion on the loop thread and from failure capture,
-// so a plain pointer to a string that outlives the process is enough.
-const std::string* g_replica_engine = nullptr;
+// The replica engine for every JSONL record. It can be updated at runtime when
+// config is saved live, so guard reads/writes and store a stable string.
+std::mutex g_replica_engine_mu;
+std::string g_replica_engine = "mysql";
+
+std::string replica_engine_copy() {
+  std::lock_guard<std::mutex> lock(g_replica_engine_mu);
+  return g_replica_engine;
+}
+
+void set_replica_engine(const std::string& engine) {
+  std::lock_guard<std::mutex> lock(g_replica_engine_mu);
+  g_replica_engine = engine;
+}
 
 uint64_t now_ms() {
   using namespace std::chrono;
@@ -353,7 +363,7 @@ std::string record_head(const std::string& kind, uint64_t connection_id,
   out += ",\"kind\":";
   out += json_quote(kind);
   out += ",\"replica_engine\":";
-  out += json_quote(g_replica_engine != nullptr ? *g_replica_engine : "mysql");
+  out += json_quote(replica_engine_copy());
   out += ",\"connection_id\":";
   out += std::to_string(connection_id);
   out += ",\"sql\":";
@@ -441,9 +451,28 @@ ProxyContext::ProxyContext(const Config& cfg, DiffLogger* logger,
       sql_store_(sql_store),
       tx_outbox_(tx_outbox) {
   stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
+  mirror_enabled_.store(cfg.proxy_enabled);
   // Log records carry the replica engine so an experimental backend is
   // visible in the SQL log too, not just in /api/status.
-  g_replica_engine = &cfg_.mirror.engine;
+  set_replica_engine(cfg_.mirror.engine);
+}
+
+Config ProxyContext::cfg() const {
+  std::lock_guard<std::mutex> lock(cfg_mu_);
+  return cfg_;
+}
+
+void ProxyContext::apply_config(const Config& cfg) {
+  {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    cfg_ = cfg;
+  }
+  stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
+  set_replica_engine(cfg.mirror.engine);
+  const std::vector<ClientSession*> copy = sessions_;
+  for (ClientSession* s : copy) {
+    if (s != nullptr && !s->closed()) s->on_config_updated();
+  }
 }
 
 ProxyContext::~ProxyContext() {}
@@ -464,9 +493,13 @@ void ProxyContext::abort_all_mirror() {
   }
 }
 
-bool ProxyContext::wodenbase_failed() const {
-  return !mirror_enabled_.load() || failure_pending_.load() ||
+bool ProxyContext::replica_locked() const {
+  return failure_pending_.load() ||
          (state_ != nullptr && state_->failed());
+}
+
+bool ProxyContext::wodenbase_failed() const {
+  return !mirror_enabled_.load() || replica_locked();
 }
 
 void ProxyContext::set_mirror_enabled(bool enabled) {
@@ -510,6 +543,7 @@ void ProxyContext::begin_failure(const std::string& reason,
   cap->started = iso8601_now();
   // No further mirror work may start once this returns.
   abort_all_mirror();
+  const Config cfg = this->cfg();
 
   auto spawn = [&](bool mirror) {
     WorkItem* it = new WorkItem();
@@ -517,11 +551,11 @@ void ProxyContext::begin_failure(const std::string& reason,
     it->owner = this;
     it->mirror = mirror;
     it->connection_id = connection_id;
-    it->backend = mirror ? cfg_.mirror : cfg_.primary;
-    it->config = cfg_;
+    it->backend = mirror ? cfg.mirror : cfg.primary;
+    it->config = cfg;
     it->db = mirror
-                 ? (cfg_.mirror.db.empty() ? cfg_.primary.db : cfg_.mirror.db)
-                 : cfg_.primary.db;
+                 ? (cfg.mirror.db.empty() ? cfg.primary.db : cfg.mirror.db)
+                 : cfg.primary.db;
     // The capture must outlive both workers; it is held by the context.
     {
       std::lock_guard<std::mutex> lock(pending_mu_);
@@ -727,6 +761,26 @@ void ClientSession::abort_mirror() {
   }
 }
 
+void ClientSession::on_config_updated() {
+  if (closed_ || tore_down_) return;
+  const Config cfg = ctx_->cfg();
+  primary_.backend = cfg.primary;
+  mirror_.backend = cfg.mirror;
+  primary_.backend.user = cfg.primary.user;
+  mirror_.backend.user = cfg.mirror.user;
+  if (!cfg.primary.db.empty()) current_db_ = cfg.primary.db;
+  if (!in_command_ && !read_link_busy_ && !write_link_busy_) {
+    primary_.conn.reset(new UpstreamConnection());
+    mirror_.conn.reset(new UpstreamConnection());
+    mirror_read_.conn.reset(new UpstreamConnection());
+    config_refresh_pending_ = false;
+  } else {
+    // Apply the new backend snapshot on the next command boundary; in-flight
+    // primary/mirror work finishes with the config it started with.
+    config_refresh_pending_ = true;
+  }
+}
+
 void ClientSession::close_socket() {
   if (socket_closing_) return;
   socket_closing_ = true;
@@ -853,7 +907,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.25 only speaks mysql_native_password. A client that asks for another
+  // 0.2.26 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -962,7 +1016,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.25; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.26; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1074,7 +1128,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.25");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.26");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1087,7 +1141,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.25");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.26");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1098,7 +1152,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.25 "
+                "this command is not supported by uvdbproxy 0.2.26 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1129,6 +1183,18 @@ void ClientSession::pump() {
 
 void ClientSession::start_command() {
   if (queue_.empty() || in_command_ || closed_) return;
+  if (config_refresh_pending_) {
+    const Config cfg = ctx_->cfg();
+    primary_.backend = cfg.primary;
+    mirror_.backend = cfg.mirror;
+    primary_.backend.user = cfg.primary.user;
+    mirror_.backend.user = cfg.mirror.user;
+    if (!cfg.primary.db.empty()) current_db_ = cfg.primary.db;
+    primary_.conn.reset(new UpstreamConnection());
+    if (!read_link_busy_) mirror_read_.conn.reset(new UpstreamConnection());
+    if (!write_link_busy_) mirror_.conn.reset(new UpstreamConnection());
+    config_refresh_pending_ = false;
+  }
   cmd_ = queue_.front();
   queue_.pop_front();
   if (cmd_.multi) cmd_.seq = multi_seq_;
@@ -1147,7 +1213,7 @@ void ClientSession::start_command() {
   cmd_backlog_track_ =
       (cmd_.kind == QueuedCommand::Kind::kQuery ||
        cmd_.kind == QueuedCommand::Kind::kInitDb) &&
-      ctx_->wodenbase_failed();
+      ctx_->replica_locked();
   cmd_backlog_emitted_ = false;
   cmd_primary_success_ = false;
   cmd_backlog_sql_ = cmd_.kind == QueuedCommand::Kind::kInitDb
@@ -1519,12 +1585,14 @@ void ClientSession::on_read_mysql_done() {
   }
   if (!read_job_) {
     // Failed mode (or mirror disabled): MySQL is the only backend.
-    const bool skipped = ctx_->wodenbase_failed() && cmd_route_.dual;
+    const bool locked = ctx_->replica_locked();
+    const bool skipped = locked && cmd_route_.dual;
     emit_sql_record(
         cmd_.sql, skipped ? "skipped" : "success", primary_read_ms_, 0,
         primary_result_.affected_rows,
         skipped ? "从库未执行：读取不进入积压重试（非并发执行，无比对意义）"
-                : std::string());
+                : (ctx_->mirror_enabled() ? std::string()
+                                          : std::string("代理已关闭（仅主库直连），未同步从库")));
     send_result(cmd_.seq, primary_result_);
     finish_command();
     return;
@@ -1804,9 +1872,15 @@ void ClientSession::on_write_mysql_done() {
     const std::string backlog_sql =
         pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
     pending_mirror_sql_.clear();
-    emit_sql_record(backlog_sql, "skipped", write_primary_ms_, 0,
-                    write_primary_.affected_rows,
-                    "从库未执行：已进入积压，可在数据比对页「重试积压并继续」补同步");
+    if (ctx_->replica_locked()) {
+      emit_sql_record(backlog_sql, "skipped", write_primary_ms_, 0,
+                      write_primary_.affected_rows,
+                      "从库未执行：已进入积压，可在数据比对页「重试积压并继续」补同步");
+    } else {
+      emit_sql_record(backlog_sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows,
+                      "代理已关闭（仅主库直连），未同步从库");
+    }
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -2579,10 +2653,13 @@ void ClientSession::emit_sql_record(const std::string& sql,
 
 void ClientSession::emit_skipped_batch(
     const std::vector<std::string>& sqls) {
+  const bool locked = ctx_->replica_locked();
   for (const std::string& sql : sqls) {
-    emit_sql_record(sql, "skipped", 0, 0, 0,
-                    "从库未执行：事务缓冲内的写入已进入待执行队列，可重试补同步",
-                    std::string(), true);
+    emit_sql_record(
+        sql, locked ? "skipped" : "success", 0, 0, 0,
+        locked ? "从库未执行：事务缓冲内的写入已进入待执行队列，可重试补同步"
+               : "代理已关闭（仅主库直连），未同步从库",
+        std::string(), true);
   }
 }
 

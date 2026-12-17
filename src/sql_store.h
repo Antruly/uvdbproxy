@@ -28,6 +28,7 @@ struct SqlRecord {
   std::string error;
   std::string replica_engine;
   std::string db;  // session current database when the statement ran
+  int manual_skip = 0;  // 1 = operator marked this pending row skipped
 };
 
 struct SqlRecordRow {
@@ -105,6 +106,22 @@ class SqlStore {
   bool list_skipped_page(int64_t after_id, int limit,
                          std::vector<SqlRecordRow>* out, std::string* err);
   bool count_skipped(int64_t* count, std::string* err);
+  // Mark one pending row as manually skipped. The row stays in SQL history
+  // (status=skipped + a manual-skip note) but is excluded from pending lists,
+  // counts and future retry passes.
+  bool mark_manual_skip(int64_t id, bool* changed, std::string* err);
+  bool is_manual_skip(int64_t id, bool* out, std::string* err);
+  // 清除错误状态并继续：不修改历史 SQL 记录，只标记“当前时间点”为新的
+  // 待执行/判断起点；起点之前的未执行 SQL 全部忽略，之后的新 SQL 才进入
+  // 待执行列表、重试与追平判定。返回被忽略的旧待执行条数和标记时间。
+  bool set_pending_cutoff_now(int64_t* ignored, std::string* cutoff_ts,
+                              std::string* err);
+  // Current pending/ignore cutoff timestamp (empty when never cleared).
+  bool pending_cutoff(std::string* cutoff_ts, std::string* err);
+  // First healthy start: create the judging marker only if absent; later
+  // starts/restarts keep the existing marker until 忽略错误 updates it.
+  bool ensure_pending_marker(std::string* cutoff_ts, bool* created,
+                             std::string* err);
   bool update_record_outcome(int64_t id, const std::string& status,
                              uint64_t replica_ms, const std::string& error,
                              std::string* err);
