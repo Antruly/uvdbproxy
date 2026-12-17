@@ -29,6 +29,15 @@ struct SqlRecord {
   std::string replica_engine;
   std::string db;  // session current database when the statement ran
   int manual_skip = 0;  // 1 = operator marked this pending row skipped
+  std::string tables;  // unit-separator joined table names (internal)
+};
+
+struct TableSyncState {
+  std::string table;
+  std::string state;  // unknown | consistent | inconsistent | synced | error | syncing
+  std::string detail;
+  std::string updated_ts;
+  std::string payload;  // JSON snapshot from compare/diff sync
 };
 
 struct SqlRecordRow {
@@ -130,12 +139,18 @@ class SqlStore {
   bool update_record_outcome(int64_t id, const std::string& status,
                              uint64_t replica_ms, const std::string& error,
                              std::string* err);
+  // Persistent per-table compare/sync status shown on the replica page.
+  bool set_table_state(const std::string& table, const std::string& state,
+                       const std::string& detail, const std::string& payload,
+                       std::string* err);
+  bool list_table_states(std::vector<TableSyncState>* out, std::string* err);
 
   static const std::size_t kMaxSqlBytes = 65536;
   static const std::size_t kMaxErrorBytes = 1024;
 
   static std::string classify_kind(const std::string& sql);
   static int count_tables(const std::string& sql);
+  static std::vector<std::string> table_names(const std::string& sql);
   // Masks quoted credentials after IDENTIFIED ... BY / PASSWORD = / PASSWORD(...).
   static std::string sanitize_sql(const std::string& sql);
   // Truncates without splitting a UTF-8 code point.

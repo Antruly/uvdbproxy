@@ -145,6 +145,11 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
         WorkItem* it = static_cast<WorkItem*>(self->get_data());
         if (it == nullptr) return;
         if (it->op == WorkItem::Op::kCallback) return;
+        struct WorkElapsedGuard {
+          WorkItem* item;
+          uint64_t started;
+          ~WorkElapsedGuard() { item->elapsed_ms = now_ms() - started; }
+        } elapsed_guard{it, now_ms()};
         if (it->op == WorkItem::Op::kBinlog) {
           UpstreamConnection c;
           std::string err;
@@ -914,7 +919,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.29 only speaks mysql_native_password. A client that asks for another
+  // 0.2.30 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1023,7 +1028,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.29; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.30; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1135,7 +1140,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.29");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.30");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1148,7 +1153,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.29");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.30");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1159,7 +1164,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.29 "
+                "this command is not supported by uvdbproxy 0.2.30 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1594,12 +1599,18 @@ void ClientSession::on_read_mysql_done() {
     // Failed mode (or mirror disabled): MySQL is the only backend.
     const bool locked = ctx_->replica_locked();
     const bool skipped = locked && cmd_route_.dual;
+    std::string note;
+    if (skipped) {
+      note = "从库未执行：读取不进入积压重试（非并发执行，无比对意义）";
+    } else if (!ctx_->mirror_enabled()) {
+      note = "代理已关闭（仅主库直连），未同步从库";
+    } else if (!cmd_route_.dual) {
+      note = "未镜像：仅主库执行" +
+             (cmd_route_.reason.empty() ? std::string() : "（" + cmd_route_.reason + "）");
+    }
     emit_sql_record(
         cmd_.sql, skipped ? "skipped" : "success", primary_read_ms_, 0,
-        primary_result_.affected_rows,
-        skipped ? "从库未执行：读取不进入积压重试（非并发执行，无比对意义）"
-                : (ctx_->mirror_enabled() ? std::string()
-                                          : std::string("代理已关闭（仅主库直连），未同步从库")));
+        primary_result_.affected_rows, note);
     send_result(cmd_.seq, primary_result_);
     finish_command();
     return;
@@ -1870,7 +1881,10 @@ void ClientSession::on_write_mysql_done() {
     ctx_->stats().primary_only++;
     log_primary_only(cmd_.sql, cmd_route_.reason);
     emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                    write_primary_.affected_rows, std::string());
+                    write_primary_.affected_rows,
+                    "未镜像：仅主库执行" +
+                        (cmd_route_.reason.empty() ? std::string()
+                                                   : "（" + cmd_route_.reason + "）"));
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -2021,6 +2035,7 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   std::unique_ptr<UpstreamConnection> conn = std::move(item->conn);
   QueryResult result = std::move(item->result);
   const bool connect_failed = item->connect_failed;
+  const uint64_t worker_ms = item->elapsed_ms;
   const std::string note = item->cancel && item->cancel->requested()
                                ? "cancelled"
                                : (connect_failed ? "connect_failed" : "");
@@ -2033,7 +2048,7 @@ void ClientSession::on_mirror_done(WorkItem* item) {
     // dropping it here would autocommit every statement.
     if (conn && conn->connected()) mirror_.conn = std::move(conn);
     if (write_job_ && write_job_->token == token) {
-      write_job_->elapsed_ms = now_ms() - write_job_->started_ms;
+      write_job_->elapsed_ms = worker_ms;
       write_job_->note = note;
       if (!write_job_->abandoned) {
         after_write_mirror_result(result, note);
@@ -2073,7 +2088,7 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   job->have_result = true;
   job->result = result;
   job->note = note;
-  job->elapsed_ms = now_ms() - job->started_ms;
+  job->elapsed_ms = worker_ms;
 
   if (job->aborted) {
     pump_mirror();
@@ -2686,6 +2701,13 @@ void ClientSession::emit_sql_record(const std::string& sql,
   rec.error = error;
   rec.replica_engine = ctx_->cfg().mirror.engine;
   rec.db = db_override.empty() ? current_db_ : db_override;
+  {
+    const std::vector<std::string> names = SqlStore::table_names(sql);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (i) rec.tables.push_back('\x1f');
+      rec.tables += names[i];
+    }
+  }
   store->enqueue(std::move(rec));
 }
 
@@ -2725,6 +2747,13 @@ void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
                            ? ctx_->cfg().mirror.engine
                            : job->replica_engine;
   rec.db = current_db_;
+  {
+    const std::vector<std::string> names = SqlStore::table_names(job->sql);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (i) rec.tables.push_back('\x1f');
+      rec.tables += names[i];
+    }
+  }
   store->enqueue(std::move(rec));
 }
 

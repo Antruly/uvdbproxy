@@ -110,6 +110,14 @@ class Dashboard {
                          uvcpp::uvcpp_http_response& resp);
   void route_replica_tables(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
+  void route_replica_states(uvcpp::uvcpp_http_request& req,
+                            uvcpp::uvcpp_http_response& resp);
+  void route_replica_table_detail(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
+  void route_replica_export_sql(uvcpp::uvcpp_http_request& req,
+                                uvcpp::uvcpp_http_response& resp);
+  void persist_table_state(const std::string& kind,
+                           const std::string& entry_json);
   void route_replica_recompare(uvcpp::uvcpp_http_request& req,
                                uvcpp::uvcpp_http_response& resp);
   void route_replica_compare_start(uvcpp::uvcpp_http_request& req,

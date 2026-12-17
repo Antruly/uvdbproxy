@@ -192,6 +192,7 @@ class WorkItem {
   // newly opened upstream connection before its first statement.
   std::string session_sql_mode_sql;
   std::shared_ptr<CancelToken> cancel;  // may be null (never cancels)
+  uint64_t elapsed_ms = 0;  // worker-measured upstream execution time
   bool write_link = false;  // uses the dedicated write connection
   QueryResult result;
   bool connect_failed = false;

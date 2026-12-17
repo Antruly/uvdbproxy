@@ -365,7 +365,8 @@ std::string SqlStore::classify_kind(const std::string& sql) {
   return "OTHER";
 }
 
-int SqlStore::count_tables(const std::string& sql) {
+namespace {
+std::set<std::string> extract_table_set(const std::string& sql) {
   const std::vector<LeanToken> tokens = lex_sql(sql);
   std::set<std::string> tables;
   std::size_t i = 0;
@@ -443,7 +444,17 @@ int SqlStore::count_tables(const std::string& sql) {
     }
     ++i;
   }
-  return static_cast<int>(tables.size());
+  return tables;
+}
+}  // namespace
+
+int SqlStore::count_tables(const std::string& sql) {
+  return static_cast<int>(extract_table_set(sql).size());
+}
+
+std::vector<std::string> SqlStore::table_names(const std::string& sql) {
+  const std::set<std::string> set = extract_table_set(sql);
+  return std::vector<std::string>(set.begin(), set.end());
 }
 
 std::string SqlStore::truncate_utf8(const std::string& s,
@@ -613,7 +624,8 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "error TEXT NOT NULL DEFAULT '',"
       "replica_engine TEXT NOT NULL DEFAULT '',"
       "db TEXT NOT NULL DEFAULT '',"
-      "manual_skip INTEGER NOT NULL DEFAULT 0"
+      "manual_skip INTEGER NOT NULL DEFAULT 0,"
+      "tables TEXT NOT NULL DEFAULT ''"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
@@ -638,6 +650,13 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "CREATE TABLE IF NOT EXISTS sql_meta ("
       "key TEXT PRIMARY KEY,"
       "value TEXT NOT NULL"
+      ");"
+      "CREATE TABLE IF NOT EXISTS replica_table_state ("
+      "table_name TEXT PRIMARY KEY,"
+      "state TEXT NOT NULL DEFAULT 'unknown',"
+      "detail TEXT NOT NULL DEFAULT '',"
+      "updated_ts TEXT NOT NULL DEFAULT '',"
+      "payload TEXT NOT NULL DEFAULT '{}'"
       ");";
   if (!exec_sql(db, kSchema, err)) return false;
   // Migration for databases created before the db column existed.
@@ -655,6 +674,11 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
   sqlite3_exec(db,
                "CREATE INDEX IF NOT EXISTS idx_sql_records_pending "
                "ON sql_records(status, manual_skip, id)",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN tables TEXT NOT NULL DEFAULT ''",
                nullptr, nullptr, &alter_msg);
   if (alter_msg != nullptr) sqlite3_free(alter_msg);
   return true;
@@ -747,8 +771,8 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   }
   static const char* kInsert =
       "INSERT INTO sql_records (ts, connection_id, kind, sql, table_count, "
-      "status, mysql_ms, replica_ms, affected_rows, error, replica_engine, db) "
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "status, mysql_ms, replica_ms, affected_rows, error, replica_engine, db, "
+      "tables) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db, kInsert, -1, &stmt, nullptr) != SQLITE_OK) {
     exec_sql(db, "ROLLBACK", nullptr);
@@ -756,6 +780,13 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
     written_.fetch_add(batch.size());
     return;
   }
+  sqlite3_stmt* state_stmt = nullptr;
+  sqlite3_prepare_v2(
+      db,
+      "INSERT OR REPLACE INTO replica_table_state "
+      "(table_name, state, detail, updated_ts, payload) "
+      "VALUES (?, 'inconsistent', ?, ?, '{\"dirty\":true}')",
+      -1, &state_stmt, nullptr);
   bool ok = true;
   for (const SqlRecord& r : batch) {
     sqlite3_reset(stmt);
@@ -772,12 +803,44 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
     bind_text(stmt, 10, r.error);
     bind_text(stmt, 11, r.replica_engine);
     bind_text(stmt, 12, r.db);
+    bind_text(stmt, 13, r.tables);
     if (sqlite3_step(stmt) != SQLITE_DONE) {
       ok = false;
       break;
     }
+    const bool data_mutation =
+        r.kind == "INSERT" || r.kind == "UPDATE" || r.kind == "DELETE" ||
+        r.kind == "DDL";
+    const bool not_mirrored =
+        r.status == "skipped" ||
+        r.error.find("代理已关闭") != std::string::npos ||
+        r.error.find("未同步从库") != std::string::npos;
+    if (state_stmt != nullptr && data_mutation && not_mirrored &&
+        !r.tables.empty()) {
+      std::string detail = r.status == "skipped"
+                               ? "主库写入未同步：SQL 已进入待执行队列"
+                               : ("主库写入未同步：" + r.error);
+      if (r.status != "skipped" && r.error.empty()) detail = "主库写入未同步到从库";
+      std::size_t start = 0;
+      while (start <= r.tables.size()) {
+        std::size_t sep = r.tables.find('\x1f', start);
+        std::string name = r.tables.substr(
+            start, sep == std::string::npos ? std::string::npos : sep - start);
+        if (!name.empty()) {
+          sqlite3_reset(state_stmt);
+          sqlite3_clear_bindings(state_stmt);
+          bind_text(state_stmt, 1, name);
+          bind_text(state_stmt, 2, detail);
+          bind_text(state_stmt, 3, r.ts);
+          sqlite3_step(state_stmt);
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+      }
+    }
   }
   sqlite3_finalize(stmt);
+  if (state_stmt != nullptr) sqlite3_finalize(state_stmt);
   if (!ok) {
     exec_sql(db, "ROLLBACK", nullptr);
     dropped_.fetch_add(batch.size());
@@ -891,7 +954,7 @@ bool prepare_where(sqlite3* db, const std::string& base,
 
 const char* const kSelectColumns =
     "id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-    "replica_ms, affected_rows, error, replica_engine, db, manual_skip";
+    "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables";
 
 }  // namespace
 
@@ -913,6 +976,7 @@ SqlRecord read_record_from(sqlite3_stmt* stmt, int base) {
   r.replica_engine = column_text(stmt, base + 10);
   r.db = column_text(stmt, base + 11);
   r.manual_skip = sqlite3_column_int(stmt, base + 12) != 0 ? 1 : 0;
+  r.tables = column_text(stmt, base + 13);
   return r;
 }
 }  // namespace
@@ -996,8 +1060,8 @@ bool SqlStore::list_skipped_page(int64_t after_id, int limit,
   sqlite3_stmt* st = nullptr;
   std::string query =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-      "replica_ms, affected_rows, error, replica_engine, db, manual_skip FROM sql_records "
-      "WHERE status='skipped' AND manual_skip=0 AND id > ?";
+      "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables "
+      "FROM sql_records WHERE status='skipped' AND manual_skip=0 AND id > ?";
   if (!cutoff_ts.empty()) {
     query += " AND (ts > ? OR (ts = ? AND id > ?))";
   }
@@ -1503,6 +1567,92 @@ bool SqlStore::analyze(const std::string& range, SqlAnalysis* out,
     return false;
   }
   return analyze_locked(range, out, err);
+}
+
+bool SqlStore::set_table_state(const std::string& table,
+                               const std::string& state,
+                               const std::string& detail,
+                               const std::string& payload,
+                               std::string* err) {
+  if (path_.empty() || table.empty()) return false;
+  sqlite3* db = nullptr;
+  if (sqlite3_open_v2(path_.c_str(), &db,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                          SQLITE_OPEN_FULLMUTEX,
+                      nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 5000);
+  std::string ierr;
+  exec_sql(db,
+           "CREATE TABLE IF NOT EXISTS replica_table_state ("
+           "table_name TEXT PRIMARY KEY,"
+           "state TEXT NOT NULL DEFAULT 'unknown',"
+           "detail TEXT NOT NULL DEFAULT '',"
+           "updated_ts TEXT NOT NULL DEFAULT '',"
+           "payload TEXT NOT NULL DEFAULT '{}')",
+           &ierr);
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+                db,
+                "INSERT OR REPLACE INTO replica_table_state "
+                "(table_name, state, detail, updated_ts, payload) "
+                "VALUES (?, ?, ?, ?, ?)",
+                -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    bind_text(st, 1, table);
+    bind_text(st, 2, state);
+    bind_text(st, 3, detail);
+    bind_text(st, 4, iso8601_now());
+    bind_text(st, 5, payload.empty() ? std::string("{}") : payload);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (!ok && err != nullptr) *err = sqlite3_errmsg(db);
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::list_table_states(std::vector<TableSyncState>* out,
+                                 std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (path_.empty()) return false;
+  sqlite3* db = nullptr;
+  if (sqlite3_open_v2(path_.c_str(), &db,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                      nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 5000);
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+                db,
+                "SELECT table_name, state, detail, updated_ts, payload "
+                "FROM replica_table_state ORDER BY table_name",
+                -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      TableSyncState s;
+      s.table = column_text(st, 0);
+      s.state = column_text(st, 1);
+      s.detail = column_text(st, 2);
+      s.updated_ts = column_text(st, 3);
+      s.payload = column_text(st, 4);
+      out->push_back(std::move(s));
+    }
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
 }
 
 }  // namespace mdp

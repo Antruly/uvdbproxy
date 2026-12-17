@@ -530,6 +530,14 @@
     .replica-row { flex-wrap: wrap; }
     .replica-row .r-actions { justify-content: flex-start; max-width: none; width: 100%; }
   }
+  .replica-row-progress { margin-top: 4px; }
+  .replica-row-progress .bar { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .replica-row-progress .bar > div { height: 100%; background: var(--accent); transition: width .2s; }
+  .replica-row-progress .pr-text { font-size: 11px; color: var(--muted-foreground); margin-bottom: 3px; display: flex; justify-content: space-between; gap: 8px; }
+  .replica-check { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex: 0 0 auto; }
+  .replica-detail-pre { margin: 6px 0 0; padding: 8px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--line-soft); font-family: var(--mono); font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
+  .card[data-go] { cursor: pointer; transition: border-color .15s, transform .15s, box-shadow .15s; }
+  .card[data-go]:hover { border-color: var(--accent); transform: translateY(-1px); box-shadow: var(--shadow-soft, 0 6px 18px rgba(0,0,0,.08)); }
   .replica-result-details { margin-top: 12px; font-size: 11.5px; color: var(--muted-foreground); }
   .replica-result-details > summary { cursor: pointer; padding: 6px 2px; }
   .replica-result-details .result-list { margin-top: 6px; }
@@ -686,32 +694,32 @@
         </div>
 
         <div class="kpi-grid six">
-          <article class="card kpi">
+          <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">连接数</div>
             <div class="kpi-value"><strong id="kpiConnections">-</strong><span>connections</span></div>
             <div class="kpi-foot"><span id="kpiConnectionsSub" class="muted">MySQL 代理会话</span></div>
           </article>
-          <article class="card kpi">
+          <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">读取一致</div>
             <div class="kpi-value"><strong id="kpiReadsEqual">-</strong><span>reads equal</span></div>
             <div class="kpi-foot"><span class="tag ok">一致</span><span id="kpiReadsEqualSub" class="muted">从库查询失败 -</span></div>
           </article>
-          <article class="card kpi">
+          <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">读取差异</div>
             <div class="kpi-value"><strong id="kpiReadsDiff">-</strong><span>reads diff</span></div>
             <div class="kpi-foot"><span class="tag danger" id="kpiReadsDiffTag">差异</span><span id="kpiReadsDiffSub" class="muted">最近差异见日志</span></div>
           </article>
-          <article class="card kpi">
+          <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">写入失败</div>
             <div class="kpi-value"><strong id="kpiWritesFailed">-</strong><span>writes failed</span></div>
             <div class="kpi-foot"><span class="tag danger" id="kpiWritesFailedTag">失败</span><span id="kpiWritesEqualSub" class="muted">一致写 -</span></div>
           </article>
-          <article class="card kpi">
+          <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">仅走主库</div>
             <div class="kpi-value"><strong id="kpiPrimaryOnly">-</strong><span>primary only</span></div>
             <div class="kpi-foot"><span class="tag neutral">主链路</span><span id="kpiUnsupportedSub" class="muted">不支持 -</span></div>
           </article>
-          <article class="card kpi">
+          <article class="card kpi" data-go="control" title="点击进入代理控制">
             <div class="kpi-top">代理状态</div>
             <div class="kpi-value"><strong id="kpiState" class="small-text">-</strong><span id="kpiStateMode">模式 -</span></div>
             <div class="kpi-foot"><span class="tag neutral" id="kpiStateTag">加载中</span><span id="kpiStateSub" class="muted">target_db -</span></div>
@@ -719,19 +727,19 @@
         </div>
 
         <div class="grid-two">
-          <article class="card">
+          <article class="card" data-go="replica" title="点击打开数据比对">
             <div class="card-head">
-              <div><h2>同步健康</h2><p>来自 /api/status 的实时状态</p></div>
-              <div class="head-actions"><span class="tag neutral" id="syncHealthTag">-</span></div>
+              <div><h2>同步健康</h2><p>来自 /api/status 的实时状态 · 点击查看数据比对</p></div>
+              <div class="head-actions"><span class="tag neutral" id="syncHealthTag">-</span><button class="btn ghost" data-go="replica">查看详情</button></div>
             </div>
             <div class="settings-list" id="syncHealthList">
               <div class="setting-row"><div class="s-label">加载中…</div></div>
             </div>
           </article>
-          <article class="card">
+          <article class="card" data-go="analytics" title="点击打开数据分析">
             <div class="card-head">
               <div><h2>SQL 类型分布</h2><p id="overviewKindSub">今日</p></div>
-              <div class="head-actions"><span class="tag neutral">今日</span></div>
+              <div class="head-actions"><span class="tag neutral">今日</span><button class="btn ghost" data-go="analytics">查看详情</button></div>
             </div>
             <div class="donut-row" id="overviewKindDonut">
               <div class="empty-inline">加载中…</div>
@@ -1021,8 +1029,12 @@
             <div class="head-actions">
               <button class="btn" id="replicaRefreshTables">刷新表</button>
               <button class="btn" id="replicaRetryBacklog">重试积压并继续</button>
-              <button class="btn" id="replicaCompare">比对从库</button>
-              <button class="btn primary" id="replicaDiffSync">同步差异</button>
+              <button class="btn" id="replicaCompare">比对全部表</button>
+              <button class="btn" id="replicaCompareSelected">比对选中</button>
+              <button class="btn primary" id="replicaDiffSync">同步全部表</button>
+              <button class="btn primary" id="replicaDiffSyncSelected">同步选中</button>
+              <button class="btn" id="replicaExportAll">导出全部 SQL</button>
+              <button class="btn" id="replicaExportSelected">导出选中 SQL</button>
               <button class="btn danger" id="replicaResyncAll">强制重建全部</button>
             </div>
           </div>
@@ -1044,6 +1056,7 @@
             </div>
             <div class="replica-toolbar">
               <div id="replicaSummary" class="replica-summary"></div>
+              <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="replicaSelectAll" class="replica-check" />全选当前列表</label>
               <div class="replica-filters" id="replicaFilterChips"></div>
               <input id="replicaSearch" class="replica-search" type="search" placeholder="搜索表名…" autocomplete="off" />
             </div>
@@ -2132,7 +2145,7 @@
           '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + '</div></td>' +
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
-          '<td class="num">' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : esc(formatMs(r.replica_ms))))) + '</td>' +
+          '<td class="num">' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : ((r.error || '').indexOf('未镜像') === 0 ? '<span class="muted" title="' + esc(r.error) + '">未镜像</span>' : esc(formatMs(r.replica_ms)))))) + '</td>' +
           '<td>' + (r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status)) + '</td>' +
           '<td class="num">' + esc(fmtNum(r.affected_rows)) + '</td>' +
           '</tr>';
@@ -2182,8 +2195,8 @@
         { label: '数据库', value: r.db || '-' },
         { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
-        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : formatMs(r.replica_ms))) },
-        { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : statusCn(r.status) },
+        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms)))) },
+        { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)) },
         { label: '影响行数', value: r.affected_rows }
       ],
       sql: r.sql || '',
@@ -2362,7 +2375,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.29 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.30 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2602,7 +2615,9 @@
   let replicaTables = [];
   function setReplicaBusy(busy) {
     replicaBusy = busy;
-    ['replicaRefreshTables', 'replicaRetryBacklog', 'replicaCompare', 'replicaDiffSync', 'replicaResyncAll'].forEach(id => {
+    ['replicaRefreshTables', 'replicaRetryBacklog', 'replicaCompare', 'replicaCompareSelected',
+     'replicaDiffSync', 'replicaDiffSyncSelected', 'replicaExportAll', 'replicaExportSelected',
+     'replicaResyncAll'].forEach(id => {
       const el = $(id);
       if (el) el.disabled = busy;
     });
@@ -2611,9 +2626,15 @@
   let replicaTableStates = {};
   let replicaTableResults = {};
   let replicaTableExpanded = {};
+  let replicaTableDetails = {};
+  let replicaDetailLoading = {};
+  let replicaSelected = new Set();
+  let replicaTableProgress = {};
   let replicaUiFilter = 'all';
   let replicaUiSearch = '';
   let lastReplicaStateSig = '';
+  let compareJobScopeSingle = false;
+  let compareJobScopeTables = [];
   function compareEntryState(e) {
     const pr = e.primary_rows != null ? Number(e.primary_rows) : null;
     const rr = e.replica_rows != null ? Number(e.replica_rows) : null;
@@ -2643,12 +2664,53 @@
     if (e.action === 'skipped_view' && !bits.length) bits.push('视图不参与数据同步');
     return { cls: lab[0], label: lab[1], detail: bits.join(' · ') || '—' };
   }
+  function persistedStateMeta(s) {
+    const state = String(s && s.state || 'unknown');
+    let cls = 'neutral';
+    let label = '未知状态';
+    if (state === 'consistent') { cls = 'ok'; label = '一致'; }
+    else if (state === 'synced') { cls = 'ok'; label = '已同步'; }
+    else if (state === 'inconsistent') { cls = 'warn'; label = '不一致'; }
+    else if (state === 'error') { cls = 'danger'; label = '失败'; }
+    else if (state === 'skipped') { cls = 'neutral'; label = '跳过'; }
+    else if (state === 'syncing' || state === 'running') { cls = 'info'; label = '同步中'; }
+    return { cls, label, detail: (s && s.detail) || '', updated_ts: (s && s.updated_ts) || '', persisted_state: state };
+  }
+  async function loadReplicaTableStates(force) {
+    try {
+      const r = await requestJson('/api/replica/states', { method: 'GET' });
+      const d = r.data || {};
+      if (!d.ok || !Array.isArray(d.states)) return;
+      const next = {};
+      d.states.forEach(s => {
+        if (!s || !s.table) return;
+        const meta = persistedStateMeta(s);
+        if (replicaTableStates[s.table] && replicaTableStates[s.table].current) return;
+        next[s.table] = meta;
+        replicaTableResults[s.table] = {
+          kind: 'persisted',
+          label: meta.label,
+          detail: meta.detail
+        };
+      });
+      // Keep local states for tables without a persisted row (e.g. freshly added).
+      Object.keys(replicaTableStates).forEach(name => {
+        if (!next[name]) next[name] = replicaTableStates[name];
+      });
+      replicaTableStates = next;
+      lastReplicaStateSig = '';
+      renderReplicaTables();
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+    }
+  }
   function applyCompareEntriesToTables(d) {
     if (!d) return;
     const kind = d.kind || compareJobKind;
-    const map = {};
+    const map = Object.assign({}, replicaTableStates);
     (Array.isArray(d.entries) ? d.entries : []).forEach(e => {
       if (!e || !e.table) return;
+      delete replicaTableDetails[e.table];
       if (kind === 'diff') {
         const ds = diffEntryState(e);
         map[e.table] = ds;
@@ -2686,49 +2748,50 @@
       return;
     }
     const categoryOf = (st) => {
-      if (!st || (!st.label && !st.cls)) return 'pending';
-      if (st.cls === 'danger') return 'error';
-      if (st.cls === 'warn') return 'warn';
-      if (st.cls === 'ok') return 'ok';
-      if (st.cls === 'info' || st.current) return 'current';
-      return 'pending';
+      const label = st && st.label || '';
+      if (st && st.cls === 'danger') return 'error';
+      if (label === '失败' || label === '比对失败' || label === '同步失败') return 'error';
+      if (label === '不一致' || label === '已同步') return label === '已同步' ? 'synced' : 'warn';
+      if (st && st.cls === 'warn') return 'warn';
+      if (label === '一致' || label === '无差异') return 'ok';
+      if (label === '跳过') return 'skipped';
+      if (st && st.cls === 'ok') return 'ok';
+      return 'unknown';
     };
     const rows = replicaTables.map((t, idx) => {
       const isView = t.view === true || /VIEW/i.test(String(t.type || ''));
       const exists = t.replica !== false;
-      const st = replicaTableStates[t.name] || {};
+      const st = replicaTableStates[t.name] || { cls: 'neutral', label: '未知状态', detail: '' };
       const res = replicaTableResults[t.name] || null;
-      return { t, idx, isView, exists, st, res, cat: categoryOf(st) };
+      const prog = replicaTableProgress[t.name] || null;
+      return { t, idx, isView, exists, st, res, prog, cat: categoryOf(st) };
     });
-    const counts = { all: rows.length, ok: 0, warn: 0, error: 0, pending: 0 };
-    rows.forEach(r => {
-      if (r.cat === 'ok') counts.ok++;
-      else if (r.cat === 'warn') counts.warn++;
-      else if (r.cat === 'error') counts.error++;
-      else counts.pending++;
-    });
+    const counts = { all: rows.length, ok: 0, synced: 0, warn: 0, error: 0, unknown: 0 };
+    rows.forEach(r => { if (counts[r.cat] != null) counts[r.cat]++; });
     if (summary) {
       summary.innerHTML =
         '<span class="tag neutral">共 ' + rows.length + ' 个对象</span>' +
         '<span class="tag ok">一致 ' + counts.ok + '</span>' +
+        '<span class="tag ok">已同步 ' + counts.synced + '</span>' +
         '<span class="tag warn">不一致 ' + counts.warn + '</span>' +
         '<span class="tag danger">失败 ' + counts.error + '</span>' +
-        '<span class="tag neutral">待处理 ' + counts.pending + '</span>';
+        '<span class="tag neutral">未知 ' + counts.unknown + '</span>' +
+        (replicaSelected.size ? '<span class="tag info">已选 ' + replicaSelected.size + '</span>' : '');
     }
     if (chips) {
       const defs = [
-        ['all', '全部'], ['ok', '一致'], ['warn', '不一致'], ['error', '失败'], ['pending', '待处理']
+        ['all', '全部'], ['ok', '一致'], ['synced', '已同步'], ['warn', '不一致'],
+        ['error', '失败'], ['unknown', '未知']
       ];
       chips.innerHTML = defs.map(([key, label]) =>
         '<button class="chip' + (replicaUiFilter === key ? ' is-active' : '') +
-        '" data-replica-filter="' + key + '">' + label + ' ' + (counts[key] || 0) + '</button>'
+        '" data-replica-filter="' + key + '">' + label + ' ' + (key === 'all' ? counts.all : (counts[key] || 0)) + '</button>'
       ).join('');
     }
     const q = replicaUiSearch;
     const visible = rows.filter(r => {
       if (q && r.t.name.toLowerCase().indexOf(q) < 0) return false;
       if (replicaUiFilter === 'all') return true;
-      if (replicaUiFilter === 'pending') return r.cat === 'pending' || r.cat === 'current';
       return r.cat === replicaUiFilter;
     });
     if (!visible.length) {
@@ -2736,20 +2799,60 @@
       return;
     }
     host.innerHTML = visible.map(r => {
-      const { t, idx, isView, exists, st, res, cat } = r;
-      const stateCls = st.cls || 'neutral';
-      const stateLabel = st.label || '待处理';
-      const detail = st.detail || (isView ? '视图不参与数据同步；可比对查询结果' : '点击「比对」查看行数与内容差异');
+      const { t, idx, isView, exists, st, res, prog } = r;
+      let stateCls = st.cls || 'neutral';
+      let stateLabel = st.label || '未知状态';
+      const detail = st.detail || (isView ? '视图不参与数据同步；可比对查询结果' : '未比对/未同步');
       const expanded = !!replicaTableExpanded[t.name];
-      const resLine = res && res.detail && res.detail !== detail
-        ? '<div class="r-detail" style="margin-top:2px">' +
-          esc((res.kind === 'diff' ? '最近同步：' : res.kind === 'resync' ? '最近重建：' : '最近比对：') +
-              res.label + (res.detail ? ' · ' + res.detail : '')) + '</div>'
-        : '';
-      const inline = expanded
-        ? '<div class="replica-inline-detail">' + esc((res ? ((res.kind === 'diff' ? '最近同步：' : res.kind === 'resync' ? '最近重建：' : '最近比对：') + res.label + (res.detail ? '\n' + res.detail : '')) : '') + (res && res.detail ? '' : '') + (detail ? '\n当前状态：' + detail : '')) + '</div>'
-        : '';
-      return '<div class="replica-row' + (st.current ? ' is-current' : '') + '">' +
+      let progHtml = '';
+      if (prog) {
+        const pct = prog.total > 0 ? Math.min(100, Math.round((prog.done || 0) * 100 / prog.total))
+                                   : (prog.phase === 'completed' ? 100 : 8);
+        progHtml = '<div class="replica-row-progress">' +
+          '<div class="pr-text"><span>' + esc(prog.label || '比对中') + (prog.total > 0 ? ' ' + esc(prog.done || 0) + '/' + esc(prog.total) : '') + '</span>' +
+          '<span>' + pct + '%</span></div>' +
+          '<div class="bar"><div style="width:' + pct + '%' + (pct < 15 && prog.phase !== 'completed' ? ';opacity:.65' : '') + '"></div></div></div>';
+      }
+      let inline = '';
+      if (expanded) {
+        const planInfo = replicaTableDetails[t.name];
+        let detailParts = [];
+        if (res && res.detail && res.detail !== detail) {
+          detailParts.push('最近结果：' + res.label + (res.detail ? ' · ' + res.detail : ''));
+        }
+        if (replicaDetailLoading[t.name]) {
+          detailParts.push('正在计算差异详情（主库/从库逐行对比）…');
+        } else if (planInfo && planInfo.error && !planInfo.detail) {
+          detailParts.push('详情获取失败：' + planInfo.error);
+        } else if (planInfo && planInfo.detail) {
+          const p = planInfo.detail;
+          detailParts.push('主库 ' + (p.primary_rows != null ? p.primary_rows : '-') + ' 行 / 从库 ' +
+            (p.replica_rows != null ? p.replica_rows : '-') + ' 行 · 差异合计 ' +
+            (p.diff_rows != null ? p.diff_rows : 0) + ' 行（INSERT ' + (p.inserted || 0) +
+            ' / UPDATE ' + (p.updated || 0) + ' / DELETE ' + (p.deleted || 0) + '）' +
+            (p.structure_changed ? ' · 表结构不同，需要重建' : ''));
+          if (p.action === 'unchanged') detailParts.push('当前表数据一致，无需同步 SQL。');
+          if (p.skipped_view) detailParts.push('视图不参与同步。');
+          const sqls = Array.isArray(p.sql) ? p.sql : [];
+          if (sqls.length) {
+            const shown = sqls.slice(0, 30);
+            let sqlText = shown.join(';\n') + (sqls.length >= 30 ? ';' : '');
+            const totalSql = Number(p.sql_count || sqls.length);
+            if (totalSql > shown.length) sqlText += '\n-- 仅显示前 ' + shown.length + ' 条，共 ' + totalSql + ' 条，完整内容请使用「导出 SQL」';
+            detailParts.push('差异/同步 SQL 预览：');
+            const escText = esc(sqlText);
+            inline = '<div class="replica-inline-detail">' + esc(detailParts.join('\n')) +
+              '<pre class="replica-detail-pre">' + escText + '</pre></div>';
+          }
+        }
+        if (!inline) {
+          detailParts.push('当前状态：' + detail);
+          inline = '<div class="replica-inline-detail">' + esc(detailParts.join('\n')) + '</div>';
+        }
+      }
+      const checked = replicaSelected.has(t.name) ? ' checked' : '';
+      return '<div class="replica-row' + ((st.current || prog) ? ' is-current' : '') + '">' +
+        '<input type="checkbox" class="replica-check" data-select-idx="' + idx + '"' + checked + ' title="选择该表用于批量操作" />' +
         '<div class="replica-main">' +
           '<div class="replica-title">' +
             '<strong class="r-name">' + esc(t.name) + '</strong>' +
@@ -2757,17 +2860,25 @@
             '<span class="tag ' + (exists ? 'ok' : 'warn') + '">' + (exists ? '已存在' : '缺失') + '</span>' +
             '<span class="tag ' + esc(stateCls) + '">' + esc(stateLabel) + '</span>' +
           '</div>' +
+          progHtml +
           '<div class="r-detail">' + esc(detail) + '</div>' +
-          resLine + inline +
+          inline +
         '</div>' +
         '<div class="r-actions">' +
           '<button class="btn" data-compare-idx="' + idx + '">比对</button>' +
           (isView ? '' : '<button class="btn" data-diff-idx="' + idx + '">同步差异</button>') +
           '<button class="btn" data-detail-idx="' + idx + '">' + (expanded ? '收起详情' : '查看详情') + '</button>' +
+          '<button class="btn" data-export-idx="' + idx + '">导出 SQL</button>' +
           (isView ? '' : '<button class="btn danger" data-resync-idx="' + idx + '">重建</button>') +
         '</div>' +
       '</div>';
     }).join('');
+    host.querySelectorAll('[data-select-idx]').forEach(cb => cb.addEventListener('change', () => {
+      const t = replicaTables[Number(cb.dataset.selectIdx)];
+      if (!t) return;
+      if (cb.checked) replicaSelected.add(t.name); else replicaSelected.delete(t.name);
+      renderReplicaTables();
+    }));
     host.querySelectorAll('[data-compare-idx]').forEach(btn => btn.addEventListener('click', () => {
       const t = replicaTables[Number(btn.dataset.compareIdx)];
       if (t) compareReplicaTable(t.name);
@@ -2780,12 +2891,25 @@
       const t = replicaTables[Number(btn.dataset.resyncIdx)];
       if (t) resyncTable(t.name);
     }));
+    host.querySelectorAll('[data-export-idx]').forEach(btn => btn.addEventListener('click', () => {
+      const t = replicaTables[Number(btn.dataset.exportIdx)];
+      if (t) exportSyncSql({ table: t.name });
+    }));
     host.querySelectorAll('[data-detail-idx]').forEach(btn => btn.addEventListener('click', () => {
       const t = replicaTables[Number(btn.dataset.detailIdx)];
       if (!t) return;
-      replicaTableExpanded[t.name] = !replicaTableExpanded[t.name];
+      const open = !replicaTableExpanded[t.name];
+      replicaTableExpanded[t.name] = open;
+      if (open) loadTableDetail(t.name);
       renderReplicaTables();
     }));
+    const selAll = $('replicaSelectAll');
+    if (selAll) {
+      const visNames = visible.map(v => v.t.name);
+      const selectedVis = visNames.filter(n => replicaSelected.has(n));
+      selAll.checked = visNames.length > 0 && selectedVis.length === visNames.length;
+      selAll.indeterminate = selectedVis.length > 0 && selectedVis.length < visNames.length;
+    }
   }
   async function loadReplicaTables(showStatus) {
     if (replicaBusy) return;
@@ -2799,6 +2923,7 @@
         return;
       }
       replicaTables = Array.isArray(data.tables) ? data.tables : [];
+      await loadReplicaTableStates(true);
       renderReplicaTables();
       if (showStatus !== false) {
         const missing = replicaTables.filter(t => t.replica === false).length;
@@ -2811,6 +2936,85 @@
       if (e.message === 'unauthorized') return;
       $('replicaTableList').innerHTML = '<div class="empty-inline">加载表失败：' + esc(e.message) + '</div>';
       $('replicaMsg').textContent = '加载表失败：' + e.message;
+    }
+  }
+  function visibleReplicaTables() {
+    const q = replicaUiSearch;
+    const categoryOf = (st) => {
+      const label = st && st.label || '';
+      if (st && st.cls === 'danger') return 'error';
+      if (label === '失败' || label === '比对失败' || label === '同步失败') return 'error';
+      if (label === '不一致') return 'warn';
+      if (label === '已同步') return 'synced';
+      if (st && st.cls === 'warn') return 'warn';
+      if (label === '一致' || label === '无差异') return 'ok';
+      if (label === '跳过') return 'skipped';
+      if (st && st.cls === 'ok') return 'ok';
+      return 'unknown';
+    };
+    return replicaTables.filter(t => {
+      if (q && t.name.toLowerCase().indexOf(q) < 0) return false;
+      if (replicaUiFilter === 'all') return true;
+      const st = replicaTableStates[t.name] || {};
+      return categoryOf(st) === replicaUiFilter;
+    });
+  }
+  async function loadTableDetail(name) {
+    if (!name || replicaDetailLoading[name]) return;
+    if (replicaTableDetails[name] && !replicaTableDetails[name].error) return;
+    replicaDetailLoading[name] = true;
+    renderReplicaTables();
+    try {
+      const r = await requestJson('/api/replica/table_detail?table=' + encodeURIComponent(name), { method: 'GET' });
+      const d = r.data || {};
+      if (d.ok && d.detail) {
+        replicaTableDetails[name] = { detail: d.detail, error: '' };
+      } else {
+        replicaTableDetails[name] = { detail: d.detail || null, error: d.error || '获取详情失败' };
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      replicaTableDetails[name] = { detail: null, error: e.message || '获取详情失败' };
+    } finally {
+      replicaDetailLoading[name] = false;
+      renderReplicaTables();
+    }
+  }
+  async function exportSyncSql(payload) {
+    try {
+      $('replicaMsg').textContent = '正在生成同步 SQL…';
+      const r = await requestJson('/api/replica/export_sql', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {})
+      });
+      const d = r.data || {};
+      if (!d.ok && !d.sql) {
+        $('replicaMsg').textContent = '导出失败：' + (d.error || ('HTTP ' + r.status));
+        toast('导出失败：' + (d.error || ('HTTP ' + r.status)), 'danger');
+        return;
+      }
+      if (typeof d.sql !== 'string') {
+        $('replicaMsg').textContent = '导出失败：响应没有 SQL 内容';
+        return;
+      }
+      const blob = new Blob([d.sql], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = d.filename || 'uvdbproxy-sync.sql';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      const failed = (Array.isArray(d.tables) ? d.tables : []).filter(t => t.error);
+      $('replicaMsg').textContent = '已导出 ' + (d.filename || 'uvdbproxy-sync.sql') +
+        '（' + (d.statement_count || 0) + ' 条 SQL' + (failed.length ? '，' + failed.length + ' 个表出错' : '') + '）';
+      toast('同步 SQL 已导出', failed.length ? 'warn' : 'ok');
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('replicaMsg').textContent = '导出失败：' + e.message;
+      toast('导出失败：' + e.message, 'danger');
     }
   }
   function renderCompareItem(t) {
@@ -2851,6 +3055,7 @@
   function rememberCompareTables(tables) {
     (Array.isArray(tables) ? tables : []).forEach(t => {
       if (!t || !t.table) return;
+      delete replicaTableDetails[t.table];
       const cs = compareEntryState(t);
       replicaTableResults[t.table] = { kind: 'compare', label: cs.label, detail: cs.detail };
     });
@@ -2858,6 +3063,7 @@
   function rememberDiffTables(tables) {
     (Array.isArray(tables) ? tables : []).forEach(t => {
       if (!t || !t.table) return;
+      delete replicaTableDetails[t.table];
       const ds = diffEntryState(t);
       replicaTableResults[t.table] = { kind: 'diff', label: ds.label, detail: ds.detail };
     });
@@ -2865,6 +3071,7 @@
   function rememberResyncTables(tables) {
     (Array.isArray(tables) ? tables : []).forEach(t => {
       if (!t || !t.table) return;
+      delete replicaTableDetails[t.table];
       const bits = ['已复制 ' + (t.rows_copied != null ? t.rows_copied : 0) + ' 行'];
       if (t.error) bits.push('错误：' + t.error);
       if (t.compare) bits.push('复比：' + (t.compare.error ? ('错误 ' + t.compare.error) : (t.compare.equal ? '一致' : '不一致')));
@@ -2976,10 +3183,16 @@
     }
     return html;
   }
+  function clearReplicaProgress() {
+    replicaTableProgress = {};
+    compareJobScopeSingle = false;
+    compareJobScopeTables = [];
+  }
   function updateCompareProgress(d) {
     const wrap = $('compareProgressWrap');
     if (!wrap) return;
-    wrap.style.display = '';
+    const single = compareJobScopeSingle && compareJobScopeTables.length === 1;
+    wrap.style.display = single ? 'none' : '';
     if (d.kind) compareJobKind = d.kind;
     comparePaused = !!d.paused;
     const phase = d.phase || (d.active ? 'running' : 'idle');
@@ -2999,6 +3212,17 @@
     }
     const stopBtn = $('compareStop');
     if (stopBtn) stopBtn.disabled = !d.active;
+    // Per-table inline progress: single-table jobs only show it in their row.
+    const kindLabel = compareJobKind === 'diff' ? '同步中' : '比对中';
+    if (single) {
+      const name = compareJobScopeTables[0];
+      replicaTableProgress[name] = { label: kindLabel, done: done, total: total, phase: phase };
+      if (d.active && replicaTableStates[name] && replicaTableStates[name].current) {
+        replicaTableStates[name] = { cls: 'info', label: kindLabel, detail: '正在执行 ' + (compareJobKind === 'diff' ? '差异同步' : '数据比对') + '…', current: true };
+      }
+    } else if (d.active && d.current) {
+      replicaTableProgress[d.current] = { label: kindLabel + ' ' + d.current, done: done, total: total, phase: phase };
+    }
     applyCompareEntriesToTables(d);
     const entriesEl = $('compareEntries');
     if (entriesEl) {
@@ -3011,6 +3235,7 @@
         entriesEl.querySelectorAll('details').forEach((el, idx) => { if (openDetails.indexOf(idx) >= 0) el.open = true; });
       }
     }
+    renderReplicaTables();
   }
   function renderCompareFinal(d) {
     if (!d || !d.result || compareResultShown) return;
@@ -3019,6 +3244,19 @@
     const tables = Array.isArray(d.result.tables) ? d.result.tables : [];
     if (kind === 'diff') rememberDiffTables(tables);
     else rememberCompareTables(tables);
+    const map = Object.assign({}, replicaTableStates);
+    tables.forEach(t => {
+      if (!t || !t.table) return;
+      map[t.table] = kind === 'diff' ? diffEntryState(t) : compareEntryState(t);
+      delete replicaTableDetails[t.table];
+      delete map[t.table].current;
+    });
+    replicaTableStates = map;
+    lastReplicaStateSig = '';
+    if (compareJobScopeSingle) {
+      const wrap = $('compareProgressWrap');
+      if (wrap) wrap.style.display = 'none';
+    }
     renderReplicaTables();
     const cancelled = d.phase === 'cancelled' || d.result.cancelled;
     if (kind === 'diff') {
@@ -3042,14 +3280,25 @@
     }
     $('replicaResult').innerHTML = renderCompareResult(d.result);
   }
+  function finishCompareJob(d) {
+    compareJobRunning = false;
+    setReplicaBusy(false);
+    renderCompareFinal(d);
+    const wasSingle = compareJobScopeSingle;
+    replicaTableProgress = {};
+    compareJobScopeSingle = false;
+    compareJobScopeTables = [];
+    if (wasSingle) $('compareProgressWrap').style.display = 'none';
+    renderReplicaTables();
+    loadReplicaTableStates(true);
+  }
   function applyCompareSnapshot(c) {
     if (!c) return;
     if (c.phase === 'idle' && !c.active && !c.result) return;
+    if (c.active) compareJobRunning = true;
     updateCompareProgress(c);
     if (!c.active && c.result) {
-      compareJobRunning = false;
-      setReplicaBusy(false);
-      renderCompareFinal(c);
+      finishCompareJob(c);
     }
   }
   async function pollCompareStatus() {
@@ -3061,51 +3310,69 @@
         comparePollTimer = setTimeout(pollCompareStatus, 500);
         return;
       }
-      compareJobRunning = false;
-      setReplicaBusy(false);
-      renderCompareFinal(d);
+      finishCompareJob(d);
       await loadReplicaTables(false);
     } catch (e) {
       compareJobRunning = false;
       setReplicaBusy(false);
+      clearReplicaProgress();
       if (e.message !== 'unauthorized') $('replicaMsg').textContent = '读取比对进度失败：' + e.message;
     }
   }
-  async function startCompare(name) {
+  async function startCompare(opt) {
     if (compareJobRunning) return;
-    const body = name ? { table: name } : {};
+    let payload = { all: true };
+    let scope = [];
+    let singleName = '';
+    if (typeof opt === 'string') {
+      if (opt) { payload = { table: opt }; scope = [opt]; singleName = opt; }
+    } else if (opt && opt.table) {
+      payload = { table: opt.table }; scope = [opt.table]; singleName = opt.table;
+    } else if (opt && Array.isArray(opt.tables) && opt.tables.length) {
+      payload = { tables: opt.tables.slice() }; scope = opt.tables.slice();
+    }
     compareJobRunning = true;
     compareJobKind = 'compare';
-    if (name) {
-      delete replicaTableStates[name];
-      delete replicaTableResults[name];
-    } else {
-      replicaTableStates = {};
-      replicaTableResults = {};
+    compareJobScopeSingle = !!singleName;
+    compareJobScopeTables = scope;
+    replicaTableProgress = {};
+    scope.forEach(n => {
+      delete replicaTableDetails[n];
+      delete replicaTableResults[n];
+    });
+    Object.keys(replicaTableStates).forEach(n => {
+      if (replicaTableStates[n] && replicaTableStates[n].current) delete replicaTableStates[n];
+    });
+    if (singleName) {
+      replicaTableStates[singleName] = { cls: 'info', label: '比对中', detail: '正在比对表 ' + singleName + '…', current: true };
+      replicaTableProgress[singleName] = { label: '比对中', done: 0, total: 0, phase: 'running' };
     }
     lastReplicaStateSig = '';
     renderReplicaTables();
     compareResultShown = false;
     comparePaused = false;
     setReplicaBusy(true);
-    $('replicaMsg').textContent = name ? ('正在比对表 ' + name + '…') : '正在比对从库…';
+    $('replicaMsg').textContent = singleName ? ('正在比对表 ' + singleName + '…')
+      : (scope.length ? ('正在比对选中的 ' + scope.length + ' 个表…') : '正在比对全部表…');
     $('replicaResult').innerHTML = '';
-    $('compareProgressWrap').style.display = '';
+    $('compareProgressWrap').style.display = singleName ? 'none' : '';
     $('compareDetails').style.display = '';
     $('compareDetailsToggle').textContent = '收起详情';
     $('compareEntries').dataset.lastHtml = '';
     $('compareEntries').innerHTML = '<div class="empty-inline">准备中…</div>';
     $('compareBar').style.width = '0%';
     $('compareStateLabel').textContent = '比对中';
-    $('compareProgressText').textContent = '';
+    $('compareProgressText').textContent = singleName ? ('当前：' + singleName) : '';
     try {
       const r = await requestJson('/api/replica/compare/start', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
       });
       const d = r.data || {};
       if (!d.ok) {
         compareJobRunning = false;
         setReplicaBusy(false);
+        clearReplicaProgress();
+        renderReplicaTables();
         $('replicaMsg').textContent = '比对失败：' + (d.error || ('HTTP ' + r.status));
         return;
       }
@@ -3114,6 +3381,7 @@
     } catch (e) {
       compareJobRunning = false;
       setReplicaBusy(false);
+      clearReplicaProgress();
       if (e.message !== 'unauthorized') $('replicaMsg').textContent = '启动比对失败：' + e.message;
     }
   }
@@ -3266,34 +3534,61 @@
       if (e.message !== 'unauthorized') $('replicaMsg').textContent = '重试积压失败：' + e.message;
     }
   }
-  async function startDiffSync(tableName = '') {
+  async function startDiffSync(opt) {
     if (compareJobRunning) return;
+    let payload = { all: true };
+    let scope = [];
+    let singleName = '';
+    if (typeof opt === 'string') {
+      if (opt) { payload = { table: opt }; scope = [opt]; singleName = opt; }
+    } else if (opt && opt.table) {
+      payload = { table: opt.table }; scope = [opt.table]; singleName = opt.table;
+    } else if (opt && Array.isArray(opt.tables) && opt.tables.length) {
+      payload = { tables: opt.tables.slice() }; scope = opt.tables.slice();
+    }
     compareJobRunning = true;
     compareJobKind = 'diff';
-    replicaTableStates = {}; lastReplicaStateSig = '';
+    compareJobScopeSingle = !!singleName;
+    compareJobScopeTables = scope;
+    replicaTableProgress = {};
+    scope.forEach(n => {
+      delete replicaTableDetails[n];
+      delete replicaTableResults[n];
+    });
+    Object.keys(replicaTableStates).forEach(n => {
+      if (replicaTableStates[n] && replicaTableStates[n].current) delete replicaTableStates[n];
+    });
+    if (singleName) {
+      replicaTableStates[singleName] = { cls: 'info', label: '同步中', detail: '正在同步表 ' + singleName + ' 的差异…', current: true };
+      replicaTableProgress[singleName] = { label: '同步中', done: 0, total: 0, phase: 'running' };
+    }
+    lastReplicaStateSig = '';
     renderReplicaTables();
     compareResultShown = false;
     comparePaused = false;
     setReplicaBusy(true);
-    $('replicaMsg').textContent = tableName ? ('正在同步表 ' + tableName + ' 的差异…') : '正在同步差异…';
+    $('replicaMsg').textContent = singleName ? ('正在同步表 ' + singleName + ' 的差异…')
+      : (scope.length ? ('正在同步选中的 ' + scope.length + ' 个表…') : '正在同步全部表…');
     $('replicaResult').innerHTML = '';
-    $('compareProgressWrap').style.display = '';
+    $('compareProgressWrap').style.display = singleName ? 'none' : '';
     $('compareDetails').style.display = '';
     $('compareDetailsToggle').textContent = '收起详情';
     $('compareEntries').dataset.lastHtml = '';
     $('compareBar').style.width = '0%';
     $('compareStateLabel').textContent = '同步中';
-    $('compareProgressText').textContent = '';
+    $('compareProgressText').textContent = singleName ? ('当前：' + singleName) : '';
     $('compareEntries').innerHTML = '<div class="empty-inline">准备中…</div>';
     try {
       const r = await requestJson('/api/replica/diffsync/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(tableName ? { table: tableName } : {})
+        body: JSON.stringify(payload)
       });
       const d = r.data || {};
       if (!d.ok) {
         compareJobRunning = false;
         setReplicaBusy(false);
+        clearReplicaProgress();
+        renderReplicaTables();
         $('replicaMsg').textContent = '差异同步失败：' + (d.error || ('HTTP ' + r.status));
         return;
       }
@@ -3302,16 +3597,15 @@
     } catch (e) {
       compareJobRunning = false;
       setReplicaBusy(false);
+      clearReplicaProgress();
       if (e.message !== 'unauthorized') $('replicaMsg').textContent = '启动差异同步失败：' + e.message;
     }
   }
   function diffSyncAll() {
-    if (!confirm('确认同步差异？\n只重建结构不同的表；结构相同的表按主键增量同步行，相同的行不会改动，也不会 DROP 整表。')) return;
-    startDiffSync('');
+    startDiffSync({ all: true });
   }
   function diffSyncTable(name) {
-    if (!confirm('确认同步表 ' + name + ' 的差异？\n结构相同按主键增量同步行；结构不同会重建该表；视图会自动跳过。')) return;
-    startDiffSync(name);
+    startDiffSync(name ? { table: name } : { all: true });
   }
   function resyncAllTables() {
     if (!confirm('确认强制重建全部表？\n这会对所有表 DROP 后从主库重建，即使结构相同；通常应使用「同步差异」。')) return;
@@ -3389,7 +3683,10 @@
 
   // ---------- wiring ----------
   document.querySelectorAll('.nav-item').forEach(n => n.addEventListener('click', () => go(n.dataset.page)));
-  document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
+  document.querySelectorAll('[data-go]').forEach(el => el.addEventListener('click', ev => {
+    if (ev.target.closest('[data-go]') !== el) return;
+    go(el.dataset.go);
+  }));
 
   $('pauseProxy').addEventListener('click', () => {
     if (!confirm('确认关闭代理？\n仅关闭到测试从库的代理模式，所有 SQL 仍走 MySQL 主库，不影响主库直连；关闭后可以修改主库/从库配置。')) return;
@@ -3496,10 +3793,42 @@
     if (btn) skipPendingSql(btn.getAttribute('data-current-skip'));
   });
   $('pendingLoadMore').addEventListener('click', () => loadPendingSql(true));
+  function selectedReplicaTableNames() {
+    const names = [];
+    replicaTables.forEach(t => { if (replicaSelected.has(t.name)) names.push(t.name); });
+    return names;
+  }
+  $('replicaSelectAll').addEventListener('change', e => {
+    const vis = visibleReplicaTables();
+    if (e.target.checked) vis.forEach(t => replicaSelected.add(t.name));
+    else vis.forEach(t => replicaSelected.delete(t.name));
+    renderReplicaTables();
+  });
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
+  $('replicaCompareSelected').addEventListener('click', () => {
+    const names = selectedReplicaTableNames();
+    if (!names.length) { toast('请先勾选要比对表', 'warn'); return; }
+    startCompare({ tables: names });
+  });
   $('replicaDiffSync').addEventListener('click', diffSyncAll);
+  $('replicaDiffSyncSelected').addEventListener('click', () => {
+    const names = selectedReplicaTableNames();
+    if (!names.length) { toast('请先勾选要同步的表', 'warn'); return; }
+    startDiffSync({ tables: names });
+  });
+  $('replicaExportAll').addEventListener('click', () => exportSyncSql({ all: true }));
+  $('replicaExportSelected').addEventListener('click', () => {
+    const names = selectedReplicaTableNames();
+    if (!names.length) { toast('请先勾选要导出的表', 'warn'); return; }
+    exportSyncSql({ tables: names });
+  });
   $('replicaResyncAll').addEventListener('click', resyncAllTables);
-  setInterval(() => { if (currentPage === 'replica' && !document.hidden) loadPendingSql(); }, 4000);
+  setInterval(() => {
+    if (currentPage === 'replica' && !document.hidden) {
+      loadPendingSql();
+      if (!compareJobRunning && !replicaBusy) loadReplicaTableStates(true);
+    }
+  }, 4000);
 
   $('refreshBtn').addEventListener('click', () => {
     if (currentPage === 'overview') {

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "config.h"
 #include "upstream.h"
@@ -43,6 +44,24 @@ int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
                             const std::string& table, bool all,
                             std::string* body,
                             const ReplicaCompareControl* control = nullptr);
+int replica_handle_diffsync_tables(const Config& cfg, DiffLogger* logger,
+                                   const std::vector<std::string>& tables,
+                                   bool all, std::string* body,
+                                   const ReplicaCompareControl* control = nullptr);
+int replica_handle_recompare_tables_ex(const Config& cfg, DiffLogger* logger,
+                                       const std::vector<std::string>& tables,
+                                       std::string* body,
+                                       const ReplicaCompareControl* control);
+// Compute exact INSERT/UPDATE/DELETE counts and sample SQL for one table
+// without writing to either side (used by the per-table detail view). The
+// response body is JSON: {ok, table, inserted, updated, deleted, ...}.
+int replica_handle_table_detail(const Config& cfg, const std::string& table,
+                                std::string* body);
+// Generate a sync SQL script for the selected tables and return JSON
+// {ok, filename, sql, tables:[{table, action, inserted, updated, deleted, error}]}.
+int replica_handle_export_sql(const Config& cfg,
+                              const std::vector<std::string>& tables, bool all,
+                              std::string* body);
 
 int replica_handle_resync(const Config& cfg, DiffLogger* logger,
                           const std::string& table, bool all,

@@ -600,14 +600,24 @@ int replica_handle_tables(const Config& cfg, std::string* body) {
 int replica_handle_recompare(const Config& cfg, DiffLogger* logger,
                              const std::string& requested_table,
                              std::string* body) {
-  return replica_handle_recompare_ex(cfg, logger, requested_table, body,
-                                     nullptr);
+  std::vector<std::string> tables;
+  if (!requested_table.empty()) tables.push_back(requested_table);
+  return replica_handle_recompare_tables_ex(cfg, logger, tables, body, nullptr);
 }
 
 int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
                                 const std::string& requested_table,
                                 std::string* body,
                                 const ReplicaCompareControl* control) {
+  std::vector<std::string> tables;
+  if (!requested_table.empty()) tables.push_back(requested_table);
+  return replica_handle_recompare_tables_ex(cfg, logger, tables, body, control);
+}
+
+int replica_handle_recompare_tables_ex(const Config& cfg, DiffLogger* logger,
+                                       const std::vector<std::string>& requested_tables,
+                                       std::string* body,
+                                       const ReplicaCompareControl* control) {
   std::lock_guard<std::mutex> lock(g_replica_ops_mu);
   UpstreamConnection primary;
   UpstreamConnection replica;
@@ -630,17 +640,24 @@ int replica_handle_recompare_ex(const Config& cfg, DiffLogger* logger,
   }
 
   std::vector<std::string> targets;
-  if (!requested_table.empty()) {
-    if (!contains(ptables, requested_table)) {
-      CompareEntry e;
-      e.table = requested_table;
-      e.primary_exists = false;
-      e.error = "table not found on primary";
-      audit(logger, "recompare", requested_table, 0, "error", e.error);
-      *body = "{\"ok\":true,\"tables\":[" + compare_entry_json(e) + "]}";
-      return 200;
+  if (!requested_tables.empty()) {
+    for (const std::string& requested_table : requested_tables) {
+      if (!contains(ptables, requested_table)) {
+        if (requested_tables.size() == 1) {
+          CompareEntry e;
+          e.table = requested_table;
+          e.primary_exists = false;
+          e.error = "table not found on primary";
+          audit(logger, "recompare", requested_table, 0, "error", e.error);
+          *body = "{\"ok\":true,\"tables\":[" + compare_entry_json(e) + "]}";
+          return 200;
+        }
+        *body = "{\"ok\":false,\"error\":" +
+                json_quote("table not found on primary: " + requested_table) + "}";
+        return 400;
+      }
+      targets.push_back(requested_table);
     }
-    targets.push_back(requested_table);
   } else {
     targets = ptables;
   }
@@ -1063,12 +1080,284 @@ bool sync_rows_diff(UpstreamConnection& primary, UpstreamConnection& replica,
   return true;
 }
 
+struct SyncPlan {
+  std::string table;
+  std::string action = "unchanged";
+  bool skipped_view = false;
+  bool structure_changed = false;
+  uint64_t primary_rows = 0;
+  uint64_t replica_rows = 0;
+  uint64_t inserted = 0;
+  uint64_t updated = 0;
+  uint64_t deleted = 0;
+  std::vector<std::string> statements;
+  std::string error;
+};
+
+std::string qualified_table(const Config& cfg, const std::string& table) {
+  return quote_ident(dest_db(cfg)) + "." + quote_ident(table);
+}
+
+std::string make_insert_sql(UpstreamConnection& replica,
+                            const std::string& qualified,
+                            const std::vector<std::string>& cols,
+                            const Row& row) {
+  std::string sql = "INSERT INTO " + qualified + " (";
+  for (std::size_t i = 0; i < cols.size(); ++i) {
+    if (i) sql += ",";
+    sql += quote_ident(cols[i]);
+  }
+  sql += ") VALUES (";
+  for (std::size_t i = 0; i < cols.size(); ++i) {
+    if (i) sql += ",";
+    const Cell empty;
+    sql += sql_literal(replica, i < row.cells.size() ? row.cells[i] : empty);
+  }
+  sql += ")";
+  return sql;
+}
+
+SyncPlan build_sync_plan(UpstreamConnection& primary,
+                         UpstreamConnection& replica, const Config& cfg,
+                         const std::string& table, bool collect_sql) {
+  SyncPlan plan;
+  plan.table = table;
+  const std::string sdb = source_db(cfg);
+  const std::string ddb = dest_db(cfg);
+  const std::string qualified = qualified_table(cfg, table);
+  std::string err;
+
+  std::string pddl;
+  if (!fetch_create_table(primary, sdb, table, &pddl, nullptr, &err)) {
+    plan.error = "primary SHOW CREATE TABLE failed: " + err;
+    return plan;
+  }
+
+  std::string rddl;
+  uint16_t rcode = 0;
+  std::string rerr;
+  bool has_replica = fetch_create_table(replica, ddb, table, &rddl, &rcode, &rerr);
+  if (!has_replica) {
+    if (rcode == 1146 || rerr.find("1146") != std::string::npos) {
+      rerr.clear();
+    } else {
+      plan.error = "replica SHOW CREATE TABLE failed: " + rerr;
+      return plan;
+    }
+  }
+
+  QueryResult cols_q = primary.run_query("SHOW COLUMNS FROM " + quote_ident(table),
+                                         sdb, nullptr);
+  if (!cols_q.ok) {
+    plan.error = "primary SHOW COLUMNS failed: " + error_text(cols_q);
+    return plan;
+  }
+  std::vector<std::string> cols;
+  for (const Row& row : cols_q.rows) {
+    if (!row.cells.empty() && !row.cells[0].is_null)
+      cols.push_back(row.cells[0].value);
+  }
+  if (cols.empty()) {
+    plan.error = "table has no columns";
+    return plan;
+  }
+
+  bool structure_same = false;
+  if (has_replica) {
+    std::string serr;
+    const std::string p_sig = schema_signature(primary, sdb, table, &serr);
+    const std::string r_sig = schema_signature(replica, ddb, table, &serr);
+    structure_same = !p_sig.empty() && p_sig == r_sig;
+  }
+  QueryResult pcount;
+  if (fetch_count(primary, sdb, table, &plan.primary_rows, &err)) {
+    // count fetched
+  } else {
+    plan.error = "primary: " + err;
+    return plan;
+  }
+  if (has_replica) {
+    uint64_t n = 0;
+    if (fetch_count(replica, ddb, table, &n, &err)) plan.replica_rows = n;
+  }
+
+  if (!has_replica || !structure_same) {
+    plan.structure_changed = has_replica;
+    plan.action = has_replica ? "structure_recreated" : "created";
+    QueryResult prows;
+    if (!run_sql(primary, "SELECT * FROM " + quote_ident(table), sdb, &prows,
+                 &err)) {
+      plan.error = "primary SELECT failed: " + err;
+      return plan;
+    }
+    plan.primary_rows = prows.rows.size();
+    plan.inserted = prows.rows.size();
+    if (collect_sql) {
+      if (has_replica) plan.statements.push_back("DROP TABLE IF EXISTS " + qualified);
+      plan.statements.push_back(pddl);
+      for (const Row& row : prows.rows) {
+        plan.statements.push_back(make_insert_sql(replica, qualified, cols, row));
+      }
+    }
+    return plan;
+  }
+
+  QueryResult prows;
+  QueryResult rrows;
+  if (!run_sql(primary, "SELECT * FROM " + quote_ident(table), sdb, &prows,
+               &err)) {
+    plan.error = "primary SELECT failed: " + err;
+    return plan;
+  }
+  if (!run_sql(replica, "SELECT * FROM " + quote_ident(table), ddb, &rrows,
+               &err)) {
+    plan.error = "replica SELECT failed: " + err;
+    return plan;
+  }
+  plan.primary_rows = prows.rows.size();
+  plan.replica_rows = rrows.rows.size();
+  std::vector<std::string> ps;
+  std::vector<std::string> rs;
+  for (const Row& r : prows.rows) ps.push_back(row_signature(r));
+  for (const Row& r : rrows.rows) rs.push_back(row_signature(r));
+  std::sort(ps.begin(), ps.end());
+  std::sort(rs.begin(), rs.end());
+  if (ps == rs) return plan;
+
+  std::vector<std::string> keys;
+  if (!fetch_primary_key_columns(primary, sdb, table, &keys, &err)) {
+    plan.error = "primary key lookup failed: " + err;
+    return plan;
+  }
+  if (keys.empty()) {
+    plan.inserted = prows.rows.size();
+    plan.deleted = rrows.rows.size();
+    plan.action = "rows_synced";
+    if (collect_sql) {
+      plan.statements.push_back("DELETE FROM " + qualified);
+      for (const Row& row : prows.rows) {
+        plan.statements.push_back(make_insert_sql(replica, qualified, cols, row));
+      }
+    }
+    return plan;
+  }
+  std::vector<std::size_t> key_idx;
+  for (const std::string& k : keys) {
+    std::size_t idx = cols.size();
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+      if (cols[i] == k) { idx = i; break; }
+    }
+    if (idx == cols.size()) {
+      plan.error = "primary key column not found: " + k;
+      return plan;
+    }
+    key_idx.push_back(idx);
+  }
+  std::map<std::string, Row> rmap;
+  for (const Row& r : rrows.rows) rmap[row_key(r, key_idx)] = r;
+  std::set<std::string> seen;
+  for (const Row& r : prows.rows) {
+    const std::string k = row_key(r, key_idx);
+    seen.insert(k);
+    auto it = rmap.find(k);
+    if (it == rmap.end()) {
+      plan.statements.push_back(make_insert_sql(replica, qualified, cols, r));
+      ++plan.inserted;
+      continue;
+    }
+    bool same = r.cells.size() == it->second.cells.size();
+    if (same) {
+      for (std::size_t i = 0; i < r.cells.size(); ++i) {
+        if (r.cells[i].is_null != it->second.cells[i].is_null ||
+            (!r.cells[i].is_null && r.cells[i].value != it->second.cells[i].value)) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) continue;
+    // A primary row exists but differs; treat as update with key predicate.
+    std::string sql = "UPDATE " + qualified + " SET ";
+    bool first = true;
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+      if (std::find(key_idx.begin(), key_idx.end(), i) != key_idx.end()) continue;
+      if (!first) sql += ",";
+      first = false;
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" +
+             sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    if (first) continue;
+    sql += " WHERE ";
+    for (std::size_t j = 0; j < key_idx.size(); ++j) {
+      if (j) sql += " AND ";
+      const std::size_t i = key_idx[j];
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" +
+             sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    plan.statements.push_back(sql);
+    ++plan.updated;
+  }
+  for (const auto& kv : rmap) {
+    if (seen.find(kv.first) != seen.end()) continue;
+    const Row& r = kv.second;
+    std::string sql = "DELETE FROM " + qualified + " WHERE ";
+    for (std::size_t j = 0; j < key_idx.size(); ++j) {
+      if (j) sql += " AND ";
+      const std::size_t i = key_idx[j];
+      const Cell empty;
+      sql += quote_ident(cols[i]) + "=" +
+             sql_literal(replica, i < r.cells.size() ? r.cells[i] : empty);
+    }
+    plan.statements.push_back(sql);
+    ++plan.deleted;
+  }
+  plan.action = "rows_synced";
+  return plan;
+}
+
+std::string sync_plan_json(const SyncPlan& p, std::size_t max_statements) {
+  std::ostringstream os;
+  os << "{\"table\":" << json_quote(p.table)
+     << ",\"action\":" << json_quote(p.action)
+     << ",\"skipped_view\":" << (p.skipped_view ? "true" : "false")
+     << ",\"structure_changed\":" << (p.structure_changed ? "true" : "false")
+     << ",\"primary_rows\":" << p.primary_rows
+     << ",\"replica_rows\":" << p.replica_rows
+     << ",\"inserted\":" << p.inserted
+     << ",\"updated\":" << p.updated
+     << ",\"deleted\":" << p.deleted
+     << ",\"diff_rows\":" << (p.inserted + p.updated + p.deleted)
+     << ",\"sql_count\":" << p.statements.size()
+     << ",\"sql\":[";
+  const std::size_t n = max_statements == 0
+                            ? p.statements.size()
+                            : std::min(max_statements, p.statements.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i) os << ",";
+    os << json_quote(p.statements[i]);
+  }
+  os << "],\"error\":" << (p.error.empty() ? "null" : json_quote(p.error))
+     << "}";
+  return os.str();
+}
+
 }  // namespace
 
 int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
                             const std::string& requested_table, bool all,
                             std::string* body,
                             const ReplicaCompareControl* control) {
+  std::vector<std::string> tables;
+  if (!requested_table.empty()) tables.push_back(requested_table);
+  return replica_handle_diffsync_tables(cfg, logger, tables, all, body, control);
+}
+
+int replica_handle_diffsync_tables(const Config& cfg, DiffLogger* logger,
+                                   const std::vector<std::string>& tables,
+                                   bool all, std::string* body,
+                                   const ReplicaCompareControl* control) {
   std::lock_guard<std::mutex> lock(g_replica_ops_mu);
   if (replica_same_target(cfg)) {
     *body = "{\"ok\":false,\"error\":\"拒绝同步：主库和从库指向同一个 host:port 和数据库\"}";
@@ -1093,14 +1382,17 @@ int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
   std::map<std::string, std::string> ptypes;
   if (!fetch_table_types(primary, sdb, &ptypes, &err)) ptypes.clear();
   std::vector<std::string> targets;
-  if (all || requested_table.empty()) {
+  if (all || tables.empty()) {
     targets = ptables;
   } else {
-    if (!contains(ptables, requested_table)) {
-      *body = "{\"ok\":false,\"error\":\"table not found on primary\"}";
-      return 400;
+    for (const std::string& table : tables) {
+      if (!contains(ptables, table)) {
+        *body = "{\"ok\":false,\"error\":" +
+                json_quote("table not found on primary: " + table) + "}";
+        return 400;
+      }
+      targets.push_back(table);
     }
-    targets.push_back(requested_table);
   }
   const int total = static_cast<int>(targets.size());
   if (control && control->on_progress) {
@@ -1207,6 +1499,149 @@ int replica_handle_diffsync(const Config& cfg, DiffLogger* logger,
   if (control && control->on_progress) {
     control->on_progress("done", done, total, "", "");
   }
+  return 200;
+}
+
+int replica_handle_table_detail(const Config& cfg, const std::string& table,
+                                std::string* body) {
+  if (table.empty()) {
+    *body = "{\"ok\":false,\"error\":\"table 不能为空\"}";
+    return 400;
+  }
+  std::lock_guard<std::mutex> lock(g_replica_ops_mu);
+  UpstreamConnection primary;
+  UpstreamConnection replica;
+  std::string err;
+  if (!connect_primary(cfg, &primary, &err)) {
+    *body = "{\"ok\":false,\"error\":" + json_quote(err) + "}";
+    return 500;
+  }
+  std::vector<std::string> ptables;
+  if (!fetch_tables(primary, source_db(cfg), &ptables, &err)) {
+    *body = "{\"ok\":false,\"error\":" +
+            json_quote("primary SHOW TABLES failed: " + err) + "}";
+    return 500;
+  }
+  if (!contains(ptables, table)) {
+    *body = "{\"ok\":false,\"error\":\"table not found on primary\"}";
+    return 404;
+  }
+  std::map<std::string, std::string> ptypes;
+  fetch_table_types(primary, source_db(cfg), &ptypes, &err);
+  SyncPlan plan;
+  plan.table = table;
+  auto tit = ptypes.find(table);
+  if (tit != ptypes.end() && is_view_type(tit->second)) {
+    plan.skipped_view = true;
+    plan.action = "skipped_view";
+  } else {
+    if (!connect_replica(cfg, &replica, &err)) {
+      *body = "{\"ok\":false,\"error\":" + json_quote(err) + "}";
+      return 500;
+    }
+    plan = build_sync_plan(primary, replica, cfg, table, true);
+  }
+  if (!plan.error.empty()) {
+    *body = "{\"ok\":false,\"table\":" + json_quote(table) +
+            ",\"error\":" + json_quote(plan.error) +
+            ",\"detail\":" + sync_plan_json(plan, 200) + "}";
+    return 200;
+  }
+  *body = "{\"ok\":true,\"detail\":" + sync_plan_json(plan, 200) + "}";
+  return 200;
+}
+
+int replica_handle_export_sql(const Config& cfg,
+                              const std::vector<std::string>& tables, bool all,
+                              std::string* body) {
+  std::lock_guard<std::mutex> lock(g_replica_ops_mu);
+  UpstreamConnection primary;
+  UpstreamConnection replica;
+  std::string err;
+  if (!connect_primary(cfg, &primary, &err) ||
+      !connect_replica(cfg, &replica, &err)) {
+    *body = "{\"ok\":false,\"error\":" + json_quote(err) + "}";
+    return 500;
+  }
+  const std::string sdb = source_db(cfg);
+  std::vector<std::string> ptables;
+  if (!fetch_tables(primary, sdb, &ptables, &err)) {
+    *body = "{\"ok\":false,\"error\":" +
+            json_quote("primary SHOW TABLES failed: " + err) + "}";
+    return 500;
+  }
+  std::map<std::string, std::string> ptypes;
+  fetch_table_types(primary, sdb, &ptypes, &err);
+  std::vector<std::string> targets;
+  if (all || tables.empty()) {
+    targets = ptables;
+  } else {
+    for (const std::string& t : tables) {
+      if (!contains(ptables, t)) {
+        *body = "{\"ok\":false,\"error\":" +
+                json_quote("table not found on primary: " + t) + "}";
+        return 400;
+      }
+      targets.push_back(t);
+    }
+  }
+  std::ostringstream script;
+  script << "-- uvdbproxy sync SQL generated at " << iso8601_now() << "\n";
+  script << "-- primary db: " << sdb << "  replica db: " << dest_db(cfg) << "\n";
+  script << "-- tables: " << targets.size() << "\n\n";
+  script << "SET FOREIGN_KEY_CHECKS=0;\n\n";
+  std::ostringstream summary;
+  summary << "[";
+  bool first_summary = true;
+  uint64_t total_statements = 0;
+  bool any_failed = false;
+  for (const std::string& table : targets) {
+    SyncPlan plan;
+    plan.table = table;
+    auto tit = ptypes.find(table);
+    if (tit != ptypes.end() && is_view_type(tit->second)) {
+      plan.skipped_view = true;
+      plan.action = "skipped_view";
+    } else {
+      plan = build_sync_plan(primary, replica, cfg, table, true);
+    }
+    script << "-- table: " << table << " (action=" << plan.action
+           << ", primary_rows=" << plan.primary_rows
+           << ", replica_rows=" << plan.replica_rows
+           << ", inserted=" << plan.inserted
+           << ", updated=" << plan.updated
+           << ", deleted=" << plan.deleted << ")\n";
+    if (!plan.error.empty()) {
+      any_failed = true;
+      script << "-- ERROR: " << plan.error << "\n\n";
+    } else if (plan.skipped_view) {
+      script << "-- VIEW skipped (views are not synced)\n\n";
+    } else if (plan.statements.empty()) {
+      script << "-- no changes needed\n\n";
+    } else {
+      for (const std::string& stmt : plan.statements) {
+        script << stmt << ";\n";
+        ++total_statements;
+      }
+      script << "\n";
+    }
+    if (!first_summary) summary << ",";
+    first_summary = false;
+    summary << sync_plan_json(plan, 0);
+  }
+  summary << "]";
+  script << "SET FOREIGN_KEY_CHECKS=1;\n";
+  std::string stamp = iso8601_now();
+  for (char& c : stamp) {
+    if (c == ':' || c == '-' || c == '.' || c == 'T' || c == 'Z') c = '_';
+  }
+  std::ostringstream os;
+  os << "{\"ok\":" << (any_failed ? "false" : "true")
+     << ",\"filename\":" << json_quote("uvdbproxy-sync-" + stamp + ".sql")
+     << ",\"statement_count\":" << total_statements
+     << ",\"sql\":" << json_quote(script.str())
+     << ",\"tables\":" << summary.str() << "}";
+  *body = os.str();
   return 200;
 }
 
