@@ -191,8 +191,10 @@ class WorkItem {
   // Raw SET SESSION sql_mode statement from this client session, applied to a
   // newly opened upstream connection before its first statement.
   std::string session_sql_mode_sql;
+  std::string pre_sql;  // executed on the same upstream connection first
   std::shared_ptr<CancelToken> cancel;  // may be null (never cancels)
   uint64_t elapsed_ms = 0;  // worker-measured upstream execution time
+  bool pre_sql_ok = false;
   bool write_link = false;  // uses the dedicated write connection
   QueryResult result;
   bool connect_failed = false;
@@ -271,6 +273,14 @@ struct MirrorJob {
   bool record_emitted = false;
   bool batch = false;
   std::vector<std::string> batch_sqls;
+  // Live transaction mirroring: a statement executed on the same replica
+  // write connection while the client transaction is open.
+  bool tx_read = false;
+  bool tx_control = false;
+  bool tx_close_after = false;
+  std::string exec_sql;  // mirror SQL when it differs from the recorded SQL
+  std::string pre_sql;   // lazy BEGIN executed before the main statement
+  bool pre_sql_ok = false;
   std::shared_ptr<CancelToken> cancel;
   uint64_t started_ms = 0;
   uint64_t elapsed_ms = 0;
@@ -323,6 +333,9 @@ class ClientSession {
   void on_write_mysql_done();
 
   void start_mirror(const std::shared_ptr<MirrorJob>& job);
+  void start_tx_read_mirror();
+  bool start_tx_control_mirror(const std::string& exec_sql, bool pre_begin,
+                               bool close_after);
   void pump_mirror();
   void on_mirror_done(WorkItem* item);
   void after_write_mirror_result(const QueryResult& result,
@@ -402,14 +415,16 @@ class ClientSession {
   std::string current_db_;
   uint32_t connection_key_ = 0;
 
-  // Explicit BEGIN/START TRANSACTION toggles this; while set, statements
-  // are primary-only so an uncommitted write is never mirrored to the replica.
+  // Explicit BEGIN/START TRANSACTION toggles this. Transaction statements
+  // (reads/writes/savepoints/commit/rollback) are mirrored live on the same
+  // replica write connection while the transaction is open.
   bool in_transaction_ = false;
-  // Explicit transactions and SET autocommit=0 buffer their writes until
-  // COMMIT, then replay the effective statements on the replica in order.
-  // This gives savepoint/rollback semantics without relying on replica support.
+  // Explicit transactions and SET autocommit=0 keep this set.
   bool tx_buffer_mode_ = false;
   bool autocommit_off_ = false;
+  // The replica write connection currently has an open BEGIN transaction.
+  bool mirror_tx_open_ = false;
+  bool cmd_is_tx_read_ = false;
   std::vector<std::string> tx_buffer_;
   std::size_t tx_buffer_bytes_ = 0;
   std::vector<std::pair<std::string, std::size_t>> tx_savepoints_;

@@ -182,6 +182,14 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
               it->conn->run_query(it->session_sql_mode_sql, it->db, nullptr);
           if (!it->result.ok) return;
         }
+        if (!it->pre_sql.empty()) {
+          QueryResult pre = it->conn->run_query(it->pre_sql, it->db, nullptr);
+          if (!pre.ok) {
+            it->result = std::move(pre);
+            return;
+          }
+          it->pre_sql_ok = true;
+        }
         if (it->prepare_only) {
           it->result = it->conn->prepare_metadata(it->sql, it->db);
           return;
@@ -785,6 +793,7 @@ void ClientSession::on_config_updated() {
     primary_.conn.reset(new UpstreamConnection());
     mirror_.conn.reset(new UpstreamConnection());
     mirror_read_.conn.reset(new UpstreamConnection());
+    mirror_tx_open_ = false;
     config_refresh_pending_ = false;
   } else {
     // Apply the new backend snapshot on the next command boundary; in-flight
@@ -919,7 +928,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.31 only speaks mysql_native_password. A client that asks for another
+  // 0.2.32 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1028,7 +1037,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.31; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.32; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1140,7 +1149,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.31");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.32");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1153,7 +1162,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.31");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.32");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1164,7 +1173,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.31 "
+                "this command is not supported by uvdbproxy 0.2.32 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1243,6 +1252,7 @@ void ClientSession::start_command() {
   pending_outbox_sqls_.clear();
   pending_outbox_ddl_ = false;
   completed_outbox_tx_id_.clear();
+  cmd_is_tx_read_ = false;
   read_job_.reset();
   write_job_.reset();
 
@@ -1352,8 +1362,9 @@ void ClientSession::start_command() {
   }
   if (cmd_is_read_ && cmd_route_.dual &&
       (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
-    cmd_route_.dual = false;
-    cmd_route_.reason = "inside transaction";
+    // Reads inside a transaction are mirrored live on the replica write
+    // connection (same transaction snapshot), synchronously after MySQL.
+    cmd_is_tx_read_ = true;
   }
 
   if (tx_buffer_mode_ && !cmd_is_read_ && is_dml_keyword(first_kw) &&
@@ -1368,7 +1379,7 @@ void ClientSession::start_command() {
     return;
   }
   if (cmd_is_read_) {
-    if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
+    if (!cmd_is_tx_read_ && !ctx_->wodenbase_failed() && cmd_route_.dual) {
       // Only target-database reads are mirrored. SHOW DATABASES, SHOW
       // VARIABLES, SELECT 1 and other global statements are answered by MySQL.
       read_job_ = std::make_shared<MirrorJob>();
@@ -1595,6 +1606,10 @@ void ClientSession::on_read_mysql_done() {
     finish_command();
     return;
   }
+  if (cmd_is_tx_read_ && !ctx_->wodenbase_failed()) {
+    start_tx_read_mirror();
+    return;
+  }
   if (!read_job_) {
     // Failed mode (or mirror disabled): MySQL is the only backend.
     const bool locked = ctx_->replica_locked();
@@ -1680,201 +1695,168 @@ void ClientSession::on_write_mysql_done() {
       (out_kw == "START" && out_lower.find("transaction") != std::string::npos);
   const bool out_commit = out_kw == "COMMIT" && !out_rollback_to;
   const bool out_rollback = out_kw == "ROLLBACK" && !out_rollback_to;
+  const bool out_savepoint = out_kw == "SAVEPOINT";
+  const bool out_release = out_kw == "RELEASE";
   const int ac = parse_autocommit_setting(out_lower);
+  bool tx_ddl_ends = false;
 
-  // SET autocommit=0/1: primary-only; writes are buffered until COMMIT or
-  // until SET autocommit=1 (which implicitly commits).
+  // SET autocommit=0/1: primary-only. Transaction statements are mirrored
+  // live on the replica write connection; the replica BEGIN is opened lazily
+  // before the first transactional statement.
   if (ac == 0) {
     emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                    write_primary_.affected_rows, std::string());
+                    write_primary_.affected_rows,
+                    "未镜像：会话事务设置（从库事务随首条事务内语句同步开启）");
     if (!autocommit_off_) {
       autocommit_off_ = true;
       tx_buffer_mode_ = true;
       tx_buffer_.clear();
       tx_buffer_bytes_ = 0;
       tx_savepoints_.clear();
+      mirror_tx_open_ = false;
+      in_transaction_ = false;
     }
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
   }
-  if (ac == 1) {
-    if (autocommit_off_) {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      autocommit_off_ = false;
-      const bool had_buffer = !tx_buffer_.empty();
-      tx_buffer_mode_ = false;
-      tx_savepoints_.clear();
-      if (had_buffer && !ctx_->wodenbase_failed()) {
-        start_tx_buffer_replay("SET autocommit=1 flush");
-      } else {
-        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
-        tx_buffer_.clear();
-      tx_buffer_bytes_ = 0;
-        send_result(cmd_.seq, write_primary_);
-        finish_command();
-      }
-      return;
-    }
-  }
-
-  if (tx_buffer_mode_) {
-    if (out_kw == "SAVEPOINT") {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      const std::string name = last_sql_identifier(cmd_.sql);
-      if (!name.empty()) {
-        for (auto it = tx_savepoints_.begin();
-             it != tx_savepoints_.end();) {
-          if (it->first == name) it = tx_savepoints_.erase(it);
-          else ++it;
-        }
-        tx_savepoints_.push_back({name, tx_buffer_.size()});
-      }
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-    if (out_rollback_to) {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      const std::string name = last_sql_identifier(cmd_.sql);
-      for (auto it = tx_savepoints_.rbegin();
-           it != tx_savepoints_.rend(); ++it) {
-        if (it->first == name) {
-          tx_buffer_.resize(it->second);
-          tx_buffer_bytes_ = 0;
-          for (const std::string& buffered_sql : tx_buffer_) {
-            tx_buffer_bytes_ += buffered_sql.size();
-          }
-          const std::size_t keep = it->second;
-          tx_savepoints_.erase(
-              std::remove_if(tx_savepoints_.begin(), tx_savepoints_.end(),
-                             [keep](const std::pair<std::string, std::size_t>& p) {
-                               return p.second > keep;
-                             }),
-              tx_savepoints_.end());
-          break;
-        }
-      }
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-    if (out_kw == "RELEASE") {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      const std::string name = last_sql_identifier(cmd_.sql);
-      tx_savepoints_.erase(
-          std::remove_if(tx_savepoints_.begin(), tx_savepoints_.end(),
-                         [&name](const std::pair<std::string, std::size_t>& p) {
-                           return p.first == name;
-                         }),
-          tx_savepoints_.end());
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-    if (out_tx_start) {
-      // A new explicit transaction; discard any pending buffer from an
-      // implicit one (the primary already committed it).
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      if (ctx_->wodenbase_failed() && !tx_buffer_.empty()) {
-        emit_skipped_batch(tx_buffer_);
-      }
-      tx_buffer_.clear();
-      tx_buffer_bytes_ = 0;
-      tx_savepoints_.clear();
-      in_transaction_ = true;
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-    if (out_commit) {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      const bool had_buffer = !tx_buffer_.empty();
-      if (!autocommit_off_) {
-        tx_buffer_mode_ = false;
-        in_transaction_ = false;
-      }
-      tx_savepoints_.clear();
-      if (had_buffer && !ctx_->wodenbase_failed()) {
-        start_tx_buffer_replay("COMMIT flush");
-      } else {
-        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
-        tx_buffer_.clear();
-      tx_buffer_bytes_ = 0;
-        send_result(cmd_.seq, write_primary_);
-        finish_command();
-      }
-      return;
-    }
-    if (out_rollback) {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      tx_buffer_.clear();
-      tx_buffer_bytes_ = 0;
-      tx_savepoints_.clear();
-      if (!autocommit_off_) {
-        tx_buffer_mode_ = false;
-        in_transaction_ = false;
-      }
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-    if (is_ddl_keyword(out_kw) &&
-        out_lower.find("temporary") == std::string::npos) {
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      if (cmd_route_.dual && !ctx_->wodenbase_failed()) {
-        pending_mirror_sql_.clear();
-        tx_buffer_bytes_ += cmd_.sql.size();
-        tx_buffer_.push_back(cmd_.sql);
-      }
-      tx_savepoints_.clear();
-      if (!autocommit_off_) {
-        tx_buffer_mode_ = false;
-        in_transaction_ = false;
-      }
-      if (!tx_buffer_.empty() && !ctx_->wodenbase_failed()) {
-        start_tx_buffer_replay("DDL flush");
-      } else {
-        if (ctx_->wodenbase_failed()) emit_skipped_batch(tx_buffer_);
-        tx_buffer_.clear();
-        tx_buffer_bytes_ = 0;
-        send_result(cmd_.seq, write_primary_);
-        finish_command();
-      }
-      return;
-    }
-    if (is_dml_keyword(out_kw) && cmd_route_.dual &&
-        !ctx_->wodenbase_failed()) {
-      std::string buffered =
-          pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
-      pending_mirror_sql_.clear();
-      tx_buffer_bytes_ += buffered.size();
-      tx_buffer_.push_back(std::move(buffered));
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                      write_primary_.affected_rows, std::string());
-      send_result(cmd_.seq, write_primary_);
-      finish_command();
-      return;
-    }
-  } else if (out_tx_start) {
-    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
-                    write_primary_.affected_rows, std::string());
-    tx_buffer_mode_ = true;
+  if (ac == 1 && (autocommit_off_ || in_transaction_ || tx_buffer_mode_)) {
+    // SET autocommit=1 implicitly commits any open transaction on MySQL.
+    const bool had_mirror_tx = mirror_tx_open_;
+    const bool was_failed = ctx_->wodenbase_failed();
+    const bool had_buffer = !tx_buffer_.empty();
+    autocommit_off_ = false;
+    tx_buffer_mode_ = false;
+    in_transaction_ = false;
+    tx_savepoints_.clear();
     tx_buffer_.clear();
-      tx_buffer_bytes_ = 0;
+    tx_buffer_bytes_ = 0;
+    if (had_mirror_tx && !was_failed) {
+      mirror_tx_open_ = false;
+      if (start_tx_control_mirror("COMMIT", false, true)) return;
+    }
+    std::string note;
+    if (was_failed && had_buffer)
+      note = "事务在从库已锁定，提交未同步到从库";
+    else if (!had_mirror_tx)
+      note = "未镜像：从库事务未开启（事务内无语句）";
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, note);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (out_tx_start) {
+    // A new explicit transaction. MySQL implicitly commits any previous one.
+    const bool need_commit_mirror =
+        mirror_tx_open_ && !ctx_->wodenbase_failed();
+    tx_buffer_.clear();
+    tx_buffer_bytes_ = 0;
     tx_savepoints_.clear();
     in_transaction_ = true;
+    tx_buffer_mode_ = true;
+    if (need_commit_mirror) {
+      mirror_tx_open_ = false;
+      if (start_tx_control_mirror("COMMIT", false, true)) return;
+    }
+    mirror_tx_open_ = false;
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows,
+                    "未镜像：事务控制（从库事务随首条事务内语句同步开启）");
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
+  }
+  if ((out_savepoint || out_rollback_to || out_release) &&
+      (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
+    if (!ctx_->wodenbase_failed()) {
+      // Savepoints/rollback-to are executed on the replica transaction so
+      // its state follows MySQL exactly. A failure locks the replica branch.
+      if (start_tx_control_mirror(cmd_.sql, true, false)) return;
+    }
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows,
+                    "未镜像：从库事务已锁定，保存点/回滚操作未执行");
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (out_commit) {
+    const bool had_mirror_tx = mirror_tx_open_;
+    const bool was_failed = ctx_->wodenbase_failed();
+    const bool had_buffer = !tx_buffer_.empty();
+    if (!autocommit_off_) {
+      tx_buffer_mode_ = false;
+      in_transaction_ = false;
+    }
+    tx_savepoints_.clear();
+    tx_buffer_.clear();
+    tx_buffer_bytes_ = 0;
+    if (had_mirror_tx && !was_failed) {
+      mirror_tx_open_ = false;
+      if (start_tx_control_mirror("COMMIT", false, true)) return;
+    }
+    std::string note;
+    if (was_failed && had_buffer)
+      note = "事务在从库已锁定，提交未同步到从库";
+    else if (!had_mirror_tx)
+      note = "未镜像：从库事务未开启（事务内无语句）";
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows, note);
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (out_rollback) {
+    const bool had_mirror_tx = mirror_tx_open_;
+    const bool was_failed = ctx_->wodenbase_failed();
+    tx_buffer_.clear();
+    tx_buffer_bytes_ = 0;
+    tx_savepoints_.clear();
+    if (!autocommit_off_) {
+      tx_buffer_mode_ = false;
+      in_transaction_ = false;
+    }
+    if (had_mirror_tx && !was_failed) {
+      mirror_tx_open_ = false;
+      if (start_tx_control_mirror("ROLLBACK", false, true)) return;
+    }
+    emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                    write_primary_.affected_rows,
+                    had_mirror_tx && was_failed
+                        ? "从库事务已锁定，回滚未同步到从库"
+                        : "");
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  const bool is_tx_ddl =
+      is_ddl_keyword(out_kw) &&
+      out_lower.find("temporary") == std::string::npos &&
+      (in_transaction_ || tx_buffer_mode_ || autocommit_off_);
+  if (is_tx_ddl) {
+    // DDL implicitly commits the primary transaction. Mirror the DDL on the
+    // same replica write connection; it autocommits/ends its transaction.
+    if (!autocommit_off_) {
+      tx_buffer_mode_ = false;
+      in_transaction_ = false;
+    }
+    tx_savepoints_.clear();
+    tx_buffer_.clear();
+    tx_buffer_bytes_ = 0;
+    tx_ddl_ends = true;
+  }
+  if (!is_tx_ddl && is_dml_keyword(out_kw) && cmd_route_.dual &&
+      !ctx_->wodenbase_failed() &&
+      (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
+    // Live transaction mirroring: execute this DML immediately on the replica
+    // write connection inside the mirrored transaction; keep a copy in
+    // tx_buffer_ for durable outbox preparation at COMMIT/DDL.
+    std::string effective =
+        pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
+    tx_buffer_bytes_ += effective.size();
+    tx_buffer_.push_back(effective);
+    // fall through to the normal synchronous mirror-write path below
   }
 
   if (!cmd_route_.dual) {
@@ -1920,8 +1902,66 @@ void ClientSession::on_write_mysql_done() {
   write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
   write_job_->table_count = SqlStore::count_tables(cmd_.sql);
   write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  if (tx_ddl_ends) {
+    write_job_->tx_close_after = true;
+  } else if (!mirror_tx_open_ &&
+             (in_transaction_ || tx_buffer_mode_ || autocommit_off_) &&
+             is_dml_keyword(out_kw)) {
+    write_job_->pre_sql = "BEGIN";
+  }
+  if (!completed_outbox_tx_id_.empty()) {
+    replay_outbox_tx_id_ = completed_outbox_tx_id_;
+    completed_outbox_tx_id_.clear();
+  }
   arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
   start_mirror(write_job_);
+}
+
+void ClientSession::start_tx_read_mirror() {
+  write_primary_ = primary_result_;
+  write_primary_ms_ = primary_read_ms_;
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->tx_read = true;
+  write_job_->token = ++token_seq_;
+  write_job_->sql = cmd_.sql;
+  write_job_->primary = primary_result_;
+  write_job_->primary_ms = primary_read_ms_;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+  write_job_->table_count = SqlStore::count_tables(cmd_.sql);
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  if (!mirror_tx_open_) write_job_->pre_sql = "BEGIN";
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+}
+
+bool ClientSession::start_tx_control_mirror(const std::string& exec_sql,
+                                            bool pre_begin, bool close_after) {
+  if (!write_primary_.ok) return false;
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->tx_control = true;
+  write_job_->tx_close_after = close_after;
+  write_job_->exec_sql = exec_sql;
+  if (pre_begin && !mirror_tx_open_) write_job_->pre_sql = "BEGIN";
+  write_job_->token = ++token_seq_;
+  write_job_->sql = cmd_.sql;
+  write_job_->primary = write_primary_;
+  write_job_->primary_ms = write_primary_ms_;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+  write_job_->table_count = 0;
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  replay_outbox_tx_id_ = completed_outbox_tx_id_;
+  completed_outbox_tx_id_.clear();
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+  return true;
 }
 
 void ClientSession::start_tx_buffer_replay(const std::string& label) {
@@ -1980,7 +2020,8 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     if (mirror_.conn) item->conn = std::move(mirror_.conn);
     item->backend = mirror_.backend;
     item->config = ctx_->cfg();
-    item->sql = job->sql;
+    item->sql = job->exec_sql.empty() ? job->sql : job->exec_sql;
+    item->pre_sql = job->pre_sql;
     item->db = current_db_;
     if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
     item->batch_sql = job->batch_sqls;
@@ -2036,6 +2077,7 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   QueryResult result = std::move(item->result);
   const bool connect_failed = item->connect_failed;
   const uint64_t worker_ms = item->elapsed_ms;
+  const bool pre_sql_ok = item->pre_sql_ok;
   const std::string note = item->cancel && item->cancel->requested()
                                ? "cancelled"
                                : (connect_failed ? "connect_failed" : "");
@@ -2045,10 +2087,20 @@ void ClientSession::on_mirror_done(WorkItem* item) {
     write_link_busy_ = false;
     // Keep the replica write connection between statements. Transaction
     // mirroring (BEGIN/writes/COMMIT or ROLLBACK) requires the same session;
-    // dropping it here would autocommit every statement.
-    if (conn && conn->connected()) mirror_.conn = std::move(conn);
+    // dropping it here would autocommit every statement. A timed-out job drops
+    // the connection so a half-open replica transaction cannot leak forward.
+    const bool timed_out = write_job_ && write_job_->token == token &&
+                           write_job_->abandoned;
+    if (conn && conn->connected() && !timed_out) {
+      mirror_.conn = std::move(conn);
+    } else {
+      mirror_.conn.reset();
+      mirror_tx_open_ = false;
+    }
     if (write_job_ && write_job_->token == token) {
       write_job_->elapsed_ms = worker_ms;
+      write_job_->pre_sql_ok = pre_sql_ok;
+      if (pre_sql_ok) mirror_tx_open_ = true;
       write_job_->note = note;
       if (!write_job_->abandoned) {
         after_write_mirror_result(result, note);
@@ -2134,13 +2186,81 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
                                               const std::string& note) {
   arm_timer(2, 0);  // disarm write only
   const uint64_t elapsed = write_job_->elapsed_ms;
+  auto finish_tx_flags_on_success = [&]() {
+    if (write_job_->tx_close_after) {
+      mirror_tx_open_ = false;
+    } else if (write_job_->pre_sql_ok) {
+      mirror_tx_open_ = true;
+    }
+  };
+  if (write_job_->tx_read) {
+    // Transactional SELECT: executed on the replica write connection inside
+    // the mirrored transaction, compared against MySQL's result.
+    if (write_job_->pre_sql_ok) mirror_tx_open_ = true;
+    if ((!note.empty() && note != "cancelled") || !result.ok) {
+      QueryResult failed = result;
+      std::string err_note = note.empty() ? "error" : note;
+      if (failed.ok)
+        failed.set_error(0, "HY000", "从库事务内读取失败: " + err_note);
+      emit_job_record(write_job_, "error", elapsed,
+                      query_error_text(failed, err_note));
+      ctx_->stats().reads_missing++;
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    ComparisonResult cmp =
+        compare_results(write_job_->primary, result, sql_has_order_by(write_job_->sql));
+    if (cmp.equal) {
+      emit_job_record(write_job_, "success", elapsed, std::string());
+      ctx_->stats().reads_equal++;
+      ctx_->stats().equal_read_mysql_ms += write_primary_ms_;
+      ctx_->stats().equal_read_mirror_ms += elapsed;
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
+    std::string diff_detail = cmp.reason;
+    if (cmp.reason != "row_order" && !cmp.cell_diffs.empty()) {
+      const CellDiff& d = cmp.cell_diffs.front();
+      std::string col = "列#" + std::to_string(d.col);
+      if (d.col < write_job_->primary.columns.size() &&
+          !write_job_->primary.columns[d.col].name.empty()) {
+        col = write_job_->primary.columns[d.col].name;
+      }
+      auto clip = [](const std::string& v) {
+        return v.size() > 120 ? v.substr(0, 120) + "..." : v;
+      };
+      diff_detail += " · 列 " + col + " 主库=" +
+                     (d.primary_null ? std::string("NULL") : "'" + clip(d.primary) + "'") +
+                     " 从库=" +
+                     (d.mirror_null ? std::string("NULL") : "'" + clip(d.mirror) + "'") +
+                     " · 行 " + std::to_string(d.row + 1);
+    }
+    emit_job_record(write_job_,
+                    cmp.reason == "row_order" ? "row_order" : "inconsistent",
+                    elapsed,
+                    cmp.reason == "row_order" ? std::string() : diff_detail);
+    CaptureLimits limits;
+    limits.max_bytes = ctx_->cfg().max_result_bytes;
+    log_json(build_diff_record("read_diff", connection_id_, write_job_->sql,
+                               write_job_->primary, write_primary_ms_, result,
+                               elapsed, &cmp, limits, std::string()));
+    if (cmp.reason != "row_order") ctx_->stats().reads_diff++;
+    if (ctx_->stop_on_mismatch() && cmp.reason != "row_order") {
+      latch("read_diff", write_job_->sql);
+    }
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
   // 非写入数据类 SQL（典型是 SET 会话设置）即使从库执行失败/超时/不一致，
   // 也不影响库内数据一致性：忽略失败继续主流程，不能锁死从库代理。
   auto ignored_non_data_write = [&](const std::string& reason) -> bool {
+    if (write_job_->tx_control || write_job_->batch) return false;
     const ClassifiedStatement write_cls = classify_sql(write_job_->sql);
-    if (write_job_->batch ||
-        (write_cls.first_keyword != "SET" &&
-         write_cls.kind == StatementKind::kWrite)) {
+    if (write_cls.first_keyword != "SET" &&
+        write_cls.kind == StatementKind::kWrite) {
       return false;
     }
     emit_job_record(write_job_, "success", elapsed, reason);
@@ -2221,6 +2341,23 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     }
     replay_outbox_tx_id_.clear();
     ctx_->stats().writes_equal++;
+    finish_tx_flags_on_success();
+    send_result(cmd_.seq, write_primary_);
+    finish_command();
+    return;
+  }
+  if (write_job_->tx_control) {
+    emit_job_record(write_job_, "success", elapsed, std::string());
+    if (ctx_->tx_outbox() != nullptr && !replay_outbox_tx_id_.empty()) {
+      std::string oerr;
+      if (!ctx_->tx_outbox()->mark_applied(replay_outbox_tx_id_, &oerr)) {
+        std::fprintf(stderr, "[outbox] mark_applied %s failed: %s\n",
+                     replay_outbox_tx_id_.c_str(), oerr.c_str());
+      }
+    }
+    replay_outbox_tx_id_.clear();
+    ctx_->stats().writes_equal++;
+    finish_tx_flags_on_success();
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -2229,6 +2366,15 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   if (why.empty()) {
     emit_job_record(write_job_, "success", elapsed, std::string());
     ctx_->stats().writes_equal++;
+    finish_tx_flags_on_success();
+    if (ctx_->tx_outbox() != nullptr && !replay_outbox_tx_id_.empty()) {
+      std::string oerr;
+      if (!ctx_->tx_outbox()->mark_applied(replay_outbox_tx_id_, &oerr)) {
+        std::fprintf(stderr, "[outbox] mark_applied %s failed: %s\n",
+                     replay_outbox_tx_id_.c_str(), oerr.c_str());
+      }
+    }
+    replay_outbox_tx_id_.clear();
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -2518,6 +2664,14 @@ void ClientSession::on_timer(const std::string& tag) {
     emit_job_record(write_job_, "error", elapsed,
                     "replica write did not finish within "
                     "PROXY_WRITE_TIMEOUT_MS");
+    if (write_job_->tx_read) {
+      // A slow replica transaction read is reported but does not latch (the
+      // primary result is authoritative); the connection is dropped.
+      mirror_tx_open_ = false;
+      send_result(cmd_.seq, write_primary_);
+      finish_command();
+      return;
+    }
     QueryResult timeout;
     timeout.set_error(3024, "HY000",
                       "从库 write did not finish within "

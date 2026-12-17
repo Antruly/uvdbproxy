@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.32 — 2026-12-17
+
+- 事务实时同步到从库：显式 `BEGIN`/`START TRANSACTION` 与 `SET autocommit=0` 期间的事务语句不再等到 `COMMIT` 才批量回放，而是按顺序在从库同一写连接上同步执行：
+  - 事务内 SELECT 在从库同一事务连接上执行并与主库结果比对（读到本事务未提交写入的 read-your-writes 语义一致）；事务内 INSERT/UPDATE/DELETE 立即在从库事务执行并比对 affected_rows；DDL 按隐式提交规则同步并结束事务；
+  - `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` 同步到从库同一事务连接；`COMMIT` / `ROLLBACK` 先完成主库再同步执行从库提交/回滚，返回客户端前确认从库结果；从库事务使用延迟 `BEGIN`（首条事务内语句时开启），未提交数据对外不可见；
+  - 事务内从库失败仍按原策略处理（数据写入失败/事务提交失败锁定从库并保留 outbox 恢复，读失败记录错误不锁库）；原 `tx_buffer_` 仅保留作 outbox/恢复元数据。
 ## 0.2.31 — 2026-12-17
 
 - 启动时把 libuv 线程池设置为本进程可用 CPU 核心数：调用 `uvcpp::uvcpp_set_threadpool_size(uvcpp::uvcpp_default_threadpool_size())`（在任何 libuv 线程池投递之前），遵循 cpuset/亲和性；避免默认 4 线程被阻塞的 MySQL 建连/查询占满导致上游转发排队。启动输出增加 `uv threadpool: N (cpu cores)`，设置失败时打印 WARNING。
