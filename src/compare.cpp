@@ -558,6 +558,7 @@ StatementRoute route_statement(const std::string& sql,
     // between MySQL and 从库 even when every displayed row is identical.
     // These metadata views stay on MySQL.
     if ((full && what == "TABLES") || what == "COLUMNS" || what == "FIELDS" ||
+        what == "CREATE" ||
         (what == "TABLE" && what_index + 1 < tokens.size() &&
          tokens[what_index + 1].keyword == "STATUS")) {
       route.reason = "SHOW metadata view (MySQL-only)";

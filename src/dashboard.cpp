@@ -757,7 +757,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.26 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.27 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -905,7 +905,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.26 console and any existing
+  // `mirror` is kept as an alias so the 0.2.27 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1238,7 +1238,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.26 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.27 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1269,7 +1269,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.26 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.27 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -2137,6 +2137,27 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
               store->update_record_outcome(
                   row.id, "skipped", elapsed, "手动跳过（执行失败）: " + e,
                   &uerr);
+              continue;
+            }
+            // MySQL-only session settings (e.g. SET PROFILING=1 sent by
+            // Connector/J) do not exist on the replica engine. They carry no
+            // data semantics, so a retry must not stop the whole backlog on
+            // error 1193 Unknown system variable for a SET statement.
+            const ClassifiedStatement replay_cls = classify_sql(row.record.sql);
+            if (replay_cls.first_keyword == "SET" &&
+                (r.error_code == 1193 || r.error_code == 1191)) {
+              std::string uerr;
+              store->update_record_outcome(
+                  row.id, "success", elapsed,
+                  "从库不支持该 MySQL 会话设置，已自动跳过（不影响数据追平）: " +
+                      e,
+                  &uerr);
+              ++replayed;
+              progressed = true;
+              {
+                std::lock_guard<std::mutex> lock(backlog_mu_);
+                backlog_replayed_ = replayed;
+              }
               continue;
             }
             failed = 1;

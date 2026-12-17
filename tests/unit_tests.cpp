@@ -285,7 +285,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.26") != std::string::npos);
+                       "in 0.2.27") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -785,6 +785,18 @@ void test_sql_pending_cutoff() {
   rmdir(dir.c_str());
 }
 
+void test_show_routing() {
+  const StatementRoute create = route_statement(
+      "SHOW CREATE TABLE `detection`.`j_staff`", "detection", "detection");
+  CHECK(!create.dual);
+  const StatementRoute status = route_statement(
+      "SHOW TABLE STATUS LIKE 'j_staff'", "detection", "detection");
+  CHECK(!status.dual);
+  const StatementRoute tables =
+      route_statement("SHOW TABLES", "detection", "detection");
+  CHECK(tables.dual);
+}
+
 void test_session_sql_mode_helpers() {
   CHECK(is_session_sql_mode_set("SET sql_mode='STRICT_TRANS_TABLES'"));
   CHECK(is_session_sql_mode_set("set session sql_mode = 'A,B'"));
@@ -820,6 +832,7 @@ int main() {
   test_paths();
   test_sql_store_helpers();
   test_session_sql_mode_helpers();
+  test_show_routing();
   test_sql_backlog_store();
   test_sql_pending_cutoff();
 

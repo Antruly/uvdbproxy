@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.27 — 2026-12-17
+
+- 修复从库重试被 MySQL-only 会话设置卡死：重放 `SET ...` 时若从库返回 1193/1191（如 Connector/J 的 `SET PROFILING = 1` → Unknown system variable 'profiling'），自动将该条记为成功并跳过继续，不再中断整个待执行队列。
+- 修复 `SHOW CREATE TABLE` 跨引擎文本差异导致误判不一致并锁死从库：`SHOW CREATE` 元数据改为 MySQL-only（仅主库返回，不镜像比对）；`SHOW TABLES`/业务查询比对保持不变。
+- 单元测试新增 SHOW 路由断言；配合 0.2.26 的待执行队列、手动跳过与筛选功能。
+
 ## 0.2.26 — 2026-12-17
 
 - 新增「手动跳过」待执行 SQL：
