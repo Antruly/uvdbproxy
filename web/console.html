@@ -525,7 +525,9 @@
   .replica-row .r-meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .replica-row .r-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-wrap: wrap; flex: 0 0 auto; max-width: 300px; }
   .replica-row .btn { min-height: 28px; padding: 0 9px; font-size: 11px; white-space: nowrap; }
-  .compare-progress { position: sticky; top: 8px; z-index: 5; background: var(--surface-1); box-shadow: 0 4px 16px color-mix(in srgb, #000 8%, transparent); }
+  .compare-progress { position: static; margin-bottom: 14px; }
+  .compare-progress .compare-log { margin-top: 10px; max-height: 280px; overflow: auto; border-top: 1px dashed var(--line-soft); padding-top: 8px; }
+  .compare-progress .compare-log .log-line { border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-2); padding: 8px 10px; margin-bottom: 6px; }
   @media (max-width: 900px) {
     .replica-row { flex-wrap: wrap; }
     .replica-row .r-actions { justify-content: flex-start; max-width: none; width: 100%; }
@@ -1023,7 +1025,24 @@
         <div class="section-head" style="margin-top:0">
           <div><h2>数据比对</h2><p>从库表比对、差异同步、重新同步；进度与日志默认 WebSocket 推送</p></div>
         </div>
-<article class="card">
+<article class="card compare-progress" id="compareProgressWrap" style="display:none">
+          <div class="card-head">
+            <div><h2>比对/同步进度与详情</h2><p>独立进度与日志区，不覆盖下方表列表；单表任务在对应表卡片内显示进度</p></div>
+            <div class="head-actions">
+              <button class="btn" id="comparePause">暂停</button>
+              <button class="btn danger" id="compareStop">停止</button>
+              <button class="btn" id="compareDetailsToggle">查看详情</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div><strong id="compareStateLabel">比对进度</strong> <span class="muted" id="compareProgressText" style="font-size:12px"></span></div>
+            <div style="height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:10px">
+              <div id="compareBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s"></div>
+            </div>
+            <div id="compareDetails" class="compare-log" style="display:none"><div id="compareEntries"></div></div>
+          </div>
+        </article>
+        <article class="card">
           <div class="card-head">
             <div><h2>从库数据比对与重新同步</h2><p>只读主库、只写从库；重新同步会 DROP 后重建从库对应表，需要确认</p></div>
             <div class="head-actions">
@@ -1040,20 +1059,6 @@
           </div>
           <div class="card-pad">
             <div class="muted" id="replicaMsg" style="font-size:12px">加载中…</div>
-            <div id="compareProgressWrap" class="compare-progress" style="display:none;margin:0 0 12px;padding:12px;border:1px solid var(--border);border-radius:10px">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-                <div><strong id="compareStateLabel">比对进度</strong> <span class="muted" id="compareProgressText" style="font-size:12px"></span></div>
-                <div style="display:flex;gap:8px">
-                  <button class="btn" id="comparePause">暂停</button>
-                  <button class="btn danger" id="compareStop">停止</button>
-                  <button class="btn" id="compareDetailsToggle">查看详情</button>
-                </div>
-              </div>
-              <div style="height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:10px">
-                <div id="compareBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s"></div>
-              </div>
-              <div id="compareDetails" style="display:none;margin-top:10px;max-height:260px;overflow:auto"><div id="compareEntries"></div></div>
-            </div>
             <div class="replica-toolbar">
               <div id="replicaSummary" class="replica-summary"></div>
               <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="replicaSelectAll" class="replica-check" />全选当前列表</label>
@@ -2375,7 +2380,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.33 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.34 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2636,6 +2641,9 @@
   let compareJobScopeSingle = false;
   let compareJobScopeTables = [];
   function compareEntryState(e) {
+    if (e.skipped_view) {
+      return { cls: 'neutral', label: '视图跳过', detail: '视图不参与比对/同步（不执行 SQL）', skipped_view: true };
+    }
     const pr = e.primary_rows != null ? Number(e.primary_rows) : null;
     const rr = e.replica_rows != null ? Number(e.replica_rows) : null;
     let detail = '主库 ' + (pr != null ? pr : '-') + ' 行 / 从库 ' + (rr != null ? rr : '-') + ' 行';
@@ -2661,7 +2669,7 @@
     };
     const lab = labels[e.action] || [e.ok ? 'ok' : 'danger', e.action || '完成'];
     if (e.action === 'unchanged' && !bits.length) bits.push('数据一致，无需改动');
-    if (e.action === 'skipped_view' && !bits.length) bits.push('视图不参与数据同步');
+    if (e.action === 'skipped_view' && !bits.length) bits.push('视图跳过，不执行 SQL');
     return { cls: lab[0], label: lab[1], detail: bits.join(' · ') || '—' };
   }
   function persistedStateMeta(s) {
@@ -2754,19 +2762,19 @@
       if (label === '不一致' || label === '已同步') return label === '已同步' ? 'synced' : 'warn';
       if (st && st.cls === 'warn') return 'warn';
       if (label === '一致' || label === '无差异') return 'ok';
-      if (label === '跳过') return 'skipped';
+      if (label === '跳过' || label === '视图跳过' || (st && st.skipped_view)) return 'skipped';
       if (st && st.cls === 'ok') return 'ok';
       return 'unknown';
     };
     const rows = replicaTables.map((t, idx) => {
       const isView = t.view === true || /VIEW/i.test(String(t.type || ''));
       const exists = t.replica !== false;
-      const st = replicaTableStates[t.name] || { cls: 'neutral', label: '未知状态', detail: '' };
+      const st = replicaTableStates[t.name] || (isView ? { cls: 'neutral', label: '视图跳过', detail: '视图不参与比对/同步（不执行 SQL）', skipped_view: true } : { cls: 'neutral', label: '未知状态', detail: '' });
       const res = replicaTableResults[t.name] || null;
       const prog = replicaTableProgress[t.name] || null;
       return { t, idx, isView, exists, st, res, prog, cat: categoryOf(st) };
     });
-    const counts = { all: rows.length, ok: 0, synced: 0, warn: 0, error: 0, unknown: 0 };
+    const counts = { all: rows.length, ok: 0, synced: 0, warn: 0, error: 0, skipped: 0, unknown: 0 };
     rows.forEach(r => { if (counts[r.cat] != null) counts[r.cat]++; });
     if (summary) {
       summary.innerHTML =
@@ -2775,13 +2783,14 @@
         '<span class="tag ok">已同步 ' + counts.synced + '</span>' +
         '<span class="tag warn">不一致 ' + counts.warn + '</span>' +
         '<span class="tag danger">失败 ' + counts.error + '</span>' +
+        '<span class="tag neutral">视图跳过 ' + counts.skipped + '</span>' +
         '<span class="tag neutral">未知 ' + counts.unknown + '</span>' +
         (replicaSelected.size ? '<span class="tag info">已选 ' + replicaSelected.size + '</span>' : '');
     }
     if (chips) {
       const defs = [
         ['all', '全部'], ['ok', '一致'], ['synced', '已同步'], ['warn', '不一致'],
-        ['error', '失败'], ['unknown', '未知']
+        ['error', '失败'], ['skipped', '视图跳过'], ['unknown', '未知']
       ];
       chips.innerHTML = defs.map(([key, label]) =>
         '<button class="chip' + (replicaUiFilter === key ? ' is-active' : '') +
@@ -2802,7 +2811,7 @@
       const { t, idx, isView, exists, st, res, prog } = r;
       let stateCls = st.cls || 'neutral';
       let stateLabel = st.label || '未知状态';
-      const detail = st.detail || (isView ? '视图不参与数据同步；可比对查询结果' : '未比对/未同步');
+      const detail = isView ? '视图不参与比对/同步（不执行 SQL）' : (st.detail || '未比对/未同步');
       const expanded = !!replicaTableExpanded[t.name];
       let progHtml = '';
       if (prog) {
@@ -2865,11 +2874,13 @@
           inline +
         '</div>' +
         '<div class="r-actions">' +
-          '<button class="btn" data-compare-idx="' + idx + '">比对</button>' +
-          (isView ? '' : '<button class="btn" data-diff-idx="' + idx + '">同步差异</button>') +
-          '<button class="btn" data-detail-idx="' + idx + '">' + (expanded ? '收起详情' : '查看详情') + '</button>' +
-          '<button class="btn" data-export-idx="' + idx + '">导出 SQL</button>' +
-          (isView ? '' : '<button class="btn danger" data-resync-idx="' + idx + '">重建</button>') +
+          (isView ? '<span class="tag neutral">视图跳过 · 不执行 SQL</span>' : (
+            '<button class="btn" data-compare-idx="' + idx + '">比对</button>' +
+            '<button class="btn" data-diff-idx="' + idx + '">同步差异</button>' +
+            '<button class="btn" data-detail-idx="' + idx + '">' + (expanded ? '收起详情' : '查看详情') + '</button>' +
+            '<button class="btn" data-export-idx="' + idx + '">导出 SQL</button>' +
+            '<button class="btn danger" data-resync-idx="' + idx + '">重建</button>'
+          )) +
         '</div>' +
       '</div>';
     }).join('');
@@ -2929,7 +2940,7 @@
         const missing = replicaTables.filter(t => t.replica === false).length;
         const views = replicaTables.filter(t => t.view === true || /VIEW/i.test(String(t.type || ''))).length;
         $('replicaMsg').textContent = '共 ' + replicaTables.length + ' 个对象' +
-          (views ? '（视图 ' + views + ' 个，不参与数据同步）' : '') +
+          (views ? '（视图 ' + views + ' 个，视图跳过，不执行 SQL）' : '') +
           (missing ? '（从库缺失 ' + missing + ' 个）' : '');
       }
     } catch (e) {
@@ -3162,20 +3173,28 @@
         if (e.deleted) bits.push('删除 ' + e.deleted + ' 行');
         if (e.structure_changed) bits.push('表结构已重建');
         if (e.error) bits.push('错误：' + e.error);
+        const tagCls = e.action === 'skipped_view' ? 'neutral' : (e.ok ? (e.action === 'unchanged' ? 'ok' : 'warn') : 'danger');
+        const detailText = e.action === 'skipped_view' ? '视图跳过，不执行 SQL'
+          : (bits.length ? bits.join(' · ') : '无差异');
         return '<details class="result-item"><summary style="cursor:pointer"><strong>' + esc(e.table) + '</strong> ' +
-          '<span class="tag ' + (e.ok ? (e.action === 'unchanged' ? 'ok' : 'warn') : 'danger') + '">' +
+          '<span class="tag ' + tagCls + '">' +
           esc(labels[e.action] || e.action) + '</span></summary><div class="r-detail">' +
-          esc(bits.length ? bits.join(' · ') : '无差异') + '</div></details>';
+          esc(detailText) + '</div></details>';
       }).join('');
     } else {
       html += entries.map(e => {
-        const flag = e.error ? { cls: 'danger', label: '错误' } : (e.equal ? { cls: 'ok', label: '一致' } : { cls: 'warn', label: '不一致' });
+        const flag = e.skipped_view ? { cls: 'neutral', label: '视图跳过' }
+          : (e.error ? { cls: 'danger', label: '错误' } : (e.equal ? { cls: 'ok', label: '一致' } : { cls: 'warn', label: '不一致' }));
         const bits = [];
-        bits.push('主库 ' + (e.primary_rows != null ? e.primary_rows : '-') + ' 行 / 从库 ' + (e.replica_rows != null ? e.replica_rows : '-') + ' 行');
-        if (e.checksum_available) bits.push('checksum ' + (e.primary_checksum || '-') + ' / ' + (e.replica_checksum || '-'));
-        else bits.push(e.checksum_note || 'checksum 不可用');
-        if (e.replica_exists === false) bits.push('从库表不存在');
-        if (e.error) bits.push('错误：' + e.error);
+        if (e.skipped_view) {
+          bits.push('视图不参与比对/同步（不执行 SQL）');
+        } else {
+          bits.push('主库 ' + (e.primary_rows != null ? e.primary_rows : '-') + ' 行 / 从库 ' + (e.replica_rows != null ? e.replica_rows : '-') + ' 行');
+          if (e.checksum_available) bits.push('checksum ' + (e.primary_checksum || '-') + ' / ' + (e.replica_checksum || '-'));
+          else bits.push(e.checksum_note || 'checksum 不可用');
+          if (e.replica_exists === false) bits.push('从库表不存在');
+          if (e.error) bits.push('错误：' + e.error);
+        }
         return '<details class="result-item"><summary style="cursor:pointer"><strong>' + esc(e.table) + '</strong> ' +
           '<span class="tag ' + flag.cls + '">' + flag.label + '</span></summary><div class="r-detail">' +
           esc(bits.join(' · ')) + '</div></details>';

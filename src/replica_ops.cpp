@@ -185,6 +185,7 @@ struct CompareEntry {
   bool primary_exists = true;
   bool replica_exists = false;
   bool equal = false;
+  bool skipped_view = false;
   uint64_t primary_rows = 0;
   uint64_t replica_rows = 0;
   bool checksum_available = false;
@@ -319,6 +320,7 @@ std::string compare_entry_json(const CompareEntry& e) {
      << ",\"primary_exists\":" << (e.primary_exists ? "true" : "false")
      << ",\"replica_exists\":" << (e.replica_exists ? "true" : "false")
      << ",\"equal\":" << (e.equal ? "true" : "false")
+     << ",\"skipped_view\":" << (e.skipped_view ? "true" : "false")
      << ",\"primary_rows\":" << e.primary_rows
      << ",\"replica_rows\":" << e.replica_rows
      << ",\"primary_checksum\":"
@@ -632,6 +634,10 @@ int replica_handle_recompare_tables_ex(const Config& cfg, DiffLogger* logger,
             json_quote("primary SHOW TABLES failed: " + err) + "}";
     return 500;
   }
+  std::map<std::string, std::string> ptypes;
+  if (!fetch_table_types(primary, source_db(cfg), &ptypes, &err)) {
+    ptypes.clear();
+  }
   bool replica_connected = connect_replica(cfg, &replica, &err);
   std::vector<std::string> rtables;
   if (replica_connected &&
@@ -690,7 +696,18 @@ int replica_handle_recompare_tables_ex(const Config& cfg, DiffLogger* logger,
       control->on_progress("table_start", done, total, table, "");
     }
     CompareEntry e;
-    if (!replica_connected) {
+    const auto ttype_it = ptypes.find(table);
+    if (ttype_it != ptypes.end() && is_view_type(ttype_it->second)) {
+      // Views are skipped entirely: no view-definition SQL, no row reads and
+      // no view data comparison.
+      e.table = table;
+      e.primary_exists = true;
+      e.replica_exists = contains(rtables, table);
+      e.equal = true;
+      e.rows_equal = true;
+      e.skipped_view = true;
+      audit(logger, "recompare", table, 0, "skipped_view", "view skipped");
+    } else if (!replica_connected) {
       e.table = table;
       e.error = "replica connect failed: " + err;
       audit(logger, "recompare", table, 0, "error", e.error);

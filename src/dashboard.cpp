@@ -780,7 +780,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.33 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.34 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -928,7 +928,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.33 console and any existing
+  // `mirror` is kept as an alias so the 0.2.34 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1266,7 +1266,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.33 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.34 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1297,7 +1297,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.33 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.34 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -2024,7 +2024,12 @@ void Dashboard::persist_table_state(const std::string& kind,
     const long long rr = num("replica_rows");
     const JsonValue* eq = e.find("equal");
     bool equal = eq != nullptr && eq->is_bool() && eq->boolean;
-    if (!error.empty()) {
+    const JsonValue* sv = e.find("skipped_view");
+    const bool skipped_view = sv != nullptr && sv->is_bool() && sv->boolean;
+    if (skipped_view) {
+      state = "skipped";
+      detail = "视图不参与比对/同步（不执行 SQL）";
+    } else if (!error.empty()) {
       state = "error";
       detail = "比对失败：" + error;
     } else if (equal) {
