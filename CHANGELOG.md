@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.2.25 — 2026-12-17
+
+- 修复锁定状态下的积压记录与“追平”判定：
+  - 锁定期间记录**所有**客户端 SQL（SELECT、INSERT/UPDATE/DELETE、BEGIN/COMMIT/ROLLBACK、SET/USE 等 OTHER 类别），按到达顺序进入待执行队列，不再只记录写入或跳过读取；
+  - 触发锁定的第一条失败 SQL（含写入失败、写入超时、读不一致）也会作为待执行队列的一条记录保存，重试从它开始；
+  - 重试按 SQL id 升序逐条执行所有待执行 SQL（含读取、写入、事务提交和其他类别），每个分页 200 条游标读取，不再受 `LIMIT 2000` 限制；
+  - “积压已追平”强校验：必须全部待执行 SQL 执行成功且 `COUNT(status='skipped') = 0` 才清除锁定并恢复实时同步；仍有任何类别剩余时保持锁定并显示剩余数量；
+  - 重试失败的那条 SQL 保持待执行（带错误原因），下次重试从它开始，不会漏掉第一条失败 SQL；
+- 数据比对页新增「待执行 SQL 列表」：显示总数、按 id 排序的分页列表（加载更多）、当前执行 SQL、重试进度；`GET /api/replica/pending?limit=&after_id=` 提供接口，`/api/replica/retry/status` 新增 `current_id/current_sql/current_kind/current_db/current_connection_id/total/remaining`；
+- 待执行队列新增 `idx_sql_records_status_id` 索引，百万级积压按游标分页读取。
+
 ## 0.2.24 — 2026-12-16
 
 - 代理设置新增“会话默认 sql_mode”多选（`PROXY_SQL_MODE` / 设置页 `proxy_sql_mode`）：可勾选多个 sql_mode 标志保存到 `proxy.ini`；

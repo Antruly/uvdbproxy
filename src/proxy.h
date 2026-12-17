@@ -315,7 +315,9 @@ class ClientSession {
   void report_background_timeout(const std::shared_ptr<MirrorJob>& job);
   void emit_sql_record(const std::string& sql, const std::string& status,
                        uint64_t mysql_ms, uint64_t replica_ms,
-                       uint64_t affected_rows, const std::string& error);
+                       uint64_t affected_rows, const std::string& error,
+                       const std::string& db_override = std::string(),
+                       bool force = false);
   void emit_skipped_batch(const std::vector<std::string>& sqls);
   void emit_job_record(const std::shared_ptr<MirrorJob>& job,
                        const std::string& status, uint64_t replica_ms,
@@ -421,6 +423,17 @@ class ClientSession {
   uint64_t token_seq_ = 0;
   uint64_t cmd_start_ms_ = 0;
   uint8_t multi_seq_ = 1;
+  // Ordered catch-up queue: while the replica is locked, every client SQL
+  // statement (SELECT/写/事务控制/OTHER) is recorded once as skipped in
+  // arrival order. The normal per-branch success/skipped records are
+  // suppressed for that command and finish_command() emits the single queue
+  // row after the primary answer.
+  bool cmd_backlog_track_ = false;
+  bool cmd_backlog_emitted_ = false;
+  bool cmd_primary_success_ = false;
+  std::string cmd_backlog_sql_;
+  uint64_t cmd_backlog_elapsed_ = 0;
+  uint64_t cmd_backlog_affected_ = 0;
 
   bool waiting_mysql_ = false;
   uint64_t mysql_token_ = 0;

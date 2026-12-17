@@ -285,7 +285,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.24") != std::string::npos);
+                       "in 0.2.25") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -674,6 +674,13 @@ void test_sql_backlog_store() {
     CHECK(store.list_skipped(&rows, &err));
     CHECK_EQ(rows.size(), static_cast<std::size_t>(2));
     CHECK_EQ(rows[0].record.db, std::string("other_db"));
+    int64_t skipped_count = 0;
+    CHECK(store.count_skipped(&skipped_count, &err));
+    CHECK_EQ(skipped_count, static_cast<int64_t>(2));
+    std::vector<SqlRecordRow> skipped_page;
+    CHECK(store.list_skipped_page(rows[0].id, 1, &skipped_page, &err));
+    CHECK_EQ(skipped_page.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(skipped_page[0].id, rows[1].id);
     CHECK(store.update_record_outcome(rows[0].id, "success", 12, "", &err));
     CHECK(store.update_record_outcome(
         rows[1].id, "skipped", 0, "读取跳过", &err));

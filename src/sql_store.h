@@ -98,9 +98,13 @@ class SqlStore {
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err);
   // Backlog of statements that reached MySQL while the replica was locked or
-  // failed. Reads are returned too so callers can mark them ignored; writes
-  // are replayed in id order.
+  // failed. All statement kinds are included so replay can run in exact order:
+  // SELECTs, writes, transaction control and OTHER statements.
   bool list_skipped(std::vector<SqlRecordRow>* out, std::string* err);
+  // Cursor-paged variant for draining an arbitrarily large backlog.
+  bool list_skipped_page(int64_t after_id, int limit,
+                         std::vector<SqlRecordRow>* out, std::string* err);
+  bool count_skipped(int64_t* count, std::string* err);
   bool update_record_outcome(int64_t id, const std::string& status,
                              uint64_t replica_ms, const std::string& error,
                              std::string* err);

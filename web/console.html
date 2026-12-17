@@ -1037,6 +1037,28 @@
             <div class="result-list" id="replicaResult"></div>
           </div>
         </article>
+        <article class="card" style="margin-top:14px">
+          <div class="card-head">
+            <div><h2>待执行 SQL 列表</h2><p>锁定期间按到达顺序记录的全部 SQL（读取/写入/事务提交/其他）；恢复重试时按顺序逐条执行并显示当前 SQL</p></div>
+            <div class="head-actions">
+              <span class="tag neutral" id="pendingCount">0 条</span>
+              <button class="btn" id="replicaRefreshPending">刷新待执行列表</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div id="retryCurrent" class="muted" style="display:none;margin-bottom:10px;font-size:12px"></div>
+            <div class="table-wrap" style="max-height:320px;overflow:auto">
+              <table class="stat-table">
+                <thead><tr><th>#</th><th>时间</th><th>连接</th><th>类型</th><th>库</th><th>SQL</th><th>状态</th></tr></thead>
+                <tbody id="pendingBody"><tr><td colspan="7" class="empty-inline">正在加载…</td></tr></tbody>
+              </table>
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
+              <button class="btn" id="pendingLoadMore" style="display:none">加载更多</button>
+              <span class="muted" id="pendingNote" style="font-size:12px"></span>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- ============ USERS ============ -->
@@ -1975,6 +1997,7 @@
     currentPage = page;
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('is-active', n.dataset.page === page));
     document.querySelectorAll('.page').forEach(p => p.classList.toggle('is-active', p.id === 'page-' + page));
+    if (page === 'replica') loadPendingSql();
     $('pageTitle').textContent = titles[page][0];
     $('pageSubtitle').textContent = titles[page][1];
     try { localStorage.setItem('dp-page', page); } catch (e) {}
@@ -2311,7 +2334,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.24 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.25 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -2952,8 +2975,70 @@
         (bits.length ? '<div class="r-detail">' + esc(bits.join(' · ')) + '</div>' : '') + '</div>';
     }).join('');
   }
+  let pendingRecords = [];
+  let pendingTotal = 0;
+  let pendingLoading = false;
+  function renderPendingRows() {
+    const body = $('pendingBody');
+    const count = $('pendingCount');
+    if (count) count.textContent = pendingTotal + ' 条';
+    if (!body) return;
+    if (!pendingRecords.length) {
+      body.innerHTML = '<tr><td colspan="7" class="empty-inline">暂无待执行 SQL</td></tr>';
+      return;
+    }
+    body.innerHTML = pendingRecords.map(r => {
+      const status = (r.error && r.error.indexOf('重试失败') === 0) ? '<span class="tag danger">重试失败</span>' :
+        (r.status === 'skipped' ? '<span class="tag warn">待执行</span>' : esc(r.status || '-'));
+      return '<tr>' +
+        '<td class="mono muted">' + esc(r.id) + '</td>' +
+        '<td class="mono muted">' + esc(formatTimeShort(r.ts)) + '</td>' +
+        '<td class="mono">' + esc(r.connection_id) + '</td>' +
+        '<td>' + kindTag(r.kind) + '</td>' +
+        '<td class="mono muted">' + esc(r.db || '-') + '</td>' +
+        '<td><div class="sql-cell" title="' + esc(r.sql) + '">' + esc(shortSql(r.sql, 260)) +
+          (r.error ? '<div class="row-sub" style="color:var(--danger)">' + esc(shortSql(r.error, 160)) + '</div>' : '') + '</div></td>' +
+        '<td>' + status + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+  async function loadPendingSql(append = false) {
+    if (pendingLoading) return;
+    pendingLoading = true;
+    try {
+      const after = append && pendingRecords.length ? pendingRecords[pendingRecords.length - 1].id : 0;
+      const r = await requestJson('/api/replica/pending?limit=200&after_id=' + encodeURIComponent(after), { method: 'GET' });
+      const d = r.data || {};
+      if (!d.ok) { if ($('pendingNote')) $('pendingNote').textContent = d.error || '读取待执行列表失败'; return; }
+      pendingTotal = Number(d.total || 0);
+      const rows = d.records || [];
+      pendingRecords = append ? pendingRecords.concat(rows) : rows;
+      renderPendingRows();
+      if ($('pendingNote')) $('pendingNote').textContent = pendingRecords.length >= pendingTotal ? ('共 ' + pendingTotal + ' 条，已全部显示') : ('已显示 ' + pendingRecords.length + ' / ' + pendingTotal + ' 条');
+      if ($('pendingLoadMore')) $('pendingLoadMore').style.display = pendingRecords.length < pendingTotal ? '' : 'none';
+    } catch (e) {
+      if (e.message !== 'unauthorized' && $('pendingNote')) $('pendingNote').textContent = '读取待执行列表失败：' + e.message;
+    } finally {
+      pendingLoading = false;
+    }
+  }
+  function renderRetryCurrent(st) {
+    const box = $('retryCurrent');
+    if (!box) return;
+    if (st && st.current_sql) {
+      box.style.display = '';
+      box.innerHTML = '当前执行 #' + esc(st.current_id) + ' [' + esc(st.current_kind || '') + ']' +
+        '：<code style="word-break:break-all">' + esc(st.current_sql) + '</code>';
+    } else if (st && st.running) {
+      box.style.display = '';
+      box.textContent = '正在准备执行下一条待执行 SQL…';
+    } else {
+      box.style.display = 'none';
+      box.innerHTML = '';
+    }
+  }
   async function retryBacklog() {
-    if (!confirm('确认重试积压写入？\n将按顺序在从库执行「从库未执行」的写入 SQL；SELECT 读取会跳过并记录跳过状态；全部成功后自动恢复从库同步。')) return;
+    if (!confirm('确认按顺序重试全部待执行 SQL？\n将包括 SELECT、写入、事务提交和其他语句，逐条在从库执行，不再跳过任何类别；只有全部执行完成且待执行列表为空才恢复从库同步。')) return;
     const retryBtn = $('replicaRetryBacklog');
     if (retryBtn) { retryBtn.disabled = true; retryBtn.textContent = '重试中…'; }
     try {
@@ -2961,11 +3046,17 @@
       const d = r.data || {};
       if (!d.ok) { $('replicaMsg').textContent = '重试积压失败：' + (d.error || ('HTTP ' + r.status)); if (retryBtn) { retryBtn.disabled = false; retryBtn.textContent = '重试积压并继续'; } return; }
       $('replicaMsg').textContent = d.message || '已开始重试积压…';
+      loadPendingSql();
+      let tick = 0;
       const poll = async () => {
         const sr = await requestJson('/api/replica/retry/status', { method: 'GET' });
         const st = sr.data || {};
         if (st.message) $('replicaMsg').textContent = st.message;
+        renderRetryCurrent(st);
+        if (tick++ % 3 === 0) loadPendingSql();
         if (st.running) { setTimeout(poll, 700); return; }
+        renderRetryCurrent(null);
+        loadPendingSql();
         if (retryBtn) { retryBtn.disabled = false; retryBtn.textContent = '重试积压并继续'; }
         toast(st.ok ? '积压重试完成' : '积压重试失败');
         loadReplicaTables(false);
@@ -3183,9 +3274,12 @@
 
   $('replicaRefreshTables').addEventListener('click', () => { loadReplicaTables(true); });
   $('replicaRetryBacklog').addEventListener('click', retryBacklog);
+  $('replicaRefreshPending').addEventListener('click', () => loadPendingSql());
+  $('pendingLoadMore').addEventListener('click', () => loadPendingSql(true));
   $('replicaCompare').addEventListener('click', () => compareReplicaTable(''));
   $('replicaDiffSync').addEventListener('click', diffSyncAll);
   $('replicaResyncAll').addEventListener('click', resyncAllTables);
+  setInterval(() => { if (currentPage === 'replica' && !document.hidden) loadPendingSql(); }, 4000);
 
   $('refreshBtn').addEventListener('click', () => {
     if (currentPage === 'overview') {
@@ -3200,6 +3294,7 @@
       loadAnalysis();
     } else if (currentPage === 'replica') {
       loadReplicaTables(true);
+      loadPendingSql();
     } else if (currentPage === 'users') {
       loadUsers();
     } else if (currentPage === 'settings') {

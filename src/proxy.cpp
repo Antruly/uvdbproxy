@@ -853,7 +853,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.24 only speaks mysql_native_password. A client that asks for another
+  // 0.2.25 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -962,7 +962,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.24; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.25; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1074,7 +1074,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.24");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.25");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1087,7 +1087,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.24");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.25");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1098,7 +1098,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.24 "
+                "this command is not supported by uvdbproxy 0.2.25 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1144,6 +1144,17 @@ void ClientSession::start_command() {
     return allow;
   };
   cmd_start_ms_ = now_ms();
+  cmd_backlog_track_ =
+      (cmd_.kind == QueuedCommand::Kind::kQuery ||
+       cmd_.kind == QueuedCommand::Kind::kInitDb) &&
+      ctx_->wodenbase_failed();
+  cmd_backlog_emitted_ = false;
+  cmd_primary_success_ = false;
+  cmd_backlog_sql_ = cmd_.kind == QueuedCommand::Kind::kInitDb
+                         ? "USE `" + cmd_.sql + "`"
+                         : cmd_.sql;
+  cmd_backlog_elapsed_ = 0;
+  cmd_backlog_affected_ = 0;
   primary_result_ = QueryResult();
   write_primary_ = QueryResult();
   primary_read_ms_ = 0;
@@ -1226,6 +1237,7 @@ void ClientSession::start_command() {
     while (!norm.empty() && norm.back() == ' ') norm.pop_back();
     if (norm == "SET NAMES UTF8MB4" || norm == "SET NAMES 'UTF8MB4'" ||
         norm == "SET NAMES \"UTF8MB4\"") {
+      cmd_primary_success_ = true;
       emit_sql_record(cmd_.sql, "success", 0, 0, 0, std::string());
       write_ok(cmd_.seq, QueryResult());
       finish_command();
@@ -1368,6 +1380,13 @@ void ClientSession::start_mysql_prepare(const std::string& sql,
 
 void ClientSession::finish_command() {
   if (!in_command_) return;  // already finished; do not run the next command twice
+  if (cmd_backlog_track_ && cmd_primary_success_ && !cmd_backlog_emitted_) {
+    cmd_backlog_emitted_ = true;
+    emit_sql_record(cmd_backlog_sql_.empty() ? cmd_.sql : cmd_backlog_sql_,
+                    "skipped", cmd_backlog_elapsed_, 0, cmd_backlog_affected_,
+                    "从库未执行：已进入待执行队列，等待恢复重试",
+                    std::string(), true);
+  }
   in_command_ = false;
   pump();
 }
@@ -1408,6 +1427,10 @@ void ClientSession::on_mysql_done(WorkItem* item) {
   if (connect_failed && result.ok) {
     result.set_error(2003, "HY000", "MySQL is not connected");
   }
+  cmd_primary_success_ = result.ok;
+  cmd_backlog_elapsed_ = elapsed;
+  cmd_backlog_affected_ = result.affected_rows;
+  if (!pending_mirror_sql_.empty()) cmd_backlog_sql_ = pending_mirror_sql_;
 
   if (was_prepare) {
     if (!result.ok) {
@@ -2023,6 +2046,19 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     emit_job_record(write_job_, "error", elapsed,
                     query_error_text(failed, note));
     report_write_failure(failed, elapsed, note, std::string());
+    if (write_job_->batch) {
+      for (const std::string& s : write_job_->batch_sqls) {
+        emit_sql_record(s, "skipped", elapsed, 0,
+                        write_primary_.affected_rows,
+                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                        std::string(), true);
+      }
+    } else {
+      emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
+                      write_primary_.affected_rows,
+                      "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                      std::string(), true);
+    }
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -2033,6 +2069,19 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
                     query_error_text(result, note.empty() ? "error" : note));
     report_write_failure(result, elapsed, note.empty() ? "error" : note,
                          std::string());
+    if (write_job_->batch) {
+      for (const std::string& s : write_job_->batch_sqls) {
+        emit_sql_record(s, "skipped", elapsed, 0,
+                        write_primary_.affected_rows,
+                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                        std::string(), true);
+      }
+    } else {
+      emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
+                      write_primary_.affected_rows,
+                      "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                      std::string(), true);
+    }
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -2068,6 +2117,10 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   }
   emit_job_record(write_job_, "inconsistent", elapsed, detail);
   report_write_failure(result, elapsed, "affected_rows_mismatch", detail);
+  emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
+                  write_primary_.affected_rows,
+                  "从库首次执行失败，已进入待执行队列，等待恢复重试：" + detail,
+                  std::string(), true);
   latch("write_failed", cmd_.sql);
   send_result(cmd_.seq, write_primary_);
   finish_command();
@@ -2139,6 +2192,11 @@ void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
     // mismatch: SQL does not define the order inside an ORDER BY tie group.
     // Keep the latch for cell/row_count/column differences only.
     if (ctx_->stop_on_mismatch() && cmp.reason != "row_order") {
+      emit_sql_record(job->sql, "skipped", job->primary_ms, 0,
+                      job->primary.affected_rows,
+                      "读取不一致触发锁定，已进入待执行队列，等待恢复重试：" +
+                          diff_detail,
+                      std::string(), true);
       latch("read_diff", job->sql);
     }
     return;
@@ -2338,6 +2396,19 @@ void ClientSession::on_timer(const std::string& tag) {
                       "从库 write did not finish within "
                       "PROXY_WRITE_TIMEOUT_MS");
     report_write_failure(timeout, elapsed, "timeout", std::string());
+    if (write_job_->batch) {
+      for (const std::string& s : write_job_->batch_sqls) {
+        emit_sql_record(s, "skipped", elapsed, 0,
+                        write_job_->primary.affected_rows,
+                        "从库写入超时触发锁定，已进入待执行队列，等待恢复重试",
+                        std::string(), true);
+      }
+    } else {
+      emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
+                      write_job_->primary.affected_rows,
+                      "从库写入超时触发锁定，已进入待执行队列，等待恢复重试",
+                      std::string(), true);
+    }
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -2478,7 +2549,16 @@ void ClientSession::emit_sql_record(const std::string& sql,
                                     const std::string& status,
                                     uint64_t mysql_ms, uint64_t replica_ms,
                                     uint64_t affected_rows,
-                                    const std::string& error) {
+                                    const std::string& error,
+                                    const std::string& db_override,
+                                    bool force) {
+  if (!force && cmd_backlog_track_ && cmd_primary_success_ &&
+      (status == "success" || status == "skipped")) {
+    // The command started while the replica was locked. Its normal per-branch
+    // record is replaced by exactly one ordered backlog row emitted in
+    // finish_command(); avoid double records and keep arrival order.
+    return;
+  }
   SqlStore* store = ctx_->sql_store();
   if (store == nullptr || !store->is_open()) return;
   SqlRecord rec;
@@ -2493,7 +2573,7 @@ void ClientSession::emit_sql_record(const std::string& sql,
   rec.affected_rows = affected_rows;
   rec.error = error;
   rec.replica_engine = ctx_->cfg().mirror.engine;
-  rec.db = current_db_;
+  rec.db = db_override.empty() ? current_db_ : db_override;
   store->enqueue(std::move(rec));
 }
 
@@ -2501,7 +2581,8 @@ void ClientSession::emit_skipped_batch(
     const std::vector<std::string>& sqls) {
   for (const std::string& sql : sqls) {
     emit_sql_record(sql, "skipped", 0, 0, 0,
-                    "从库未执行：事务缓冲内的写入已进入积压，可重试补同步");
+                    "从库未执行：事务缓冲内的写入已进入待执行队列，可重试补同步",
+                    std::string(), true);
   }
 }
 

@@ -123,6 +123,8 @@ class Dashboard {
                                    uvcpp::uvcpp_http_response& resp);
   void route_replica_retry_status(uvcpp::uvcpp_http_request& req,
                                   uvcpp::uvcpp_http_response& resp);
+  void route_replica_pending(uvcpp::uvcpp_http_request& req,
+                             uvcpp::uvcpp_http_response& resp);
   void route_replica_resync(uvcpp::uvcpp_http_request& req,
                             uvcpp::uvcpp_http_response& resp);
   void route_replica_diffsync(uvcpp::uvcpp_http_request& req,
@@ -172,6 +174,13 @@ class Dashboard {
   int backlog_replayed_ = 0;
   int backlog_reads_skipped_ = 0;
   int backlog_failed_ = 0;
+  int64_t backlog_current_id_ = 0;
+  std::string backlog_current_sql_;
+  std::string backlog_current_kind_;
+  std::string backlog_current_db_;
+  uint64_t backlog_current_conn_ = 0;
+  int64_t backlog_total_ = 0;
+  int64_t backlog_remaining_ = 0;
 };
 
 }  // namespace mdp

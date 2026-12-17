@@ -623,6 +623,14 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
                                                 uvcpp::uvcpp_tcp_client*) {
     route_replica_retry_status(req, resp);
   });
+  server_->get("/api/replica/pending", [this](
+                                           uvcpp::uvcpp_http_request& req,
+                                           uvcpp::uvcpp_http_response& resp,
+                                           uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_replica_pending(req, resp);
+  });
   server_->post("/api/replica/diffsync/start", [this, post_guard](
                                                  uvcpp::uvcpp_http_request& req,
                                                  uvcpp::uvcpp_http_response& resp,
@@ -741,7 +749,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.24 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.25 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -889,7 +897,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.24 console and any existing
+  // `mirror` is kept as an alias so the 0.2.25 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1168,7 +1176,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.24 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.25 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "stop_on_read_mismatch") {
@@ -1199,7 +1207,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.24 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.25 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1590,25 +1598,100 @@ void Dashboard::route_replica_tables(uvcpp::uvcpp_http_request&,
 
 namespace {
 std::string backlog_state_json(bool running, const std::string& message,
-                               int replayed, int reads_skipped, int failed) {
+                               int replayed, int reads_skipped, int failed,
+                               int64_t current_id, const std::string& current_sql,
+                               const std::string& current_kind,
+                               const std::string& current_db,
+                               uint64_t current_conn, int64_t total,
+                               int64_t remaining) {
   std::ostringstream os;
   os << "{\"ok\":" << (failed == 0 ? "true" : "false")
      << ",\"running\":" << (running ? "true" : "false")
      << ",\"message\":" << json_quote(message)
      << ",\"replayed\":" << replayed << ",\"reads_skipped\":" << reads_skipped
-     << ",\"failed\":" << failed << "}";
+     << ",\"failed\":" << failed
+     << ",\"current_id\":" << current_id
+     << ",\"current_sql\":" << json_quote(current_sql)
+     << ",\"current_kind\":" << json_quote(current_kind)
+     << ",\"current_db\":" << json_quote(current_db)
+     << ",\"current_connection_id\":" << current_conn
+     << ",\"total\":" << total << ",\"remaining\":" << remaining << "}";
   return os.str();
 }
 }  // namespace
 
 void Dashboard::route_replica_retry_status(uvcpp::uvcpp_http_request&,
                                            uvcpp::uvcpp_http_response& resp) {
+  int64_t remaining = -1;
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store != nullptr && store->is_open()) {
+    std::string eerr;
+    if (!store->count_skipped(&remaining, &eerr)) remaining = -1;
+  }
   std::lock_guard<std::mutex> lock(backlog_mu_);
   send_json(resp, 200,
             backlog_state_json(backlog_retry_running_.load(), backlog_message_,
                                backlog_replayed_, backlog_reads_skipped_,
-                               backlog_failed_),
+                               backlog_failed_, backlog_current_id_,
+                               backlog_current_sql_, backlog_current_kind_,
+                               backlog_current_db_, backlog_current_conn_,
+                               backlog_total_,
+                               remaining >= 0 ? remaining : backlog_remaining_),
             "");
+}
+
+void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
+                                      uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store == nullptr || !store->is_open()) {
+    send_json(resp, 503,
+              "{\"ok\":false,\"error\":\"SQL 记录存储不可用，无法读取待执行 SQL\"}",
+              "");
+    return;
+  }
+  int limit = std::atoi(query_value(req.url, "limit", "200").c_str());
+  if (limit <= 0) limit = 200;
+  if (limit > 1000) limit = 1000;
+  int64_t after_id = 0;
+  const std::string after = query_value(req.url, "after_id", "0");
+  if (!after.empty()) after_id = static_cast<int64_t>(std::strtoll(after.c_str(), nullptr, 10));
+  std::vector<SqlRecordRow> rows;
+  std::string err;
+  if (!store->list_skipped_page(after_id, limit, &rows, &err)) {
+    send_json(resp, 500,
+              std::string("{\"ok\":false,\"error\":") + json_quote(err) + "}",
+              "");
+    return;
+  }
+  int64_t total = 0;
+  if (!store->count_skipped(&total, &err)) total = static_cast<int64_t>(rows.size());
+  bool running = false;
+  int64_t current_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(backlog_mu_);
+    running = backlog_retry_running_.load();
+    current_id = backlog_current_id_;
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"running\":" << (running ? "true" : "false")
+     << ",\"current_id\":" << current_id << ",\"total\":" << total
+     << ",\"count\":" << rows.size() << ",\"records\":[";
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const SqlRecordRow& row = rows[i];
+    if (i) os << ",";
+    os << "{\"id\":" << row.id << ",\"ts\":" << json_quote(row.record.ts)
+       << ",\"connection_id\":" << row.record.connection_id
+       << ",\"kind\":" << json_quote(row.record.kind)
+       << ",\"db\":" << json_quote(row.record.db)
+       << ",\"sql\":" << json_quote(row.record.sql)
+       << ",\"status\":" << json_quote(row.record.status)
+       << ",\"mysql_ms\":" << row.record.mysql_ms
+       << ",\"replica_ms\":" << row.record.replica_ms
+       << ",\"affected_rows\":" << row.record.affected_rows
+       << ",\"error\":" << json_quote(row.record.error) << "}";
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
 }
 
 void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
@@ -1635,12 +1718,24 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
               "");
     return;
   }
+  int64_t initial_total = 0;
+  {
+    std::string eerr;
+    store->count_skipped(&initial_total, &eerr);
+  }
   {
     std::lock_guard<std::mutex> lock(backlog_mu_);
-    backlog_message_ = "正在重试积压写入…";
+    backlog_message_ = "正在按顺序重试全部待执行 SQL（含读取/写入/事务控制/其他）…";
     backlog_replayed_ = 0;
     backlog_reads_skipped_ = 0;
     backlog_failed_ = 0;
+    backlog_current_id_ = 0;
+    backlog_current_sql_.clear();
+    backlog_current_kind_.clear();
+    backlog_current_db_.clear();
+    backlog_current_conn_ = 0;
+    backlog_total_ = initial_total;
+    backlog_remaining_ = initial_total;
   }
   std::thread([this, store]() {
     int replayed = 0;
@@ -1661,32 +1756,26 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
       failed = 1;
       msg = "从库连接失败，积压未重试: " + err;
     } else {
-      {
-        std::vector<SqlRecordRow> pending;
-        std::string lerr;
-        if (store->list_skipped(&pending, &lerr)) {
-          for (const SqlRecordRow& row : pending) {
-            if (row.record.kind == "SELECT") {
-              std::string uerr;
-              store->update_record_outcome(
-                  row.id, "skipped", 0,
-                  "读取跳过：非并发执行，无比对意义，不参与积压重试", &uerr);
-              ++reads_skipped;
-            }
-          }
-        }
-      }
-      for (int pass = 0; pass < 10 && failed == 0; ++pass) {
+      int64_t after_id = 0;
+      while (failed == 0) {
         std::vector<SqlRecordRow> rows;
-        if (!store->list_skipped(&rows, &err)) {
+        if (!store->list_skipped_page(after_id, 200, &rows, &err)) {
           failed = 1;
-          msg = "读取积压失败: " + err;
+          msg = "读取待执行 SQL 失败: " + err;
           break;
         }
-        bool any_write = false;
+        if (rows.empty()) break;
+        bool progressed = false;
         for (const SqlRecordRow& row : rows) {
-          if (row.record.kind == "SELECT") continue;
-          any_write = true;
+          after_id = row.id;
+          {
+            std::lock_guard<std::mutex> lock(backlog_mu_);
+            backlog_current_id_ = row.id;
+            backlog_current_sql_ = row.record.sql;
+            backlog_current_kind_ = row.record.kind;
+            backlog_current_db_ = row.record.db;
+            backlog_current_conn_ = row.record.connection_id;
+          }
           const uint64_t t0 = now_ms();
           const std::string query_db =
               row.record.db.empty() ? db : row.record.db;
@@ -1698,15 +1787,23 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
                             (r.error_message.empty() ? std::string()
                                                      : ": " + r.error_message);
             std::string uerr;
-            store->update_record_outcome(row.id, "error", elapsed, e, &uerr);
-            msg = "重试积压写入失败（已停止，从库仍未恢复）: " + e;
+            // Keep the row in the backlog (status skipped + error) so the next
+            // retry starts again from this first failed statement.
+            store->update_record_outcome(row.id, "skipped", elapsed, e, &uerr);
+            msg = "重试待执行 SQL 失败（已停止，从库仍未恢复，待执行 SQL 仍保留）: " + e;
             break;
           }
           std::string uerr;
           store->update_record_outcome(row.id, "success", elapsed, "", &uerr);
           ++replayed;
+          progressed = true;
+          {
+            std::lock_guard<std::mutex> lock(backlog_mu_);
+            backlog_replayed_ = replayed;
+          }
         }
-        if (!any_write) break;
+        if (failed != 0) break;
+        if (!progressed) break;
       }
     }
     if (failed != 0) {
@@ -1715,37 +1812,35 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
       backlog_reads_skipped_ = reads_skipped;
       backlog_failed_ = failed;
       backlog_message_ = msg;
+      backlog_current_id_ = 0;
+      backlog_current_sql_.clear();
+      backlog_current_kind_.clear();
+      backlog_current_db_.clear();
+      backlog_current_conn_ = 0;
       backlog_retry_running_.store(false);
       return;
     }
-    // Finalize on the proxy loop thread: flush pending SQL records, verify
-    // there are no un-replayed writes, then clear the latch. Because client
-    // commands also run on this loop, no live statement can be executed on
-    // the replica in between the check and the resume.
+    // Finalize on the proxy loop thread: flush pending SQL records, count ALL
+    // remaining skipped rows (reads/writes/transaction/other), and only clear
+    // the latch when the pending list is truly empty.
     ctx_->post_to_loop([this, replayed, reads_skipped]() {
       int failed = 0;
       std::string msg;
       std::string err;
-      int remaining = 0;
+      int64_t remaining = 0;
       SqlStore* store = ctx_->sql_store();
       if (store == nullptr || !store->is_open()) {
         failed = 1;
         msg = "SQL 记录存储不可用，无法确认积压已追平，从库保持锁定";
       } else {
         store->flush();
-        std::vector<SqlRecordRow> rows;
-        if (!store->list_skipped(&rows, &err)) {
+        if (!store->count_skipped(&remaining, &err)) {
           failed = 1;
-          msg = "检查积压状态失败，从库保持锁定: " + err;
-        } else {
-          for (const SqlRecordRow& row : rows) {
-            if (row.record.kind != "SELECT") ++remaining;
-          }
-          if (remaining > 0) {
-            failed = 1;
-            msg = "仍有 " + std::to_string(remaining) +
-                  " 条积压写入未追平，从库保持锁定，未恢复实时同步";
-          }
+          msg = "检查待执行 SQL 状态失败，从库保持锁定: " + err;
+        } else if (remaining > 0) {
+          failed = 1;
+          msg = "仍有 " + std::to_string(remaining) +
+                " 条待执行 SQL 未追平，从库保持锁定，未恢复实时同步";
         }
       }
       if (failed == 0) {
@@ -1753,9 +1848,8 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
           failed = 1;
           msg = "积压已追平，但恢复从库失败: " + err;
         } else {
-          msg = "积压已追平并强校验：写入 " + std::to_string(replayed) +
-                " 条，跳过读取 " + std::to_string(reads_skipped) +
-                " 条；已恢复实时同步";
+          msg = "积压已追平并强校验：共执行 " + std::to_string(replayed) +
+                " 条待执行 SQL（读取/写入/事务提交/其他全部），待执行剩余 0 条；已恢复实时同步";
         }
       }
       std::lock_guard<std::mutex> lock(backlog_mu_);
@@ -1763,13 +1857,20 @@ void Dashboard::route_replica_retry_backlog(uvcpp::uvcpp_http_request&,
       backlog_reads_skipped_ = reads_skipped;
       backlog_failed_ = failed;
       backlog_message_ = msg;
+      backlog_current_id_ = 0;
+      backlog_current_sql_.clear();
+      backlog_current_kind_.clear();
+      backlog_current_db_.clear();
+      backlog_current_conn_ = 0;
+      backlog_remaining_ = failed == 0 ? 0 : remaining;
       backlog_retry_running_.store(false);
     });
   }).detach();
   send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"已开始重试积压写入，读取 SQL 将跳过并记录\"}",
+            "{\"ok\":true,\"message\":\"已开始按顺序重试全部待执行 SQL（含读取/写入/事务控制/其他），不会跳过任何类别\"}",
             "");
 }
+
 
 void Dashboard::route_replica_diffsync_start(uvcpp::uvcpp_http_request& req,
                                              uvcpp::uvcpp_http_response& resp) {

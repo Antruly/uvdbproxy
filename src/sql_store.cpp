@@ -586,6 +586,8 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
       "ON sql_records(status);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_status_id "
+      "ON sql_records(status, id);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_kind ON sql_records(kind);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_mysql_ms "
       "ON sql_records(mysql_ms);"
@@ -914,9 +916,12 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
   return true;
 }
 
-bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
+bool SqlStore::list_skipped_page(int64_t after_id, int limit,
+                                 std::vector<SqlRecordRow>* out,
+                                 std::string* err) {
   if (out == nullptr) return false;
   out->clear();
+  if (limit <= 0) limit = 200;
   sqlite3* db = nullptr;
   if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
                                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
@@ -930,9 +935,11 @@ bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
   const char* sql =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
       "replica_ms, affected_rows, error, replica_engine, db FROM sql_records "
-      "WHERE status='skipped' ORDER BY id ASC LIMIT 2000";
+      "WHERE status='skipped' AND id > ? ORDER BY id ASC LIMIT ?";
   bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
   if (ok) {
+    sqlite3_bind_int64(st, 1, static_cast<sqlite3_int64>(after_id));
+    sqlite3_bind_int(st, 2, limit);
     while (sqlite3_step(st) == SQLITE_ROW) {
       SqlRecordRow row;
       row.id = sqlite3_column_int64(st, 0);
@@ -941,6 +948,37 @@ bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
     }
   } else if (err != nullptr) {
     *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+bool SqlStore::list_skipped(std::vector<SqlRecordRow>* out, std::string* err) {
+  return list_skipped_page(0, 2000, out, err);
+}
+
+bool SqlStore::count_skipped(int64_t* count, std::string* err) {
+  if (count == nullptr) return false;
+  *count = 0;
+  sqlite3* db = nullptr;
+  if (path_.empty() || sqlite3_open_v2(path_.c_str(), &db,
+                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+                                       nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+      db, "SELECT COUNT(*) FROM sql_records WHERE status='skipped'", -1, &st,
+      nullptr) == SQLITE_OK;
+  if (ok && sqlite3_step(st) == SQLITE_ROW) {
+    *count = sqlite3_column_int64(st, 0);
+  } else {
+    ok = false;
+    if (err != nullptr) *err = sqlite3_errmsg(db);
   }
   if (st != nullptr) sqlite3_finalize(st);
   sqlite3_close(db);
