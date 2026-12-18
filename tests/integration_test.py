@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.36.
+"""Integration tests for uvdbproxy 0.2.37.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -700,7 +700,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.36" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.37" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1109,6 +1109,18 @@ def test_sql_records(binary, tmp, args):
               all(r["mysql_ms"] >= 1000 for r in d["records"]) and
               any("SLEEP" in r["sql"].upper() for r in d["records"]),
               "duration >=1s filter works")
+        # Filter: replica duration <1s and >=1s (uses replica_ms, not mysql_ms).
+        st, _, body = p.http("GET", "/api/sql?replica_duration=lt1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["replica_ms"] < 1000 for r in d["records"]),
+              "replica duration <1s filter works")
+        st, _, body = p.http("GET", "/api/sql?replica_duration=1", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d["total"] >= 1 and
+              all(r["replica_ms"] >= 1000 for r in d["records"]) and
+              any("SLEEP" in r["sql"].upper() for r in d["records"]),
+              "replica duration >=1s filter works")
         # Filter: status.
         for status in ("success", "inconsistent", "row_order", "error"):
             st, _, body = p.http("GET", "/api/sql?status=" + status,

@@ -50,6 +50,8 @@ struct SqlQueryFilter {
   std::string status;
   // "" | "lt1" (<1s) | "1" | "2" | "3" | "4" | "5" | "10" (>=N s)
   std::string duration;
+  // Same encoding as `duration`, but filters on replica_ms.
+  std::string replica_duration;
   std::string q;  // substring match on SQL
   // "" (all) | "single" (0/1 table) | "multi" (>1 table)
   std::string table_scope;

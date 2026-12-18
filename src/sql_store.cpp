@@ -921,6 +921,18 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
         }
       }
     }
+    if (!filter.replica_duration.empty()) {
+      if (filter.replica_duration == "lt1") {
+        w.sql += (w.sql.empty() ? "" : " AND ");
+        w.sql += "replica_ms < 1000";
+      } else {
+        long secs = std::strtol(filter.replica_duration.c_str(), nullptr, 10);
+        if (secs > 0) {
+          if (!w.sql.empty()) w.sql += " AND ";
+          w.sql += "replica_ms >= " + std::to_string(secs * 1000);
+        }
+      }
+    }
     if (filter.table_scope == "multi") {
       if (!w.sql.empty()) w.sql += " AND ";
       w.sql += "table_count > 1";
