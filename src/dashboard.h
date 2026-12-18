@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -14,6 +15,7 @@
 #include "auth.h"
 #include "config.h"
 #include "json.h"
+#include "manual_analysis.h"
 #include "proxy.h"
 #include "session.h"
 
@@ -146,6 +148,20 @@ class Dashboard {
                  uvcpp::uvcpp_http_response& resp);
   void route_analysis(uvcpp::uvcpp_http_request& req,
                       uvcpp::uvcpp_http_response& resp);
+  void route_analysis_compare(uvcpp::uvcpp_http_request& req,
+                              uvcpp::uvcpp_http_response& resp);
+  void route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
+                                     uvcpp::uvcpp_http_response& resp);
+  void route_analysis_timeseries(uvcpp::uvcpp_http_request& req,
+                                 uvcpp::uvcpp_http_response& resp);
+  void route_analysis_timeseries_samples(uvcpp::uvcpp_http_request& req,
+                                         uvcpp::uvcpp_http_response& resp);
+  void route_analysis_manual_start(uvcpp::uvcpp_http_request& req,
+                                   uvcpp::uvcpp_http_response& resp);
+  void route_analysis_manual_status(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp);
+  void route_analysis_manual_runs(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
   void route_sql_export(uvcpp::uvcpp_http_request& req,
                         uvcpp::uvcpp_http_response& resp);
 
@@ -194,6 +210,29 @@ class Dashboard {
   uint64_t backlog_current_conn_ = 0;
   int64_t backlog_total_ = 0;
   int64_t backlog_remaining_ = 0;
+  // Small in-memory analytics response cache; invalidated when MAX(sql_records.id)
+  // changes or a TTL expires. The timeseries cache merges new rows incrementally.
+  struct ResponseCacheEntry {
+    int64_t max_id = 0;
+    uint64_t built_ms = 0;
+    std::string json;
+  };
+  struct TsAgg {
+    uint64_t count = 0;
+    long double sum_ms = 0;
+    uint64_t max_ms = 0;
+  };
+  struct TsCacheEntry {
+    int64_t max_id = 0;
+    uint64_t built_ms = 0;
+    bool primed = false;
+    std::map<int64_t, std::map<std::string, TsAgg>> buckets;
+    std::string json;
+  };
+  ManualAnalysis manual_;
+  std::mutex analysis_cache_mu_;
+  std::map<std::string, ResponseCacheEntry> response_cache_;
+  std::map<std::string, TsCacheEntry> timeseries_cache_;
 };
 
 }  // namespace mdp

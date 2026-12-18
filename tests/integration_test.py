@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.37.
+"""Integration tests for uvdbproxy 0.2.38.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -20,6 +20,8 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
+import datetime
 import socket
 import struct
 import subprocess
@@ -700,7 +702,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.37" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.38" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1189,6 +1191,208 @@ def test_sql_records(binary, tmp, args):
         today = json.loads(body)
         check(st == 200 and today.get("total") >= 1,
               "analysis range=today works")
+        check(isinstance(today.get("replica"), dict) and
+              today["replica"].get("total") == today.get("total") and
+              "top_slow" in today["replica"],
+              "analysis includes the replica-side breakdown")
+
+        # Seed deterministic synthetic rows for comparison/export/timeseries
+        # (timestamped now so range=today includes them on every host TZ).
+        import datetime as _dt
+        _now = _dt.datetime.now(_dt.timezone.utc)
+        def _ts(sec):
+            return (_now - _dt.timedelta(seconds=sec)).strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z")
+        db_path = os.path.join(data, "sql-timing.sqlite3")
+        conn = sqlite3.connect(db_path)
+        rows = [
+            (_ts(20), 2, "SELECT", "SELECT slow_small", 1, "success",
+             200, 240, 1, "", "mysql", db, 0, ""),
+            (_ts(19), 2, "SELECT", "SELECT slow_big", 1, "success",
+             200, 300, 1, "", "mysql", db, 0, ""),
+            (_ts(18), 2, "UPDATE", "UPDATE rec_probe SET name=name", 1,
+             "success", 500, 800, 1, "", "mysql", db, 0, ""),
+            (_ts(17), 2, "SELECT", "SELECT fast_primary", 1, "success",
+             1500, 1200, 1, "", "mysql", db, 0, ""),
+            (_ts(16), 2, "SELECT", "SELECT peak_row", 1, "inconsistent",
+             900, 910, 1, "cell diff", "mysql", db, 0, ""),
+        ]
+        conn.executemany(
+            "INSERT INTO sql_records (ts,connection_id,kind,sql,table_count,"
+            "status,mysql_ms,replica_ms,affected_rows,error,replica_engine,"
+            "db,manual_skip,tables) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows)
+        conn.commit()
+        conn.close()
+
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today", cookie=cookie)
+        with_rep = json.loads(body)
+        check(st == 200 and with_rep.get("replica", {}).get("total") ==
+              with_rep.get("total"),
+              "analysis primary and replica totals both include synthetic rows")
+        check(with_rep.get("replica", {}).get("max_ms") == 1200 and
+              with_rep.get("max_ms") == 1500,
+              "analysis separates primary and replica max latencies")
+
+        cmp_path = ("/api/analysis/compare?range=today&min_pct=10&"
+                    "min_diff_ms=100&limit=200")
+        st, _, body = p.http("GET", cmp_path, cookie=cookie)
+        cmp1 = json.loads(body)
+        check(st == 200 and cmp1.get("total") == 3,
+              "compare requires both pct and absolute thresholds (%s)" %
+              cmp1.get("total"))
+        sqls = [r["sql"] for r in cmp1.get("records", [])]
+        check("SELECT slow_small" not in sqls and
+              "SELECT slow_big" in sqls and
+              "UPDATE rec_probe SET name=name" in sqls and
+              "SELECT fast_primary" in sqls,
+              "compare thresholds exclude the 40ms/20%% row (%s)" % sqls)
+        one = next(r for r in cmp1["records"]
+                   if r["sql"] == "SELECT slow_big")
+        check(one.get("diff_ms") == 100 and
+              one.get("faster_side") == "primary" and
+              abs(one.get("pct", 0) - 50.0) < 0.01 and
+              "mysql_ms=200" in one.get("compare_log", "") and
+              "replica_ms=300" in one.get("compare_log", ""),
+              "compare row includes diff/pct/faster side/full log")
+        st, _, body = p.http("GET", cmp_path, cookie=cookie)
+        cmp2 = json.loads(body)
+        check(st == 200 and cmp2.get("cache_hit") is True,
+              "compare response cache hits while max id is unchanged")
+        st, _, body = p.http(
+            "GET", "/api/analysis/compare?range=today&faster=replica",
+            cookie=cookie)
+        rep_only = json.loads(body)
+        check(rep_only.get("total") == 1 and
+              rep_only["records"][0]["sql"] == "SELECT fast_primary",
+              "compare faster=replica filters replica-faster SQL")
+        st, _, body = p.http(
+            "GET", "/api/analysis/compare?range=today&faster=primary",
+            cookie=cookie)
+        prim_only = json.loads(body)
+        check(any(r["sql"] == "SELECT slow_small"
+                  for r in prim_only.get("records", [])),
+              "compare min_pct alone includes 200->240")
+        st, _, body = p.http(
+            "GET", "/api/analysis/compare?range=today&latency_basis=slow"
+            "&min_ms=500&max_ms=1000", cookie=cookie)
+        lat = json.loads(body)
+        check(lat.get("total") == 2 and
+              all(r["sql"] != "SELECT fast_primary"
+                  for r in lat.get("records", [])),
+              "compare latency min/max uses the slower side")
+        selected_id = one["id"]
+        st, _, body = p.http(
+            "GET", "/api/analysis/compare/export.csv?range=today&ids=%d" %
+            selected_id, cookie=cookie)
+        csv_text = body.decode("utf-8", "replace")
+        check(st == 200 and "compare_log" in csv_text and
+              "SELECT slow_big" in csv_text and
+              "mysql_ms=200" in csv_text and
+              "UPDATE rec_probe" not in csv_text,
+              "compare CSV export includes full log and respects ids")
+
+        ts_path = ("/api/analysis/timeseries?range=today&mode=time&"
+                   "bucket=1&metric=mysql_ms")
+        st, _, body = p.http("GET", ts_path, cookie=cookie)
+        ts = json.loads(body)
+        check(st == 200 and ts.get("cache_hit") is False and
+              sum(pt["total"]["count"] for pt in ts.get("points", []))
+              >= len(rows),
+              "timeseries time mode returns aggregated points")
+        st, _, body = p.http("GET", ts_path, cookie=cookie)
+        ts2 = json.loads(body)
+        check(st == 200 and ts2.get("cache_hit") is True,
+              "timeseries response cache hits while unchanged")
+        before_total = sum(pt["total"]["count"]
+                           for pt in ts2.get("points", []))
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO sql_records (ts,connection_id,kind,sql,table_count,"
+            "status,mysql_ms,replica_ms,affected_rows,error,replica_engine,"
+            "db,manual_skip,tables) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (_dt.datetime.now(_dt.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z"), 2, "SELECT",
+             "SELECT incremental_new", 1, "success", 777, 1, 1, "", "mysql",
+             db, 0, ""))
+        conn.commit()
+        conn.close()
+        st, _, body = p.http("GET", ts_path, cookie=cookie)
+        ts3 = json.loads(body)
+        check(st == 200 and ts3.get("incremental") is True and
+              sum(pt["total"]["count"] for pt in ts3.get("points", []))
+              == before_total + 1,
+              "timeseries incremental refresh merges new rows")
+        st, _, body = p.http(
+            "GET", "/api/analysis/timeseries?range=today&mode=id&bucket=2"
+            "&kinds=SELECT&metric=mysql_ms", cookie=cookie)
+        ts_id = json.loads(body)
+        check(st == 200 and ts_id.get("mode") == "id" and
+              len(ts_id.get("points", [])) >= 1 and
+              all(set(pt["series"].keys()) <= {"SELECT"}
+                  for pt in ts_id["points"]),
+              "timeseries id mode and kind filter work")
+        st, _, body = p.http(
+            "GET", "/api/analysis/timeseries/samples?range=today&mode=id"
+            "&bucket=2&key=%d" % ts_id["points"][0]["key"], cookie=cookie)
+        samples = json.loads(body)
+        check(st == 200 and samples.get("ok") and
+              len(samples.get("records", [])) >= 1,
+              "timeseries point drill-down returns SQL records")
+
+        st, _, body = p.http(
+            "POST", "/api/analysis/manual/start",
+            {"sql": "SELECT id, SLEEP(0.2) FROM rec_probe WHERE id=2",
+             "mode": "custom"}, cookie=cookie)
+        manual_start = json.loads(body)
+        job_id = manual_start.get("job_id", "")
+        check(st == 200 and manual_start.get("ok") and job_id,
+              "manual read-only SQL analysis starts")
+        manual = {}
+        deadline = time.time() + 10
+        while job_id and time.time() < deadline:
+            st, _, body = p.http(
+                "GET", "/api/analysis/manual/status?job_id=" + job_id,
+                cookie=cookie)
+            manual = json.loads(body)
+            if not manual.get("running"):
+                break
+            time.sleep(0.1)
+        mres = manual.get("result") or {}
+        check(mres.get("ok") is True and
+              mres.get("primary", {}).get("ms", 0) >= 150 and
+              mres.get("replica", {}).get("ms", 0) >= 150 and
+              mres.get("rows_equal") is True,
+              "manual analysis executes both sides and compares results")
+        pids_ok = (mres.get("primary", {}).get("pid", 0) > 0 and
+                   mres.get("replica", {}).get("pid", 0) > 0) or bool(
+                       mres.get("metrics_note"))
+        check(pids_ok and len(mres.get("samples", [])) >= 2 and
+              "primary_cpu_pct" in mres.get("peak", {}),
+              "manual analysis records listener PIDs/metrics or explains why")
+        st, _, body = p.http(
+            "GET", "/api/analysis/manual/runs?range=today", cookie=cookie)
+        runs = json.loads(body)
+        check(st == 200 and runs.get("total", 0) >= 1 and
+              any(r.get("sql", "").startswith("SELECT id, SLEEP(0.2)")
+                  for r in runs.get("records", [])),
+              "manual analysis run persisted in its own table")
+        st, _, body = p.http(
+            "POST", "/api/analysis/manual/start",
+            {"sql": "UPDATE rec_probe SET name='x' WHERE id=2",
+             "mode": "custom"}, cookie=cookie)
+        need = json.loads(body)
+        check(st == 400 and need.get("needs_confirm") is True,
+              "manual custom non-read-only SQL needs confirmation")
+        st, _, body = p.http(
+            "POST", "/api/analysis/manual/start",
+            {"sql": "UPDATE rec_probe SET name='x' WHERE id=2",
+             "mode": "replay"}, cookie=cookie)
+        rep_err = json.loads(body)
+        check(st == 400 and ("只读" in rep_err.get("error", "") or
+                            "read-only" in rep_err.get("error", "").lower()),
+              "manual replay rejects non-read-only SQL")
 
         # CSV export is session-protected and contains the header.
         st, _, body = p.http("GET", "/api/sql/export.csv", cookie=cookie)

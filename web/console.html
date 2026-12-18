@@ -596,6 +596,11 @@
     .kpi-grid.six { grid-template-columns: 1fr; }
     .control-actions .btn { flex: 1 1 auto; justify-content: center; }
   }
+  .field-inline{display:inline-flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted,#667)}
+  .field-inline input,.field-inline select{padding:5px 7px;border:1px solid var(--border,#d4d8df);border-radius:6px;background:transparent;color:inherit}
+  .chart-legend{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:6px;font-size:12px}
+  .chart-legend span{display:inline-flex;align-items:center;gap:5px}
+  .chart-legend i{display:inline-block;width:12px;height:3px;border-radius:2px}
 </style>
 </head>
 <body>
@@ -945,8 +950,12 @@
       <!-- ============ ANALYTICS ============ -->
       <section class="page" id="page-analytics">
         <div class="section-head" style="margin-top:0">
-          <div><h2>数据分析</h2><p>按类型、表数量和执行耗时拆解</p></div>
+          <div><h2>数据分析</h2><p>按类型、表数量和执行耗时拆解 · 可切换主库/从库视角</p></div>
           <div class="head-actions">
+            <select class="filter" id="aTarget" aria-label="视角">
+              <option value="primary">主库视角</option>
+              <option value="replica">从库视角</option>
+            </select>
             <select class="filter" id="aRange" aria-label="时间范围">
               <option value="today" selected>今天</option>
               <option value="7d">最近一周</option>
@@ -1007,10 +1016,10 @@
 
         <div class="grid-two even" style="margin-top:14px">
           <article class="card">
-            <div class="card-head"><div><h2>慢 SQL 排行</h2><p>按 MySQL 执行耗时 · 点击行查看详情</p></div><span class="tag neutral">Top 10</span></div>
+            <div class="card-head"><div><h2>慢 SQL 排行</h2><p id="aSlowDesc">按主库执行耗时 · 点击行查看详情</p></div><span class="tag neutral">Top 10</span></div>
             <div class="table-wrap">
               <table class="stat-table">
-                <thead><tr><th>SQL</th><th>表</th><th>MySQL</th><th>状态</th></tr></thead>
+                <thead><tr><th>SQL</th><th>表</th><th id="aSlowSideHead">主库</th><th>状态</th></tr></thead>
                 <tbody id="aTopBody"><tr><td colspan="4" class="empty-inline">加载中…</td></tr></tbody>
               </table>
             </div>
@@ -1018,9 +1027,9 @@
           <article class="card">
             <div class="card-head"><div><h2>延迟与队列</h2><p>P50 / P95 / 最大值 / 队列丢弃</p></div></div>
             <div class="settings-list">
-              <div class="setting-row"><div class="s-label">P50 MySQL 耗时</div><div class="s-value" id="aP50">-</div></div>
-              <div class="setting-row"><div class="s-label">P95 MySQL 耗时</div><div class="s-value" id="aP95">-</div></div>
-              <div class="setting-row"><div class="s-label">最大 MySQL 耗时</div><div class="s-value" id="aMax">-</div></div>
+              <div class="setting-row"><div class="s-label" id="aP50Label">P50 主库耗时</div><div class="s-value" id="aP50">-</div></div>
+              <div class="setting-row"><div class="s-label" id="aP95Label">P95 主库耗时</div><div class="s-value" id="aP95">-</div></div>
+              <div class="setting-row"><div class="s-label" id="aMaxLabel">最大主库耗时</div><div class="s-value" id="aMax">-</div></div>
               <div class="setting-row"><div class="s-label">慢 SQL（≥1s）</div><div class="s-value" id="aSlowCount">-</div></div>
               <div class="setting-row"><div class="s-label">单表语句</div><div class="s-value" id="aSingle">-</div></div>
               <div class="setting-row"><div class="s-label">多表语句</div><div class="s-value" id="aMulti">-</div></div>
@@ -1028,6 +1037,97 @@
             </div>
           </article>
         </div>
+
+        <article class="card" style="margin-top:14px" id="cmpCard">
+          <div class="card-head">
+            <div><h2>主从耗时比对</h2><p>只比较两侧都执行成功的 SQL；百分比与绝对值阈值同时生效（例如 快出 ≥10% 且 差 ≥100ms；快出比例 = (较慢−较快)/较快），可再叠加延时范围</p></div>
+            <div class="head-actions">
+              <span class="muted" id="cmpSummary" style="font-size:12px">-</span>
+              <button class="btn" id="cmpRefresh">刷新</button>
+              <button class="btn" id="cmpExportAll">导出筛选 CSV</button>
+              <button class="btn primary" id="cmpExportSelected">导出选中 CSV</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:10px">
+              <label class="field-inline"><span>类型</span><select class="filter" id="cmpKind"><option value="">全部</option><option value="SELECT">SELECT</option><option value="UPDATE">UPDATE</option><option value="INSERT">INSERT</option><option value="DELETE">DELETE</option><option value="DDL">DDL</option><option value="OTHER">OTHER</option></select></label>
+              <label class="field-inline"><span>状态</span><select class="filter" id="cmpStatus"><option value="">全部</option><option value="success">成功</option><option value="inconsistent">不一致</option><option value="row_order">排序差异</option></select></label>
+              <label class="field-inline"><span>较快方</span><select class="filter" id="cmpFaster"><option value="">全部</option><option value="primary">主库更快</option><option value="replica">从库更快</option></select></label>
+              <label class="field-inline"><span>快出 ≥ %</span><input id="cmpMinPct" type="number" min="0" step="1" value="10" style="width:72px"></label>
+              <label class="field-inline"><span>差值 ≥ ms</span><input id="cmpMinDiff" type="number" min="0" step="10" value="100" style="width:82px"></label>
+              <label class="field-inline"><span>延时基准</span><select class="filter" id="cmpBasis"><option value="slow">较慢方</option><option value="fast">较快方</option><option value="primary">主库</option><option value="replica">从库</option></select></label>
+              <label class="field-inline"><span>延时 ≥ ms</span><input id="cmpMinMs" type="number" min="0" step="50" value="" style="width:82px" placeholder="不限"></label>
+              <label class="field-inline"><span>延时 ≤ ms</span><input id="cmpMaxMs" type="number" min="0" step="50" value="" style="width:82px" placeholder="不限"></label>
+              <label class="field-inline"><span>SQL 搜索</span><input id="cmpQ" type="text" placeholder="关键字" style="width:150px"></label>
+              <button class="btn primary" id="cmpApply">查询</button>
+              <button class="btn" id="cmpReset">清空阈值</button>
+            </div>
+            <div class="table-wrap" style="max-height:420px">
+              <table class="stat-table">
+                <thead><tr><th><input type="checkbox" id="cmpSelectAll" aria-label="全选"></th><th>#</th><th>时间</th><th>类型</th><th>SQL</th><th>主库</th><th>从库</th><th>差值</th><th>快出 %</th><th>较快方</th><th>状态</th></tr></thead>
+                <tbody id="cmpBody"><tr><td colspan="11" class="empty-inline">加载中…</td></tr></tbody>
+              </table>
+            </div>
+            <div class="muted" id="cmpNote" style="margin-top:8px;font-size:12px"></div>
+          </div>
+        </article>
+
+        <article class="card" style="margin-top:14px">
+          <div class="card-head">
+            <div><h2>耗时折线图</h2><p>按时间（最小每秒）或执行 ID 聚合；点击数据点查看该桶 SQL 明细；支持按类型/状态筛选，增量刷新</p></div>
+            <div class="head-actions"><span class="muted" id="chartCacheNote" style="font-size:12px"></span><button class="btn" id="chartRefresh">增量刷新</button></div>
+          </div>
+          <div class="card-pad">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:10px">
+              <label class="field-inline"><span>横轴</span><select class="filter" id="chartMode"><option value="time">时间</option><option value="id">执行 ID</option></select></label>
+              <label class="field-inline"><span>粒度</span><select class="filter" id="chartBucket"><option value="1">1 秒</option><option value="5">5 秒</option><option value="10">10 秒</option><option value="30">30 秒</option><option value="60">1 分钟</option><option value="300">5 分钟</option></select></label>
+              <label class="field-inline"><span>指标</span><select class="filter" id="chartMetric"><option value="mysql_ms">主库耗时</option><option value="replica_ms">从库耗时</option><option value="diff_ms">主从差值</option></select></label>
+              <label class="field-inline"><span>状态</span><select class="filter" id="chartStatus"><option value="">全部</option><option value="success">成功</option><option value="inconsistent">不一致</option><option value="row_order">排序差异</option><option value="error">错误</option><option value="skipped">从库未执行</option></select></label>
+              <label class="field-inline"><span>SQL 搜索</span><input id="chartQ" type="text" placeholder="关键字" style="width:130px"></label>
+              <label class="field-inline"><span>最小 ms</span><input id="chartMinMs" type="number" min="0" style="width:78px" placeholder="不限"></label>
+              <label class="field-inline"><span>最大 ms</span><input id="chartMaxMs" type="number" min="0" style="width:78px" placeholder="不限"></label>
+              <button class="btn primary" id="chartApply">更新图表</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:8px" id="chartKinds">
+              <span class="muted" style="font-size:12px">SQL 类型：</span>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="SELECT" checked><span>SELECT</span></label>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="UPDATE" checked><span>UPDATE</span></label>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="INSERT" checked><span>INSERT</span></label>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="DELETE" checked><span>DELETE</span></label>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="DDL" checked><span>DDL</span></label>
+              <label class="field-inline"><input type="checkbox" class="chart-kind" value="OTHER" checked><span>OTHER</span></label>
+            </div>
+            <div id="chartLegend" class="chart-legend"></div>
+            <div id="chartWrap" style="position:relative;width:100%;overflow:hidden"></div>
+            <div class="muted" id="chartInfo" style="font-size:12px;margin-top:6px"></div>
+          </div>
+        </article>
+
+        <article class="card" style="margin-top:14px" id="manualCard">
+          <div class="card-head">
+            <div><h2>手动 SQL 执行 / 回放分析</h2><p>默认只读 SQL 可直接执行；自定义写入需二次确认；历史回放仅只读。记录实时耗时、进程 CPU/内存峰值与系统内存占用，独立表保存</p></div>
+          </div>
+          <div class="card-pad">
+            <textarea id="manualSql" rows="3" placeholder="输入 SELECT / SHOW / DESCRIBE / EXPLAIN ...，或从只读历史 SQL 点击“再次执行分析”回放" style="width:100%;box-sizing:border-box;resize:vertical;font-family:var(--mono,monospace)"></textarea>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px">
+              <label class="field-inline"><span>数据库</span><input id="manualDb" type="text" placeholder="默认目标库" style="width:150px"></label>
+              <button class="btn primary" id="manualRun">执行分析</button>
+              <span class="muted" id="manualStatus" style="font-size:12px"></span>
+            </div>
+            <div id="manualResultSummary" style="margin-top:10px"></div>
+            <div id="manualChartLegend" class="chart-legend"></div>
+            <div id="manualChartWrap" style="position:relative;width:100%;overflow:hidden"></div>
+            <div style="margin-top:14px">
+              <div class="card-head" style="padding:0 0 6px"><div><h2>手动执行记录</h2><p>独立 manual_sql_runs 表 · 最近记录优先</p></div><button class="btn" id="manualHistoryRefresh">刷新记录</button></div>
+              <div class="table-wrap" style="max-height:260px">
+                <table class="stat-table">
+                  <thead><tr><th>#</th><th>时间</th><th>模式</th><th>SQL</th><th>主库</th><th>从库</th><th>比较</th><th>说明</th><th>操作</th></tr></thead>
+                  <tbody id="manualHistoryBody"><tr><td colspan="9" class="empty-inline">加载中…</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </article>
       </section>
 
 
@@ -1382,6 +1482,7 @@
       drawerRawText = typeof opts.raw === 'string' ? opts.raw : JSON.stringify(opts.raw, null, 2);
       parts.push('<details class="raw-details"><summary>原始 JSON</summary><div style="display:flex;justify-content:flex-end;margin-top:6px">' + copyBtn('copy-raw') + '</div><pre class="sql-full">' + esc(drawerRawText) + '</pre></details>');
     }
+    if (opts.extraHtml) parts.push(opts.extraHtml);
     $('drawerBody').innerHTML = parts.join('');
     const logLines = [];
     if (opts.title) logLines.push('事件: ' + opts.title);
@@ -2078,7 +2179,7 @@
     refreshStatusLogs();
     if (page === 'overview') loadOverviewAnalysis();
     else if (page === 'data') loadData();
-    else if (page === 'analytics') loadAnalysis();
+    else if (page === 'analytics') { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); }
     else if (page === 'replica') loadReplicaTables(true);
     else if (page === 'users') loadUsers();
     else if (page === 'settings') loadConfig();
@@ -2249,6 +2350,10 @@
     });
   }
   function showRecordDetail(r) {
+    const canReplay = r.read_only === true || (r.read_only === undefined && r.kind === 'SELECT');
+    const extra = canReplay
+      ? '<div class="detail-block" style="margin-top:10px"><button type="button" class="btn primary" id="drawerReplayBtn">再次执行并分析（只读回放）</button><span class="muted" style="margin-left:8px;font-size:12px">将在主库与从库分别执行，记录耗时、CPU/内存与结果比对</span></div>'
+      : '';
     openDrawer({
       title: 'SQL 详情',
       sub: '#' + r.id + ' · ' + (r.replica_engine || '-'),
@@ -2267,8 +2372,13 @@
       ],
       sql: r.sql || '',
       error: r.error || '',
-      raw: r
+      raw: r,
+      extraHtml: extra
     });
+    if (canReplay) {
+      const replayBtn = $('drawerReplayBtn');
+      if (replayBtn) replayBtn.addEventListener('click', () => { closeDrawer(); replayReadOnlySql(r.sql || '', r.id); });
+    }
   }
 
   // ---------- analytics ----------
@@ -2297,31 +2407,39 @@
     }).join('');
   }
   function renderAnalytics(a) {
-    const total = Number(a.total) || 0;
-    const sc = a.status_counts || {};
-    const kc = a.kind_counts || {};
-    const db = a.duration_buckets || {};
-    const single = Number(a.single_table) || 0;
-    const multi = Number(a.multi_table) || 0;
+    const target = ($('aTarget') && $('aTarget').value === 'replica') ? 'replica' : 'primary';
+    const src = target === 'replica' ? (a.replica || {}) : a;
+    const total = Number(src.total) || 0;
+    const sc = src.status_counts || {};
+    const kc = src.kind_counts || {};
+    const db = src.duration_buckets || {};
+    const single = Number(src.single_table) || 0;
+    const multi = Number(src.multi_table) || 0;
     const slow = (Number(db.s1_5) || 0) + (Number(db.s5_10) || 0) + (Number(db.gte10s) || 0);
     const pct = (n) => total > 0 ? Math.round(n * 1000 / total) / 10 : 0;
+    const sideName = target === 'replica' ? '从库' : '主库';
     $('aTotal').textContent = fmtNum(total);
-    $('aP95Kpi').textContent = fmtNum(a.p95_ms);
-    $('aP50Foot').textContent = 'P50 ' + formatMs(a.p50_ms);
+    $('aP95Kpi').textContent = fmtNum(src.p95_ms);
+    $('aP50Foot').textContent = 'P50 ' + formatMs(src.p50_ms);
     $('aSlowKpi').textContent = fmtNum(slow);
     $('aSlowFoot').textContent = '占比 ' + pct(slow) + '%';
     $('aMultiPctKpi').textContent = total > 0 ? String(Math.round(multi * 100 / total)) : '0';
     $('aMultiFoot').textContent = fmtNum(multi) + ' 条';
-    const label = rangeLabel(a.range);
+    const label = rangeLabel(a.range) + ' · ' + sideName;
     $('aRangeLabel').textContent = label;
     $('aRangeShort').textContent = label;
-    $('aP50').textContent = formatMs(a.p50_ms);
-    $('aP95').textContent = formatMs(a.p95_ms);
-    $('aMax').textContent = formatMs(a.max_ms);
+    $('aP50Label').textContent = 'P50 ' + sideName + '耗时';
+    $('aP95Label').textContent = 'P95 ' + sideName + '耗时';
+    $('aMaxLabel').textContent = '最大' + sideName + '耗时';
+    $('aSlowDesc').textContent = '按' + sideName + '执行耗时 · 点击行查看详情';
+    $('aSlowSideHead').textContent = sideName;
+    $('aP50').textContent = formatMs(src.p50_ms);
+    $('aP95').textContent = formatMs(src.p95_ms);
+    $('aMax').textContent = formatMs(src.max_ms);
     $('aSlowCount').textContent = fmtNum(slow);
     $('aSingle').textContent = fmtNum(single);
     $('aMulti').textContent = fmtNum(multi);
-    $('aDropped').textContent = fmtNum(a.dropped_queue);
+    $('aDropped').textContent = fmtNum(src.dropped_queue || a.dropped_queue);
 
     renderBars($('aStatusBars'), [
       { label: '成功', value: Number(sc.success) || 0, cls: 'ok' },
@@ -2360,18 +2478,20 @@
         '<div class="donut-item"><i class="donut-key" style="background:var(--info)"></i>多表查询<b>' + fmtNum(multi) + '</b></div>'
       : '<div class="empty-inline">暂无数据</div>';
 
-    const top = Array.isArray(a.top_slow) ? a.top_slow : [];
+    const top = Array.isArray(src.top_slow) ? src.top_slow : [];
     currentTopSlow = top;
     const topBody = $('aTopBody');
     if (!top.length) {
       topBody.innerHTML = '<tr><td colspan="4" class="empty-inline">暂无数据</td></tr>';
     } else {
+      const mkey = target === 'replica' ? 'replica_ms' : 'mysql_ms';
       topBody.innerHTML = top.map((r, i) => {
         const heat = r.status === 'success' ? 'cool' : (r.status === 'row_order' ? 'warm' : 'hot');
+        const dur = r[mkey];
         return '<tr class="clickable-row" data-top-idx="' + i + '" tabindex="0">' +
           '<td>' + kindTag(r.kind) + ' <span class="mono">' + esc(shortSql(r.sql, 90)) + '</span></td>' +
           '<td class="mono">' + esc(sqlTable(r.sql)) + '</td>' +
-          '<td class="num"' + (Number(r.mysql_ms) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
+          '<td class="num"' + (Number(dur) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + esc(formatMs(dur)) + '</td>' +
           '<td><span class="heat ' + heat + '">' + esc(statusCn(r.status)) + '</span></td>' +
           '</tr>';
       }).join('');
@@ -2385,10 +2505,12 @@
       });
     }
   }
+  let currentAnalysis = null;
   async function loadAnalysis() {
     const range = $('aRange').value || 'today';
     try {
       const a = await api('/api/analysis?range=' + encodeURIComponent(range));
+      currentAnalysis = a;
       renderAnalytics(a);
     } catch (e) {
       if (e.message === 'unauthorized') return;
@@ -2398,6 +2520,587 @@
       });
       $('aTopBody').innerHTML = '<tr><td colspan="4" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
     }
+  }
+
+
+  // ---------- analytics: comparison / charts / manual execution ----------
+  let compareRecords = [];
+  let lastChartSpec = null;
+  let lastManualSpecs = [];
+  let currentChartFilter = null;
+  let currentChartSamples = [];
+  let manualHistoryRecords = [];
+  let manualBusy = false;
+  const AN_KIND_ORDER = ['SELECT', 'UPDATE', 'INSERT', 'DELETE', 'DDL', 'OTHER'];
+  const AN_KIND_COLORS = { SELECT: '#2563eb', UPDATE: '#f59e0b', INSERT: '#10b981', DELETE: '#ef4444', DDL: '#8b5cf6', OTHER: '#64748b' };
+
+  function compareFilterQuery() {
+    const p = new URLSearchParams();
+    p.set('range', ($('aRange') && $('aRange').value) || 'today');
+    const setIf = (id, key) => { const el = $(id); if (el && String(el.value).trim() !== '') p.set(key, String(el.value).trim()); };
+    setIf('cmpKind', 'kind');
+    setIf('cmpStatus', 'status');
+    setIf('cmpFaster', 'faster');
+    setIf('cmpMinPct', 'min_pct');
+    setIf('cmpMinDiff', 'min_diff_ms');
+    setIf('cmpBasis', 'latency_basis');
+    setIf('cmpMinMs', 'min_ms');
+    setIf('cmpMaxMs', 'max_ms');
+    setIf('cmpQ', 'q');
+    p.set('limit', '200');
+    return p.toString();
+  }
+  function selectedCompareIds() {
+    const ids = [];
+    document.querySelectorAll('#cmpBody .cmp-check:checked').forEach(cb => ids.push(cb.getAttribute('data-id')));
+    return ids;
+  }
+  function updateCompareSelectionNote() {
+    const n = selectedCompareIds().length;
+    const sel = $('cmpSelectAll');
+    const all = document.querySelectorAll('#cmpBody .cmp-check');
+    if (sel) sel.checked = all.length > 0 && n === all.length;
+    const note = $('cmpNote');
+    if (note) {
+      const base = note.getAttribute('data-base') || '';
+      note.textContent = base + (n ? (' · 已选 ' + n + ' 条') : '');
+    }
+  }
+  function showCompareDetail(r) {
+    if (!r) return;
+    const extraLog = '<div class="detail-block"><h3 style="margin:0 0 6px">比对执行日志</h3><pre class="sql-full">' + esc(r.compare_log || '') + '</pre></div>';
+    const extraBtn = r.read_only
+      ? '<div class="detail-block"><button type="button" class="btn primary" id="cmpReplayBtn">再次执行并分析（只读回放）</button></div>'
+      : '';
+    openDrawer({
+      title: '主从比对详情',
+      sub: '#' + r.id + ' · ' + (r.kind || '-') + ' · ' + (r.status || '-'),
+      badge: statusTag(r.status),
+      fields: [
+        { label: '时间', value: formatTime(r.ts) },
+        { label: '类型', value: r.kind },
+        { label: '数据库', value: r.db || '-' },
+        { label: '主库耗时', value: formatMs(r.mysql_ms) },
+        { label: '从库耗时', value: formatMs(r.replica_ms) },
+        { label: '差值', value: formatMs(r.diff_ms) },
+        { label: '快出比例', value: (Number(r.pct) || 0).toFixed(2) + '%' + (r.faster_side ? ('（' + (r.faster_side === 'primary' ? '主库更快' : '从库更快') + '）') : '') },
+        { label: '状态', html: statusTag(r.status) },
+        { label: '影响行数', value: r.affected_rows },
+        { label: '从库引擎', value: r.replica_engine || '-' },
+        { label: '错误', value: r.error || '-' }
+      ],
+      sql: r.sql || '',
+      error: r.error || '',
+      raw: r,
+      extraHtml: extraLog + extraBtn
+    });
+    const btn = $('cmpReplayBtn');
+    if (btn) btn.addEventListener('click', () => { closeDrawer(); replayReadOnlySql(r.sql || '', r.id, r.db || ''); });
+  }
+  function renderCompare(d) {
+    compareRecords = Array.isArray(d.records) ? d.records : [];
+    const body = $('cmpBody');
+    $('cmpSummary').textContent = '共 ' + fmtNum(d.total || 0) + ' 条 · 本页 ' + compareRecords.length + ' 条' + (d.cache_hit ? ' · 缓存' : '');
+    if (!compareRecords.length) {
+      body.innerHTML = '<tr><td colspan="11" class="empty-inline">没有符合筛选条件的比对记录</td></tr>';
+      const note = $('cmpNote');
+      note.setAttribute('data-base', '当前阈值：快出 ≥ ' + (($('cmpMinPct').value || '0')) + '% 且 差值 ≥ ' + (($('cmpMinDiff').value || '0')) + ' ms；延时基准 ' + (($('cmpBasis').selectedOptions[0] || {}).textContent || '较慢方'));
+      updateCompareSelectionNote();
+      return;
+    }
+    body.innerHTML = compareRecords.map((r, i) => {
+      const side = r.faster_side === 'replica' ? '从库' : '主库';
+      const sideCls = r.faster_side === 'replica' ? 'warn' : 'info';
+      return '<tr class="clickable-row" data-cmp-idx="' + i + '" tabindex="0">' +
+        '<td><input type="checkbox" class="cmp-check" data-id="' + esc(r.id) + '" aria-label="选择"></td>' +
+        '<td class="mono">#' + esc(r.id) + '</td>' +
+        '<td class="mono">' + esc(formatTime(r.ts)) + '</td>' +
+        '<td>' + kindTag(r.kind) + '</td>' +
+        '<td class="mono" title="' + esc(r.sql || '') + '">' + esc(shortSql(r.sql, 100)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.mysql_ms)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.replica_ms)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.diff_ms)) + '</td>' +
+        '<td class="num">' + (Number(r.pct) || 0).toFixed(1) + '%</td>' +
+        '<td><span class="tag ' + sideCls + '">' + side + '更快</span></td>' +
+        '<td>' + statusTag(r.status) + '</td>' +
+        '</tr>';
+    }).join('');
+    body.querySelectorAll('[data-cmp-idx]').forEach(row => {
+      const open = () => { const r = compareRecords[Number(row.dataset.cmpIdx)]; if (r) showCompareDetail(r); };
+      row.addEventListener('click', ev => { if (ev.target && ev.target.closest && ev.target.closest('input[type="checkbox"]')) return; open(); });
+      row.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); } });
+    });
+    body.querySelectorAll('.cmp-check').forEach(cb => cb.addEventListener('change', updateCompareSelectionNote));
+    const note = $('cmpNote');
+    const basisText = ($('cmpBasis').selectedOptions[0] || {}).textContent || '较慢方';
+    note.setAttribute('data-base', '当前阈值：快出 ≥ ' + ($('cmpMinPct').value || '0') + '% 且 差值 ≥ ' + ($('cmpMinDiff').value || '0') + ' ms；延时基准 ' + basisText + '；导出 CSV 含完整 SQL 与比对日志');
+    updateCompareSelectionNote();
+  }
+  async function loadCompare() {
+    $('cmpBody').innerHTML = '<tr><td colspan="11" class="empty-inline">加载中…</td></tr>';
+    try {
+      const d = await api('/api/analysis/compare?' + compareFilterQuery());
+      renderCompare(d);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('cmpBody').innerHTML = '<tr><td colspan="11" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+    }
+  }
+  function exportCompare(selectedOnly) {
+    let q = compareFilterQuery();
+    if (selectedOnly) {
+      const ids = selectedCompareIds();
+      if (!ids.length) { toast('请先勾选要导出的比对记录'); return; }
+      q += '&ids=' + encodeURIComponent(ids.join(','));
+    }
+    const a = document.createElement('a');
+    a.href = '/api/analysis/compare/export.csv?' + q;
+    a.download = 'uvdbproxy-sql-compare.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function fmtAxisNumber(v) {
+    const n = Number(v) || 0;
+    if (Math.abs(n) >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+    if (Math.abs(n) >= 10000) return (n / 1000).toFixed(0) + 'k';
+    if (Math.abs(n) >= 1000) return (n / 1000).toFixed(1) + 'k';
+    if (Math.abs(n) >= 10) return n.toFixed(0);
+    return n.toFixed(1);
+  }
+  function fmtChartX(x, mode) {
+    const n = Number(x);
+    if (mode === 'time') {
+      const d = new Date(n * 1000);
+      const pad = (v) => String(v).padStart(2, '0');
+      return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+    if (mode === 'id') return '#' + n;
+    if (mode === 'ms') return fmtAxisNumber(n) + 'ms';
+    return String(n);
+  }
+  function drawLineChart(wrap, spec) {
+    if (!wrap || !spec) return;
+    const series = (spec.series || []).filter(s => Array.isArray(s.values) && s.values.length);
+    const width = Math.max(300, wrap.clientWidth || 600);
+    const height = spec.height || 250;
+    if (!series.length) {
+      wrap.innerHTML = '<div class="empty-inline" style="padding:26px 0;text-align:center">暂无数据</div>';
+      wrap.onclick = null;
+      return;
+    }
+    const xs = [];
+    let maxY = 0, minY = 0;
+    series.forEach(s => s.values.forEach(v => {
+      const x = Number(v.x), y = Number(v.y);
+      if (isFinite(x)) xs.push(x);
+      if (isFinite(y)) { if (y > maxY) maxY = y; if (y < minY) minY = y; }
+    }));
+    if (!xs.length) {
+      wrap.innerHTML = '<div class="empty-inline" style="padding:26px 0;text-align:center">暂无数据</div>';
+      wrap.onclick = null;
+      return;
+    }
+    const uniqX = Array.from(new Set(xs)).sort((a, b) => a - b);
+    let xMin = uniqX[0], xMax = uniqX[uniqX.length - 1];
+    if (xMin === xMax) { xMin -= 1; xMax += 1; }
+    const yLo = Math.min(0, minY);
+    const yHi = maxY > 0 ? maxY * 1.12 : (Math.abs(yLo) > 0 ? Math.abs(yLo) * 1.12 : 1);
+    const padL = 52, padR = 16, padT = 14, padB = 30;
+    const plotW = width - padL - padR, plotH = height - padT - padB;
+    const sx = (x) => padL + (xMin === xMax ? 0.5 : (x - xMin) / (xMax - xMin)) * plotW;
+    const sy = (y) => padT + (1 - (y - yLo) / (yHi - yLo || 1)) * plotH;
+    const parts = [];
+    parts.push('<svg viewBox="0 0 ' + width + ' ' + height + '" width="100%" height="' + height + '" role="img" style="display:block;overflow:visible">');
+    for (let i = 0; i <= 4; i++) {
+      const yv = yLo + (yHi - yLo) * i / 4;
+      const py = sy(yv);
+      parts.push('<line x1="' + padL + '" y1="' + py + '" x2="' + (width - padR) + '" y2="' + py + '" stroke="currentColor" stroke-opacity="0.12" stroke-width="1"/>');
+      parts.push('<text x="' + (padL - 6) + '" y="' + (py + 3.5) + '" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.65">' + esc(fmtAxisNumber(yv)) + '</text>');
+    }
+    const tickCount = Math.min(6, uniqX.length);
+    const tickIdx = [];
+    for (let i = 0; i < tickCount; i++) {
+      const idx = tickCount === 1 ? 0 : Math.round(i * (uniqX.length - 1) / (tickCount - 1));
+      if (tickIdx.indexOf(idx) < 0) tickIdx.push(idx);
+    }
+    tickIdx.forEach(idx => {
+      const xv = uniqX[idx];
+      const px = sx(xv);
+      parts.push('<line x1="' + px + '" y1="' + padT + '" x2="' + px + '" y2="' + (height - padB) + '" stroke="currentColor" stroke-opacity="0.07" stroke-width="1"/>');
+      parts.push('<text x="' + px + '" y="' + (height - 9) + '" text-anchor="middle" font-size="10" fill="currentColor" fill-opacity="0.65">' + esc(fmtChartX(xv, spec.xMode || 'time')) + '</text>');
+    });
+    series.forEach((s, si) => {
+      const color = s.color || '#2563eb';
+      const pts = s.values.filter(v => isFinite(Number(v.x)) && isFinite(Number(v.y))).slice().sort((a, b) => Number(a.x) - Number(b.x));
+      if (pts.length > 1) {
+        const line = pts.map(v => sx(Number(v.x)).toFixed(1) + ',' + sy(Number(v.y)).toFixed(1)).join(' ');
+        parts.push('<polyline fill="none" stroke="' + color + '" stroke-width="' + (s.width || 1.8) + '" stroke-linejoin="round" stroke-linecap="round" points="' + line + '"/>');
+      }
+      const r = spec.pointRadius || 2.6;
+      pts.forEach(v => {
+        const x = Number(v.x), y = Number(v.y);
+        const title = (s.name || '') + ' · ' + fmtChartX(x, spec.xMode || 'time') + ' · ' + fmtAxisNumber(y) + (spec.unit || '');
+        parts.push('<circle class="chart-pt" cx="' + sx(x).toFixed(1) + '" cy="' + sy(y).toFixed(1) + '" r="' + r + '" fill="' + color + '" fill-opacity="0.85" stroke="#fff" stroke-width="0.7" data-key="' + esc(v.key !== undefined ? v.key : x) + '"' + (spec.onClick ? ' style="cursor:pointer"' : '') + '><title>' + esc(title) + '</title></circle>');
+      });
+    });
+    parts.push('</svg>');
+    wrap.innerHTML = parts.join('');
+    wrap.onclick = spec.onClick ? (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest('circle[data-key]') : null;
+      if (!target) return;
+      const key = Number(target.getAttribute('data-key'));
+      if (isFinite(key)) spec.onClick(key);
+    } : null;
+    if (spec.title) wrap.setAttribute('aria-label', spec.title);
+  }
+  function updateChartBucketOptions() {
+    const mode = $('chartMode').value;
+    const sel = $('chartBucket');
+    const opts = mode === 'id'
+      ? [[1, '1 个 ID'], [10, '10 个 ID'], [50, '50 个 ID'], [100, '100 个 ID'], [500, '500 个 ID'], [1000, '1000 个 ID']]
+      : [[1, '1 秒'], [5, '5 秒'], [10, '10 秒'], [30, '30 秒'], [60, '1 分钟'], [300, '5 分钟']];
+    sel.innerHTML = opts.map(o => '<option value="' + o[0] + '">' + o[1] + '</option>').join('');
+    sel.value = mode === 'id' ? '10' : '1';
+  }
+  function chartFilterQuery(includeKinds, includeBucket) {
+    const p = new URLSearchParams();
+    p.set('range', ($('aRange') && $('aRange').value) || 'today');
+    p.set('mode', $('chartMode').value);
+    p.set('bucket', $('chartBucket').value);
+    p.set('metric', $('chartMetric').value);
+    const st = $('chartStatus').value;
+    if (st) p.set('status', st);
+    const q = $('chartQ').value.trim();
+    if (q) p.set('q', q);
+    const minMs = $('chartMinMs').value.trim();
+    if (minMs !== '') p.set('min_ms', minMs);
+    const maxMs = $('chartMaxMs').value.trim();
+    if (maxMs !== '') p.set('max_ms', maxMs);
+    if (includeKinds) {
+      const kinds = [];
+      document.querySelectorAll('.chart-kind:checked').forEach(cb => kinds.push(cb.value));
+      p.set('kinds', kinds.length ? kinds.join(',') : '__none__');
+    }
+    return p.toString();
+  }
+  function renderChartLegend(names, mode) {
+    const el = $('chartLegend');
+    if (!el) return;
+    el.innerHTML = names.map(n => '<span><i style="background:' + (n === 'total' ? '#111827' : (AN_KIND_COLORS[n] || '#64748b')) + '"></i>' + (n === 'total' ? '总计' : esc(n)) + '</span>').join('') +
+      '<span class="muted">点击圆点查看该' + (mode === 'id' ? ' ID 桶' : '时间点') + ' SQL 明细</span>';
+  }
+  function redrawCharts() {
+    if (lastChartSpec && $('chartWrap')) drawLineChart($('chartWrap'), lastChartSpec);
+    lastManualSpecs.forEach(item => {
+      const el = $(item.id);
+      if (el) drawLineChart(el, item.spec);
+    });
+  }
+  async function loadChart() {
+    const info = $('chartInfo');
+    $('chartCacheNote').textContent = '加载中…';
+    try {
+      const d = await api('/api/analysis/timeseries?' + chartFilterQuery(true, true));
+      const points = Array.isArray(d.points) ? d.points : [];
+      const kindsPresent = [];
+      AN_KIND_ORDER.forEach(k => {
+        if (points.some(p => p.series && p.series[k])) kindsPresent.push(k);
+      });
+      const names = ['total'].concat(kindsPresent);
+      const series = [];
+      series.push({
+        name: 'total', color: '#111827', width: 2,
+        values: points.map(p => ({ x: Number(p.key), y: Number(p.total && p.total.avg_ms) || 0, key: p.key }))
+      });
+      kindsPresent.forEach(k => {
+        series.push({
+          name: k, color: AN_KIND_COLORS[k] || '#64748b', width: 1.5,
+          values: points.map(p => {
+            const s = p.series && p.series[k];
+            return s ? { x: Number(p.key), y: Number(s.avg_ms) || 0, key: p.key } : null;
+          }).filter(Boolean)
+        });
+      });
+      const mode = d.mode || 'time';
+      lastChartSpec = {
+        xMode: mode, unit: 'ms', height: 260, series,
+        onClick: (key) => { loadChartSamples(key, mode, d.bucket_size); }
+      };
+      renderChartLegend(names, mode);
+      drawLineChart($('chartWrap'), lastChartSpec);
+      const totalCount = points.reduce((acc, p) => acc + (Number(p.total && p.total.count) || 0), 0);
+      info.textContent = points.length + ' 个数据点 · 共 ' + fmtNum(totalCount) + ' 条 SQL · ' +
+        (d.cache_hit ? '命中缓存' : (d.incremental ? '增量合并新记录' : '全量聚合')) +
+        (d.truncated ? ' · 已截断只显示最近 3000 点' : '') + ' · 最大记录 ID ' + (d.max_id || 0);
+      $('chartCacheNote').textContent = d.cache_hit ? '缓存命中' : (d.incremental ? '增量更新' : '已刷新');
+      currentChartFilter = chartFilterQuery(true, false);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('chartWrap').innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+      $('chartCacheNote').textContent = '加载失败';
+      info.textContent = '';
+    }
+  }
+  async function loadChartSamples(bucketKey, mode, bucketSize) {
+    const q = (currentChartFilter || chartFilterQuery(true, false)) + '&key=' + encodeURIComponent(bucketKey) + '&limit=100';
+    try {
+      const d = await api('/api/analysis/timeseries/samples?' + q);
+      currentChartSamples = Array.isArray(d.records) ? d.records : [];
+      const label = mode === 'id' ? ('执行 ID 桶 ' + bucketKey) : ('时间桶 ' + fmtChartX(Number(bucketKey), 'time'));
+      const list = currentChartSamples.length
+        ? currentChartSamples.map((r, i) => {
+            const canReplay = r.read_only === true;
+            return '<div style="padding:8px 0;border-bottom:1px solid var(--border,#e5e7eb)">' +
+              '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+              '<span class="mono">#' + esc(r.id) + '</span>' + kindTag(r.kind) + statusTag(r.status) +
+              '<span class="muted mono">' + esc(formatTime(r.ts)) + '</span>' +
+              '<span class="muted">主库 ' + esc(formatMs(r.mysql_ms)) + ' / 从库 ' + esc(formatMs(r.replica_ms)) + '</span>' +
+              '<button type="button" class="btn" data-sq-detail="' + i + '" style="padding:3px 8px;font-size:12px">详情</button>' +
+              (canReplay ? '<button type="button" class="btn primary" data-sq-replay="' + i + '" style="padding:3px 8px;font-size:12px">再次执行分析</button>' : '') +
+              '</div><pre class="sql-full" style="margin-top:6px;max-height:110px">' + esc(r.sql || '') + '</pre></div>';
+          }).join('')
+        : '<div class="empty-inline">该桶暂无 SQL 记录</div>';
+      openDrawer({
+        title: '折线点 SQL 明细',
+        sub: label + ' · 共 ' + currentChartSamples.length + ' 条',
+        fields: [
+          { label: '模式', value: mode === 'id' ? '按执行 ID' : '按时间' },
+          { label: '桶大小', value: String(bucketSize || '') },
+          { label: '当前指标', value: ($('chartMetric').selectedOptions[0] || {}).textContent || '' },
+          { label: '记录数', value: String(currentChartSamples.length) }
+        ],
+        extraHtml: '<div class="detail-block"><h3 style="margin:0 0 6px">SQL 记录（点击再次执行分析仅对只读 SQL 开放）</h3>' + list + '</div>'
+      });
+      const body = $('drawerBody');
+      body.querySelectorAll('[data-sq-detail]').forEach(btn => btn.addEventListener('click', () => {
+        const r = currentChartSamples[Number(btn.getAttribute('data-sq-detail'))];
+        if (r) showRecordDetail(r);
+      }));
+      body.querySelectorAll('[data-sq-replay]').forEach(btn => btn.addEventListener('click', () => {
+        const r = currentChartSamples[Number(btn.getAttribute('data-sq-replay'))];
+        if (r) { closeDrawer(); replayReadOnlySql(r.sql || '', r.id, r.db || ''); }
+      }));
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast('加载明细失败：' + e.message);
+    }
+  }
+
+  function manualSamplesToSpecs(samples) {
+    const arr = Array.isArray(samples) ? samples : [];
+    if (!arr.length) return [];
+    const mk = (name, color, key) => ({
+      name, color,
+      values: arr.map(s => ({ x: Number(s.t_ms) || 0, y: Number(s[key]) || 0 }))
+    });
+    const base = { xMode: 'ms', title: 'manual' };
+    return [
+      { title: '进程内存 RSS (MB)', spec: Object.assign({}, base, { unit: 'MB', height: 180, series: [mk('主库 RSS', '#2563eb', 'primary_rss_mb'), mk('从库 RSS', '#f59e0b', 'replica_rss_mb')] }) },
+      { title: 'CPU 占用 (%)', spec: Object.assign({}, base, { unit: '%', height: 180, series: [mk('主库 CPU', '#2563eb', 'primary_cpu_pct'), mk('从库 CPU', '#f59e0b', 'replica_cpu_pct'), mk('系统 CPU', '#10b981', 'system_cpu_pct')] }) },
+      { title: '系统内存占用 (MB)', spec: Object.assign({}, base, { unit: 'MB', height: 160, series: [mk('系统已用内存', '#8b5cf6', 'system_used_mb')] }) }
+    ];
+  }
+  function renderManualCharts(samples) {
+    const wrap = $('manualChartWrap');
+    const legend = $('manualChartLegend');
+    const specs = manualSamplesToSpecs(samples);
+    if (!specs.length) {
+      wrap.innerHTML = '';
+      if (legend) legend.innerHTML = '';
+      lastManualSpecs = [];
+      return;
+    }
+    if (legend) {
+      legend.innerHTML = '<span><i style="background:#2563eb"></i>主库</span><span><i style="background:#f59e0b"></i>从库</span><span><i style="background:#10b981"></i>系统 CPU</span><span><i style="background:#8b5cf6"></i>系统内存</span>';
+    }
+    wrap.innerHTML = specs.map((sp, i) =>
+      '<div style="margin-top:10px"><div style="font-size:12px;color:var(--muted,#667);margin-bottom:2px">' + esc(sp.title) + '</div>' +
+      '<div id="manualChart' + i + '" style="width:100%;overflow:hidden"></div></div>'
+    ).join('');
+    lastManualSpecs = specs.map((sp, i) => ({ id: 'manualChart' + i, spec: sp.spec }));
+    lastManualSpecs.forEach(item => {
+      const el = $(item.id);
+      if (el) drawLineChart(el, item.spec);
+    });
+  }
+  function renderManualJob(st) {
+    if (!st) return;
+    const samples = Array.isArray(st.samples) ? st.samples : [];
+    renderManualCharts(samples);
+    const statusEl = $('manualStatus');
+    const summaryEl = $('manualResultSummary');
+    if (st.running) {
+      statusEl.textContent = '执行中… 已用 ' + (st.elapsed_ms || 0) + ' ms · 采样 ' + samples.length + ' 个';
+      summaryEl.innerHTML = '<span class="tag info">执行中</span> <span class="muted">正在主库与从库分别执行并采样进程指标…</span>';
+      return;
+    }
+    const r = st.result || {};
+    statusEl.textContent = '已完成';
+    if (!r.ok) {
+      summaryEl.innerHTML = '<div class="empty-inline">执行结束，但结果为空</div>';
+      return;
+    }
+    const p = r.primary || {}, q = r.replica || {}, peak = r.peak || {};
+    const s0 = samples.length ? samples[0] : ((r.samples && r.samples[0]) || {});
+    const same = r.rows_equal ? '<span class="tag ok">一致</span>' : '<span class="tag warn">不一致</span>';
+    const note = r.compare_note || '';
+    const metricsNote = r.metrics_note || '';
+    summaryEl.innerHTML =
+      '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">' +
+      '<span class="tag ' + (p.ok ? 'ok' : 'danger') + '">主库 ' + (p.ok ? '成功' : '失败') + ' ' + esc(formatMs(p.ms)) + '</span>' +
+      '<span class="tag ' + (q.ok ? 'ok' : 'danger') + '">从库 ' + (q.ok ? '成功' : '失败') + ' ' + esc(formatMs(q.ms)) + '</span>' +
+      '<span class="tag neutral">耗时差 ' + esc(formatMs(Math.abs((Number(p.ms) || 0) - (Number(q.ms) || 0)))) + '</span>' +
+      same + '<span class="muted" style="font-size:12px">' + esc(note) + (r.db ? (' · DB ' + esc(r.db)) : '') + '</span>' +
+      '</div>' +
+      '<div class="settings-list" style="margin-bottom:6px">' +
+      '<div class="setting-row"><div class="s-label">主库 / 从库耗时</div><div class="s-value">' + esc(formatMs(p.ms)) + ' / ' + esc(formatMs(q.ms)) + '</div></div>' +
+      '<div class="setting-row"><div class="s-label">进程 PID（监听端口）</div><div class="s-value">主库 ' + esc(p.pid || '-') + ' · 从库 ' + esc(q.pid || '-') + '</div></div>' +
+      '<div class="setting-row"><div class="s-label">执行前基线（RSS / 系统内存）</div><div class="s-value">主库 ' + esc(s0.primary_rss_mb !== undefined ? s0.primary_rss_mb : '-') + ' MB · 从库 ' + esc(s0.replica_rss_mb !== undefined ? s0.replica_rss_mb : '-') + ' MB · 系统 ' + esc(s0.system_used_mb !== undefined ? s0.system_used_mb : '-') + ' MB</div></div>' +
+      '<div class="setting-row"><div class="s-label">峰值增量内存</div><div class="s-value">主库 ' + esc(peak.primary_mem_delta_mb || 0) + ' MB · 从库 ' + esc(peak.replica_mem_delta_mb || 0) + ' MB</div></div>' +
+      '<div class="setting-row"><div class="s-label">峰值 CPU / 系统内存</div><div class="s-value">主库 ' + esc(peak.primary_cpu_pct || 0) + '% · 从库 ' + esc(peak.replica_cpu_pct || 0) + '% · 系统 ' + esc(peak.system_used_mb || 0) + ' MB</div></div>' +
+      '<div class="setting-row"><div class="s-label">影响 / 返回行数</div><div class="s-value">主库 ' + esc(p.affected_rows !== undefined ? p.affected_rows : p.row_count) + ' · 从库 ' + esc(q.affected_rows !== undefined ? q.affected_rows : q.row_count) + '</div></div>' +
+      ((p.error || q.error) ? '<div class="setting-row"><div class="s-label">执行错误</div><div class="s-value">' + esc((p.error || '') + (q.error ? (' | 从库: ' + q.error) : '')) + '</div></div>' : '') +
+      (metricsNote ? '<div class="setting-row"><div class="s-label">指标说明</div><div class="s-value">' + esc(metricsNote) + '</div></div>' : '') +
+      '</div>';
+  }
+  async function loadManualHistory() {
+    try {
+      const d = await api('/api/analysis/manual/runs?range=' + encodeURIComponent(($('aRange') && $('aRange').value) || 'today') + '&limit=100');
+      manualHistoryRecords = Array.isArray(d.records) ? d.records : [];
+      const body = $('manualHistoryBody');
+      if (!manualHistoryRecords.length) {
+        body.innerHTML = '<tr><td colspan="9" class="empty-inline">暂无手动执行记录</td></tr>';
+        return;
+      }
+      body.innerHTML = manualHistoryRecords.map((r, i) => {
+        const modeText = r.mode === 'replay' ? '回放' : '手动';
+        const cmpTag = r.rows_equal ? '<span class="tag ok">一致</span>' : '<span class="tag warn">' + (r.primary_ok && r.replica_ok ? '不一致' : '有失败') + '</span>';
+        const note = r.error || r.summary || '-';
+        return '<tr class="clickable-row" data-manual-idx="' + i + '" tabindex="0">' +
+          '<td class="mono">#' + esc(r.id) + '</td>' +
+          '<td class="mono">' + esc(formatTime(r.ts)) + '</td>' +
+          '<td>' + modeText + (r.read_only ? ' <span class="tag neutral">只读</span>' : ' <span class="tag warn">写入</span>') + '</td>' +
+          '<td class="mono" title="' + esc(r.sql) + '">' + esc(shortSql(r.sql, 70)) + '</td>' +
+          '<td class="num">' + esc(formatMs(r.primary_ms)) + (r.primary_ok ? '' : ' ✗') + '</td>' +
+          '<td class="num">' + esc(formatMs(r.replica_ms)) + (r.replica_ok ? '' : ' ✗') + '</td>' +
+          '<td>' + cmpTag + '</td>' +
+          '<td class="muted">' + esc(shortSql(note, 60)) + '</td>' +
+          '<td>' + (r.read_only ? '<button type="button" class="btn" data-manual-replay="' + i + '" style="padding:3px 8px;font-size:12px">回放</button>' : '') + '</td>' +
+          '</tr>';
+      }).join('');
+      body.querySelectorAll('[data-manual-idx]').forEach(row => {
+        const open = () => { const r = manualHistoryRecords[Number(row.dataset.manualIdx)]; if (r) showManualRunDetail(r); };
+        row.addEventListener('click', ev => { if (ev.target && ev.target.closest && ev.target.closest('button')) return; open(); });
+        row.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); } });
+      });
+      body.querySelectorAll('[data-manual-replay]').forEach(btn => btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        const r = manualHistoryRecords[Number(btn.getAttribute('data-manual-replay'))];
+        if (r) replayReadOnlySql(r.sql || '', r.id, r.db || '');
+      }));
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('manualHistoryBody').innerHTML = '<tr><td colspan="9" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+    }
+  }
+  function showManualRunDetail(r) {
+    if (!r) return;
+    const res = r.result || {};
+    const peak = res.peak || {};
+    const extra = (r.read_only ? '<div class="detail-block"><button type="button" class="btn primary" id="manualRunReplayBtn">再次执行并分析（只读回放）</button></div>' : '') +
+      '<div class="detail-block"><h3 style="margin:0 0 6px">执行记录摘要</h3><pre class="sql-full">' + esc(JSON.stringify(res, null, 2)) + '</pre></div>';
+    openDrawer({
+      title: '手动执行详情',
+      sub: '#' + r.id + ' · ' + (r.mode === 'replay' ? '回放' : '手动') + ' · ' + (r.db || '-'),
+      badge: r.rows_equal ? '<span class="tag ok">一致</span>' : '<span class="tag warn">不一致</span>',
+      fields: [
+        { label: '时间', value: formatTime(r.ts) },
+        { label: '模式', value: r.mode === 'replay' ? '回放' : '手动' },
+        { label: '只读', value: r.read_only ? '是' : '否' },
+        { label: '写入确认', value: r.confirmed_write ? '已确认' : '否' },
+        { label: '主库', value: (r.primary_ok ? '成功' : '失败') + ' · ' + formatMs(r.primary_ms) + ' · PID ' + (r.primary_pid || '-') },
+        { label: '从库', value: (r.replica_ok ? '成功' : '失败') + ' · ' + formatMs(r.replica_ms) + ' · PID ' + (r.replica_pid || '-') },
+        { label: '结果比对', value: r.rows_equal ? '一致' : '不一致' },
+        { label: '峰值增量内存', value: '主库 ' + (peak.primary_mem_delta_mb || 0) + ' MB / 从库 ' + (peak.replica_mem_delta_mb || 0) + ' MB' },
+        { label: '峰值 CPU', value: '主库 ' + (peak.primary_cpu_pct || 0) + '% / 从库 ' + (peak.replica_cpu_pct || 0) + '%' },
+        { label: '说明', value: r.summary || '-' },
+        { label: '错误', value: r.error || '-' }
+      ],
+      sql: r.sql || '',
+      error: r.error || '',
+      extraHtml: extra
+    });
+    const btn = $('manualRunReplayBtn');
+    if (btn) btn.addEventListener('click', () => { closeDrawer(); replayReadOnlySql(r.sql || '', r.id, r.db || ''); });
+  }
+  async function watchManualJob(jobId) {
+    const started = Date.now();
+    while (true) {
+      const st = await api('/api/analysis/manual/status?job_id=' + encodeURIComponent(jobId));
+      if (!st.ok) throw new Error(st.error || '手动分析任务不存在');
+      renderManualJob(st);
+      if (!st.running) {
+        manualBusy = false;
+        const btn = $('manualRun');
+        if (btn) btn.disabled = false;
+        await loadManualHistory();
+        return;
+      }
+      if (Date.now() - started > 180000) throw new Error('等待超时（任务仍在后台执行）');
+      await new Promise(res => setTimeout(res, 150));
+    }
+  }
+  async function runManualSql(mode, sourceId) {
+    if (manualBusy) return;
+    const sql = ($('manualSql').value || '').trim();
+    if (!sql) { toast('请输入要分析的 SQL'); return; }
+    const body = { sql, mode: mode || 'custom' };
+    const db = ($('manualDb').value || '').trim();
+    if (db) body.db = db;
+    if (sourceId) body.source_id = sourceId;
+    manualBusy = true;
+    const btn = $('manualRun');
+    if (btn) btn.disabled = true;
+    $('manualStatus').textContent = '提交中…';
+    $('manualResultSummary').innerHTML = '';
+    renderManualCharts([]);
+    try {
+      let res = await requestJson('/api/analysis/manual/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      });
+      if (res.status === 400 && res.data && res.data.needs_confirm) {
+        if (!window.confirm('这条 SQL 不是只读语句，将在主库和从库分别执行，可能修改数据。确认继续执行分析？')) {
+          manualBusy = false;
+          if (btn) btn.disabled = false;
+          $('manualStatus').textContent = '已取消（非只读 SQL 需要确认）';
+          return;
+        }
+        body.confirm = true;
+        res = await requestJson('/api/analysis/manual/start', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+      }
+      if (res.status !== 200 || !res.data || !res.data.ok) {
+        throw new Error((res.data && res.data.error) || ('HTTP ' + res.status));
+      }
+      await watchManualJob(res.data.job_id);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      manualBusy = false;
+      if (btn) btn.disabled = false;
+      $('manualStatus').textContent = '失败';
+      $('manualResultSummary').innerHTML = '<div class="detail-error">' + esc(e.message) + '</div>';
+    }
+  }
+  function replayReadOnlySql(sql, sourceId, db) {
+    const ta = $('manualSql');
+    if (ta) ta.value = sql || '';
+    const dbEl = $('manualDb');
+    if (dbEl) dbEl.value = db || '';
+    const card = $('manualCard');
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    runManualSql('replay', sourceId || 0);
   }
 
   // ---------- settings: config ----------
@@ -2441,7 +3144,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.37 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.38 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -3803,6 +4506,7 @@
   });
   $('dataReset').addEventListener('click', () => {
     if ($('dataRange')) $('dataRange').value = 'today';
+  if ($('chartMode')) updateChartBucketOptions();
     applyQuickChip('all');
   });
   $('dataRange').addEventListener('change', () => { dataOffset = 0; loadData(); });
@@ -3818,8 +4522,45 @@
     }
   });
 
-  $('analysisRefresh').addEventListener('click', loadAnalysis);
-  $('aRange').addEventListener('change', loadAnalysis);
+  $('analysisRefresh').addEventListener('click', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
+  $('aRange').addEventListener('change', () => { loadCompare(); loadChart(); loadManualHistory(); });
+  if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis) renderAnalytics(currentAnalysis); });
+  if ($('cmpApply')) $('cmpApply').addEventListener('click', loadCompare);
+  if ($('cmpRefresh')) $('cmpRefresh').addEventListener('click', loadCompare);
+  if ($('cmpReset')) $('cmpReset').addEventListener('click', () => {
+    ['cmpMinPct', 'cmpMinDiff', 'cmpMinMs', 'cmpMaxMs', 'cmpQ'].forEach(id => { if ($(id)) $(id).value = ''; });
+    if ($('cmpFaster')) $('cmpFaster').value = '';
+    if ($('cmpKind')) $('cmpKind').value = '';
+    if ($('cmpStatus')) $('cmpStatus').value = '';
+    loadCompare();
+  });
+  if ($('cmpExportAll')) $('cmpExportAll').addEventListener('click', () => exportCompare(false));
+  if ($('cmpExportSelected')) $('cmpExportSelected').addEventListener('click', () => exportCompare(true));
+  if ($('cmpSelectAll')) $('cmpSelectAll').addEventListener('change', () => {
+    const on = $('cmpSelectAll').checked;
+    document.querySelectorAll('#cmpBody .cmp-check').forEach(cb => { cb.checked = on; });
+    updateCompareSelectionNote();
+  });
+  ['cmpKind', 'cmpStatus', 'cmpFaster', 'cmpBasis'].forEach(id => { if ($(id)) $(id).addEventListener('change', loadCompare); });
+  ['cmpMinPct', 'cmpMinDiff', 'cmpMinMs', 'cmpMaxMs', 'cmpQ'].forEach(id => {
+    if ($(id)) $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter') loadCompare(); });
+  });
+  if ($('chartMode')) $('chartMode').addEventListener('change', () => { updateChartBucketOptions(); loadChart(); });
+  if ($('chartApply')) $('chartApply').addEventListener('click', loadChart);
+  if ($('chartRefresh')) $('chartRefresh').addEventListener('click', loadChart);
+  if ($('chartBucket')) $('chartBucket').addEventListener('change', loadChart);
+  if ($('chartMetric')) $('chartMetric').addEventListener('change', loadChart);
+  if ($('chartStatus')) $('chartStatus').addEventListener('change', loadChart);
+  document.querySelectorAll('.chart-kind').forEach(cb => cb.addEventListener('change', loadChart));
+  ['chartQ', 'chartMinMs', 'chartMaxMs'].forEach(id => {
+    if ($(id)) $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter') loadChart(); });
+  });
+  if ($('manualRun')) $('manualRun').addEventListener('click', () => runManualSql('custom', 0));
+  if ($('manualHistoryRefresh')) $('manualHistoryRefresh').addEventListener('click', loadManualHistory);
+  window.addEventListener('resize', () => {
+    clearTimeout(window.__anResizeTimer);
+    window.__anResizeTimer = setTimeout(redrawCharts, 150);
+  });
 
   $('cfgReload').addEventListener('click', loadConfig);
   $('cfgSave').addEventListener('click', saveConfig);

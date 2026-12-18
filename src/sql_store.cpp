@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <ctime>
 #include <map>
 #include <set>
@@ -647,6 +648,32 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "ON sql_records(status, ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_kind_ts "
       "ON sql_records(kind, ts);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_replica_ms_id_ts "
+      "ON sql_records(replica_ms, id, ts);"
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_analytics_replica "
+      "ON sql_records(ts, status, kind, table_count, replica_ms);"
+      "CREATE TABLE IF NOT EXISTS manual_sql_runs ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "ts TEXT NOT NULL,"
+      "mode TEXT NOT NULL DEFAULT 'custom',"
+      "source_id INTEGER NOT NULL DEFAULT 0,"
+      "sql TEXT NOT NULL,"
+      "read_only INTEGER NOT NULL DEFAULT 0,"
+      "confirmed_write INTEGER NOT NULL DEFAULT 0,"
+      "db TEXT NOT NULL DEFAULT '',"
+      "primary_ok INTEGER NOT NULL DEFAULT 0,"
+      "primary_ms INTEGER NOT NULL DEFAULT 0,"
+      "replica_ok INTEGER NOT NULL DEFAULT 0,"
+      "replica_ms INTEGER NOT NULL DEFAULT 0,"
+      "rows_equal INTEGER NOT NULL DEFAULT 0,"
+      "summary TEXT NOT NULL DEFAULT '',"
+      "error TEXT NOT NULL DEFAULT '',"
+      "primary_pid INTEGER NOT NULL DEFAULT 0,"
+      "replica_pid INTEGER NOT NULL DEFAULT 0,"
+      "result_json TEXT NOT NULL DEFAULT '{}'"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_manual_sql_runs_ts "
+      "ON manual_sql_runs(ts);"
       "CREATE TABLE IF NOT EXISTS sql_meta ("
       "key TEXT PRIMARY KEY,"
       "value TEXT NOT NULL"
@@ -1482,7 +1509,16 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         "THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN mysql_ms >= 5000 AND mysql_ms < 10000 "
         "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN mysql_ms >= 10000 THEN 1 ELSE 0 END),0)"
+        "COALESCE(SUM(CASE WHEN mysql_ms >= 10000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(MAX(replica_ms),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms < 100 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 100 AND replica_ms < 1000 "
+        "THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 1000 AND replica_ms < 5000 "
+        "THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 5000 AND replica_ms < 10000 "
+        "THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 10000 THEN 1 ELSE 0 END),0)"
         " FROM sql_records" +
         (where.sql.empty() ? "" : " WHERE " + where.sql);
     sqlite3_stmt* stmt = nullptr;
@@ -1511,20 +1547,32 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         result.duration_buckets[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 15 + i));
       }
+      result.replica_total = result.total;
+      result.replica_max_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 20));
+      for (int i = 0; i < 5; ++i) {
+        result.replica_duration_buckets[i] =
+            static_cast<uint64_t>(sqlite3_column_int64(stmt, 21 + i));
+      }
+      for (int i = 0; i < 5; ++i) result.replica_status_counts[i] = result.status_counts[i];
+      for (int i = 0; i < 6; ++i) result.replica_kind_counts[i] = result.kind_counts[i];
+      result.replica_single_table = result.single_table;
+      result.replica_multi_table = result.multi_table;
     }
     sqlite3_finalize(stmt);
   }
 
   // p50 / p95 via nearest-rank.
-  auto percentile = [&](int pct) -> uint64_t {
+  auto percentile_for = [&](int pct, const std::string& metric,
+                            const std::string& index_name) -> uint64_t {
     if (result.total == 0) return 0;
     const uint64_t rank =
         (result.total * static_cast<uint64_t>(pct) + 99) / 100;
     const uint64_t offset = rank > 0 ? rank - 1 : 0;
     const std::string sql =
-        std::string("SELECT mysql_ms FROM sql_records INDEXED BY idx_sql_records_ms_id_ts") +
+        std::string("SELECT ") + metric + " FROM sql_records INDEXED BY " + index_name +
         (where.sql.empty() ? "" : " WHERE " + where.sql) +
-        " ORDER BY mysql_ms ASC LIMIT 1 OFFSET ?";
+        " ORDER BY " + metric + " ASC LIMIT 1 OFFSET ?";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) !=
         SQLITE_OK) {
@@ -1542,15 +1590,20 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
     sqlite3_finalize(stmt);
     return value;
   };
-  result.p50_ms = percentile(50);
-  result.p95_ms = percentile(95);
+  result.p50_ms = percentile_for(50, "mysql_ms", "idx_sql_records_ms_id_ts");
+  result.p95_ms = percentile_for(95, "mysql_ms", "idx_sql_records_ms_id_ts");
+  result.replica_p50_ms =
+      percentile_for(50, "replica_ms", "idx_sql_records_replica_ms_id_ts");
+  result.replica_p95_ms =
+      percentile_for(95, "replica_ms", "idx_sql_records_replica_ms_id_ts");
 
   // Top slow statements.
-  {
+  auto top_slow_for = [&](const std::string& metric, const std::string& index_name,
+                          std::vector<SqlRecordRow>* dst) {
     const std::string sql = std::string("SELECT ") + kSelectColumns +
-                            " FROM sql_records INDEXED BY idx_sql_records_ms_id_ts" +
+                            " FROM sql_records INDEXED BY " + index_name +
                             (where.sql.empty() ? "" : " WHERE " + where.sql) +
-                            " ORDER BY mysql_ms DESC, id DESC LIMIT 10";
+                            " ORDER BY " + metric + " DESC, id DESC LIMIT 10";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) ==
         SQLITE_OK) {
@@ -1561,11 +1614,14 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         SqlRecordRow row;
         row.id = sqlite3_column_int64(stmt, 0);
         row.record = read_record_from(stmt, 1);
-        result.top_slow.push_back(std::move(row));
+        dst->push_back(std::move(row));
       }
       sqlite3_finalize(stmt);
     }
-  }
+  };
+  top_slow_for("mysql_ms", "idx_sql_records_ms_id_ts", &result.top_slow);
+  top_slow_for("replica_ms", "idx_sql_records_replica_ms_id_ts",
+               &result.replica_top_slow);
 
   if (out != nullptr) *out = std::move(result);
   return true;
@@ -1665,6 +1721,529 @@ bool SqlStore::list_table_states(std::vector<TableSyncState>* out,
   if (st != nullptr) sqlite3_finalize(st);
   sqlite3_close(db);
   return ok;
+}
+
+
+int64_t SqlStore::max_record_id() {
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) return 0;
+  sqlite3_stmt* st = nullptr;
+  int64_t max_id = 0;
+  if (sqlite3_prepare_v2(read_db_, "SELECT COALESCE(MAX(id),0) FROM sql_records",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) max_id = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  return max_id;
+}
+
+bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
+                             int max_rows, SqlComparePage* out,
+                             std::string* err) {
+  if (out == nullptr) return false;
+  *out = SqlComparePage();
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  SqlQueryFilter qf;
+  qf.kind = filter.kind;
+  qf.status = filter.status;
+  qf.q = filter.q;
+  qf.range = filter.range;
+  WhereClause where = build_where(qf, true, "");
+  auto add = [&](const std::string& cond) {
+    if (!where.sql.empty()) where.sql += " AND ";
+    where.sql += cond;
+  };
+  add("mysql_ms > 0 AND replica_ms > 0");
+  if (filter.status.empty()) {
+    add("status IN ('success','inconsistent','row_order')");
+  }
+  if (filter.faster == "primary") {
+    add("mysql_ms < replica_ms");
+  } else if (filter.faster == "replica") {
+    add("replica_ms < mysql_ms");
+  }
+  if (std::isfinite(filter.min_pct) && filter.min_pct > 0.0) {
+    std::ostringstream num;
+    num << filter.min_pct;
+    add("(CAST(ABS(mysql_ms - replica_ms) AS REAL) * 100.0 / "
+        "MIN(mysql_ms, replica_ms)) >= " + num.str());
+  }
+  if (filter.min_diff_ms > 0) {
+    add("ABS(mysql_ms - replica_ms) >= " + std::to_string(filter.min_diff_ms));
+  }
+  std::string basis = "MAX(mysql_ms, replica_ms)";
+  if (filter.latency_basis == "fast") basis = "MIN(mysql_ms, replica_ms)";
+  else if (filter.latency_basis == "primary") basis = "mysql_ms";
+  else if (filter.latency_basis == "replica") basis = "replica_ms";
+  if (filter.min_ms > 0) {
+    add(basis + " >= " + std::to_string(filter.min_ms));
+  }
+  if (filter.max_ms > 0) {
+    add(basis + " <= " + std::to_string(filter.max_ms));
+  }
+  if (!filter.ids.empty()) {
+    std::string in = "id IN (";
+    for (std::size_t i = 0; i < filter.ids.size(); ++i) {
+      if (i) in += ",";
+      in += std::to_string(filter.ids[i]);
+    }
+    in += ")";
+    add(in);
+  }
+  if (after_id > 0) {
+    add("id > " + std::to_string(after_id));
+  }
+  if (where.sql.empty()) where.sql = "1=1";
+
+  auto run_count = [&]() -> int64_t {
+    sqlite3_stmt* st = nullptr;
+    int64_t total = 0;
+    const std::string sql = "SELECT COUNT(*) FROM sql_records WHERE " + where.sql;
+    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      return -1;
+    }
+    for (std::size_t i = 0; i < where.args.size(); ++i) {
+      bind_text(st, static_cast<int>(i + 1), where.args[i]);
+    }
+    if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return total;
+  };
+  const int64_t total = run_count();
+  if (total < 0) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  out->total = total;
+
+  int limit = filter.limit;
+  int offset = filter.offset;
+  if (after_id > 0) {
+    limit = max_rows > 0 ? max_rows : 1000;
+    offset = 0;
+  } else {
+    if (limit <= 0) limit = 100;
+    if (limit > 5000) limit = 5000;
+    if (max_rows > 0 && limit > max_rows) limit = max_rows;
+    if (offset < 0) offset = 0;
+  }
+  const std::string sql =
+      std::string("SELECT ") + kSelectColumns + " FROM sql_records WHERE " +
+      where.sql + " ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC LIMIT " +
+      std::to_string(limit) + " OFFSET " + std::to_string(offset);
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  for (std::size_t i = 0; i < where.args.size(); ++i) {
+    bind_text(st, static_cast<int>(i + 1), where.args[i]);
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    SqlCompareRow row;
+    row.id = sqlite3_column_int64(st, 0);
+    row.record = read_record_from(st, 1);
+    row.diff_ms = row.record.mysql_ms >= row.record.replica_ms
+                      ? row.record.mysql_ms - row.record.replica_ms
+                      : row.record.replica_ms - row.record.mysql_ms;
+    row.faster_side = row.record.mysql_ms < row.record.replica_ms
+                          ? "primary"
+                          : (row.record.replica_ms < row.record.mysql_ms ? "replica" : "equal");
+    row.faster_ms = std::min(row.record.mysql_ms, row.record.replica_ms);
+    row.slower_ms = std::max(row.record.mysql_ms, row.record.replica_ms);
+    row.pct = row.faster_ms > 0
+                  ? static_cast<double>(row.diff_ms) * 100.0 /
+                        static_cast<double>(row.faster_ms)
+                  : 0.0;
+    out->rows.push_back(std::move(row));
+  }
+  sqlite3_finalize(st);
+  return true;
+}
+
+bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
+                                int64_t after_id,
+                                std::vector<SqlTimeseriesAggRow>* out,
+                                int64_t* max_id, std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (max_id != nullptr) *max_id = 0;
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  int64_t snapshot_max = 0;
+  {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(read_db_, "SELECT COALESCE(MAX(id),0) FROM sql_records",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) snapshot_max = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  if (max_id != nullptr) *max_id = snapshot_max;
+  if (after_id < 0) after_id = 0;
+  if (after_id >= snapshot_max) return true;
+
+  SqlQueryFilter qf;
+  qf.range = filter.range;
+  qf.q = filter.q;
+  WhereClause where = build_where(qf, true, "");
+  std::vector<std::string> bind;
+  auto add = [&](const std::string& cond) {
+    if (!where.sql.empty()) where.sql += " AND ";
+    where.sql += cond;
+  };
+  if (!filter.kinds.empty()) {
+    std::string cond = "kind IN (";
+    for (std::size_t i = 0; i < filter.kinds.size(); ++i) {
+      if (i) cond += ",";
+      cond += "?";
+      bind.push_back(filter.kinds[i]);
+    }
+    cond += ")";
+    add(cond);
+  }
+  if (!filter.status.empty()) {
+    std::vector<std::string> statuses;
+    std::string cur;
+    for (char c : filter.status) {
+      if (c == ',') {
+        if (!cur.empty()) statuses.push_back(cur);
+        cur.clear();
+      } else if (!std::isspace(static_cast<unsigned char>(c))) {
+        cur.push_back(c);
+      }
+    }
+    if (!cur.empty()) statuses.push_back(cur);
+    if (!statuses.empty()) {
+      std::string cond = "status IN (";
+      for (std::size_t i = 0; i < statuses.size(); ++i) {
+        if (i) cond += ",";
+        cond += "?";
+        bind.push_back(statuses[i]);
+      }
+      cond += ")";
+      add(cond);
+    }
+  }
+  std::string metric = "mysql_ms";
+  if (filter.metric == "replica_ms") metric = "replica_ms";
+  else if (filter.metric == "diff_ms") metric = "ABS(mysql_ms - replica_ms)";
+  if (filter.min_ms > 0) add(metric + " >= " + std::to_string(filter.min_ms));
+  if (filter.max_ms > 0) add(metric + " <= " + std::to_string(filter.max_ms));
+  if (after_id > 0) add("id > " + std::to_string(after_id));
+  add("id <= " + std::to_string(snapshot_max));
+  if (where.sql.empty()) where.sql = "1=1";
+
+  uint64_t bucket = filter.bucket > 0 ? filter.bucket : 1;
+  std::string bucket_expr;
+  if (filter.id_mode) {
+    bucket_expr = "(id / " + std::to_string(bucket) + ") * " + std::to_string(bucket);
+  } else {
+    bucket_expr =
+        "(CAST(strftime('%s', replace(substr(ts,1,19),'T',' ')) AS INTEGER) / " +
+        std::to_string(bucket) + ") * " + std::to_string(bucket);
+  }
+  const std::string sql =
+      "SELECT " + bucket_expr + " AS b, kind, COUNT(*), "
+      "COALESCE(SUM(CAST(" + metric + " AS REAL)),0), "
+      "COALESCE(MAX(" + metric + "),0) FROM sql_records WHERE " + where.sql +
+      " GROUP BY b, kind ORDER BY b";
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  for (std::size_t i = 0; i < where.args.size(); ++i) {
+    bind_text(st, static_cast<int>(i + 1), where.args[i]);
+  }
+  for (std::size_t i = 0; i < bind.size(); ++i) {
+    bind_text(st, static_cast<int>(where.args.size() + i + 1), bind[i]);
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    SqlTimeseriesAggRow row;
+    row.bucket = sqlite3_column_int64(st, 0);
+    row.kind = column_text(st, 1);
+    row.count = static_cast<uint64_t>(sqlite3_column_int64(st, 2));
+    row.sum_ms = sqlite3_column_double(st, 3);
+    row.max_ms = static_cast<uint64_t>(sqlite3_column_int64(st, 4));
+    out->push_back(std::move(row));
+  }
+  sqlite3_finalize(st);
+  return true;
+}
+
+bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
+                                  int64_t bucket, int limit,
+                                  std::vector<SqlRecordRow>* out,
+                                  std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  if (limit <= 0) limit = 20;
+  if (limit > 200) limit = 200;
+  uint64_t span = filter.bucket > 0 ? filter.bucket : 1;
+  SqlQueryFilter qf;
+  qf.range = filter.range;
+  qf.q = filter.q;
+  WhereClause where = build_where(qf, true, "");
+  std::vector<std::string> bind;
+  auto add = [&](const std::string& cond) {
+    if (!where.sql.empty()) where.sql += " AND ";
+    where.sql += cond;
+  };
+  if (!filter.kinds.empty()) {
+    std::string cond = "kind IN (";
+    for (std::size_t i = 0; i < filter.kinds.size(); ++i) {
+      if (i) cond += ",";
+      cond += "?";
+      bind.push_back(filter.kinds[i]);
+    }
+    cond += ")";
+    add(cond);
+  }
+  if (!filter.status.empty()) {
+    std::vector<std::string> statuses;
+    std::string cur;
+    for (char c : filter.status) {
+      if (c == ',') {
+        if (!cur.empty()) statuses.push_back(cur);
+        cur.clear();
+      } else if (!std::isspace(static_cast<unsigned char>(c))) {
+        cur.push_back(c);
+      }
+    }
+    if (!cur.empty()) statuses.push_back(cur);
+    if (!statuses.empty()) {
+      std::string cond = "status IN (";
+      for (std::size_t i = 0; i < statuses.size(); ++i) {
+        if (i) cond += ",";
+        cond += "?";
+        bind.push_back(statuses[i]);
+      }
+      cond += ")";
+      add(cond);
+    }
+  }
+  if (filter.id_mode) {
+    add("id >= " + std::to_string(bucket) + " AND id < " +
+        std::to_string(bucket + static_cast<int64_t>(span)));
+  } else {
+    const std::string epoch =
+        "CAST(strftime('%s', replace(substr(ts,1,19),'T',' ')) AS INTEGER)";
+    add(epoch + " >= " + std::to_string(bucket) + " AND " + epoch + " < " +
+        std::to_string(bucket + static_cast<int64_t>(span)));
+  }
+  if (where.sql.empty()) where.sql = "1=1";
+  const std::string sql =
+      std::string("SELECT ") + kSelectColumns + " FROM sql_records WHERE " +
+      where.sql + " ORDER BY mysql_ms DESC, id DESC LIMIT " +
+      std::to_string(limit);
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  for (std::size_t i = 0; i < where.args.size(); ++i) {
+    bind_text(st, static_cast<int>(i + 1), where.args[i]);
+  }
+  for (std::size_t i = 0; i < bind.size(); ++i) {
+    bind_text(st, static_cast<int>(where.args.size() + i + 1), bind[i]);
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    SqlRecordRow row;
+    row.id = sqlite3_column_int64(st, 0);
+    row.record = read_record_from(st, 1);
+    out->push_back(std::move(row));
+  }
+  sqlite3_finalize(st);
+  return true;
+}
+
+bool SqlStore::insert_manual_run(ManualSqlRun* run, std::string* err) {
+  if (run == nullptr || path_.empty()) return false;
+  sqlite3* db = nullptr;
+  if (sqlite3_open_v2(path_.c_str(), &db,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                          SQLITE_OPEN_FULLMUTEX,
+                      nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    if (db != nullptr) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 5000);
+  std::string ierr;
+  exec_sql(db,
+           "CREATE TABLE IF NOT EXISTS manual_sql_runs ("
+           "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+           "ts TEXT NOT NULL,mode TEXT NOT NULL DEFAULT 'custom',"
+           "source_id INTEGER NOT NULL DEFAULT 0,sql TEXT NOT NULL,"
+           "read_only INTEGER NOT NULL DEFAULT 0,"
+           "confirmed_write INTEGER NOT NULL DEFAULT 0,"
+           "db TEXT NOT NULL DEFAULT '',"
+           "primary_ok INTEGER NOT NULL DEFAULT 0,"
+           "primary_ms INTEGER NOT NULL DEFAULT 0,"
+           "replica_ok INTEGER NOT NULL DEFAULT 0,"
+           "replica_ms INTEGER NOT NULL DEFAULT 0,"
+           "rows_equal INTEGER NOT NULL DEFAULT 0,"
+           "summary TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',"
+           "primary_pid INTEGER NOT NULL DEFAULT 0,"
+           "replica_pid INTEGER NOT NULL DEFAULT 0,"
+           "result_json TEXT NOT NULL DEFAULT '{}')",
+           &ierr);
+  if (run->ts.empty()) run->ts = iso8601_now();
+  sqlite3_stmt* st = nullptr;
+  bool ok = sqlite3_prepare_v2(
+                db,
+                "INSERT INTO manual_sql_runs (ts,mode,source_id,sql,read_only,"
+                "confirmed_write,db,primary_ok,primary_ms,replica_ok,replica_ms,"
+                "rows_equal,summary,error,primary_pid,replica_pid,result_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                -1, &st, nullptr) == SQLITE_OK;
+  if (ok) {
+    bind_text(st, 1, run->ts);
+    bind_text(st, 2, run->mode);
+    sqlite3_bind_int64(st, 3, run->source_id);
+    bind_text(st, 4, run->sql);
+    sqlite3_bind_int(st, 5, run->read_only ? 1 : 0);
+    sqlite3_bind_int(st, 6, run->confirmed_write ? 1 : 0);
+    bind_text(st, 7, run->db);
+    sqlite3_bind_int(st, 8, run->primary_ok ? 1 : 0);
+    sqlite3_bind_int64(st, 9, static_cast<sqlite3_int64>(run->primary_ms));
+    sqlite3_bind_int(st, 10, run->replica_ok ? 1 : 0);
+    sqlite3_bind_int64(st, 11, static_cast<sqlite3_int64>(run->replica_ms));
+    sqlite3_bind_int(st, 12, run->rows_equal ? 1 : 0);
+    bind_text(st, 13, run->summary);
+    bind_text(st, 14, run->error);
+    sqlite3_bind_int64(st, 15, run->primary_pid);
+    sqlite3_bind_int64(st, 16, run->replica_pid);
+    bind_text(st, 17, run->result_json);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (ok) run->id = sqlite3_last_insert_rowid(db);
+    else if (err != nullptr) *err = sqlite3_errmsg(db);
+  } else if (err != nullptr) {
+    *err = sqlite3_errmsg(db);
+  }
+  if (st != nullptr) sqlite3_finalize(st);
+  sqlite3_close(db);
+  return ok;
+}
+
+namespace {
+ManualSqlRun read_manual_run_row(sqlite3_stmt* st) {
+  ManualSqlRun r;
+  r.id = sqlite3_column_int64(st, 0);
+  r.ts = column_text(st, 1);
+  r.mode = column_text(st, 2);
+  r.source_id = sqlite3_column_int64(st, 3);
+  r.sql = column_text(st, 4);
+  r.read_only = sqlite3_column_int(st, 5) != 0;
+  r.confirmed_write = sqlite3_column_int(st, 6) != 0;
+  r.db = column_text(st, 7);
+  r.primary_ok = sqlite3_column_int(st, 8) != 0;
+  r.primary_ms = static_cast<uint64_t>(sqlite3_column_int64(st, 9));
+  r.replica_ok = sqlite3_column_int(st, 10) != 0;
+  r.replica_ms = static_cast<uint64_t>(sqlite3_column_int64(st, 11));
+  r.rows_equal = sqlite3_column_int(st, 12) != 0;
+  r.summary = column_text(st, 13);
+  r.error = column_text(st, 14);
+  r.primary_pid = static_cast<int>(sqlite3_column_int64(st, 15));
+  r.replica_pid = static_cast<int>(sqlite3_column_int64(st, 16));
+  r.result_json = column_text(st, 17);
+  return r;
+}
+}  // namespace
+
+bool SqlStore::list_manual_runs(const std::string& range, int limit, int offset,
+                                std::vector<ManualSqlRun>* out, int64_t* total,
+                                std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (total != nullptr) *total = 0;
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  if (limit <= 0) limit = 50;
+  if (limit > 500) limit = 500;
+  if (offset < 0) offset = 0;
+  WhereClause w;
+  std::string bound;
+  if (time_range_bound(range, &bound)) {
+    w.sql = "ts >= ?";
+    w.args.push_back(bound);
+  }
+  auto count = [&]() -> int64_t {
+    sqlite3_stmt* st = nullptr;
+    int64_t n = 0;
+    const std::string sql = "SELECT COUNT(*) FROM manual_sql_runs" +
+                            (w.sql.empty() ? std::string() : " WHERE " + w.sql);
+    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return -1;
+    for (std::size_t i = 0; i < w.args.size(); ++i) bind_text(st, static_cast<int>(i + 1), w.args[i]);
+    if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return n;
+  };
+  const int64_t n = count();
+  if (n < 0) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  if (total != nullptr) *total = n;
+  const std::string sql =
+      "SELECT id,ts,mode,source_id,sql,read_only,confirmed_write,db,primary_ok,"
+      "primary_ms,replica_ok,replica_ms,rows_equal,summary,error,primary_pid,"
+      "replica_pid,result_json FROM manual_sql_runs" +
+      (w.sql.empty() ? std::string() : " WHERE " + w.sql) +
+      " ORDER BY id DESC LIMIT " + std::to_string(limit) + " OFFSET " +
+      std::to_string(offset);
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  for (std::size_t i = 0; i < w.args.size(); ++i) bind_text(st, static_cast<int>(i + 1), w.args[i]);
+  while (sqlite3_step(st) == SQLITE_ROW) out->push_back(read_manual_run_row(st));
+  sqlite3_finalize(st);
+  return true;
+}
+
+bool SqlStore::get_manual_run(int64_t id, ManualSqlRun* out, std::string* err) {
+  if (out == nullptr) return false;
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  sqlite3_stmt* st = nullptr;
+  const char* sql =
+      "SELECT id,ts,mode,source_id,sql,read_only,confirmed_write,db,primary_ok,"
+      "primary_ms,replica_ok,replica_ms,rows_equal,summary,error,primary_pid,"
+      "replica_pid,result_json FROM manual_sql_runs WHERE id=?";
+  if (sqlite3_prepare_v2(read_db_, sql, -1, &st, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    *out = read_manual_run_row(st);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  if (!found && err != nullptr) *err = "manual run not found";
+  return found;
 }
 
 }  // namespace mdp

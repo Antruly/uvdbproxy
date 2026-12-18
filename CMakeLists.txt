@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uvdbproxy VERSION 0.2.37 LANGUAGES CXX)
+project(uvdbproxy VERSION 0.2.38 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -139,6 +139,8 @@ add_executable(uvdbproxy
   src/replica_ops.cpp
   src/on_update.cpp
   src/insert_rewrite.cpp
+  src/system_metrics.cpp
+  src/manual_analysis.cpp
   src/tx_outbox.cpp
   src/prepared.cpp
   src/upstream.cpp
@@ -170,7 +172,7 @@ if(MINGW)
     ${UVP_UVCPP_TARGET}
     "${MYSQLCLIENT_LIBRARY}"
     OpenSSL::Crypto
-    ws2_32 secur32 crypt32 bcrypt advapi32 iphlpapi userenv shell32 ole32
+    ws2_32 secur32 crypt32 bcrypt advapi32 iphlpapi psapi userenv shell32 ole32
     Threads::Threads)
 else()
   target_link_libraries(uvdbproxy PRIVATE

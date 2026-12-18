@@ -83,6 +83,89 @@ struct SqlAnalysis {
   uint64_t max_ms = 0;
   std::vector<SqlRecordRow> top_slow;
   uint64_t dropped = 0;
+  // Replica-side basic analysis, same shape but measured with replica_ms.
+  uint64_t replica_total = 0;
+  uint64_t replica_status_counts[5] = {0, 0, 0, 0, 0};
+  uint64_t replica_kind_counts[6] = {0, 0, 0, 0, 0, 0};
+  uint64_t replica_single_table = 0;
+  uint64_t replica_multi_table = 0;
+  uint64_t replica_duration_buckets[5] = {0, 0, 0, 0, 0};
+  uint64_t replica_p50_ms = 0;
+  uint64_t replica_p95_ms = 0;
+  uint64_t replica_max_ms = 0;
+  std::vector<SqlRecordRow> replica_top_slow;
+};
+
+struct SqlCompareFilter {
+  std::string range;
+  std::string kind;
+  std::string status;
+  std::string q;
+  double min_pct = 0.0;
+  uint64_t min_diff_ms = 0;
+  uint64_t min_ms = 0;      // latency basis lower bound (0 = unset)
+  uint64_t max_ms = 0;      // latency basis upper bound (0 = unset)
+  std::string faster;       // "" | "primary" (primary faster) | "replica"
+  std::string latency_basis;  // "slow" | "fast" | "primary" | "replica"
+  std::vector<int64_t> ids;   // optional explicit record ids
+  int limit = 100;
+  int offset = 0;
+};
+
+struct SqlCompareRow {
+  int64_t id = 0;
+  SqlRecord record;
+  uint64_t diff_ms = 0;
+  uint64_t faster_ms = 0;
+  uint64_t slower_ms = 0;
+  double pct = 0.0;
+  std::string faster_side;  // primary | replica
+};
+
+struct SqlComparePage {
+  int64_t total = 0;
+  std::vector<SqlCompareRow> rows;
+};
+
+struct SqlTimeseriesFilter {
+  std::string range;
+  std::vector<std::string> kinds;  // empty = all
+  std::string status;              // "" or one/comma-separated statuses
+  std::string q;
+  std::string metric = "mysql_ms"; // mysql_ms | replica_ms | diff_ms
+  bool id_mode = false;
+  uint64_t bucket = 1;             // seconds (time mode) or id span
+  uint64_t min_ms = 0;
+  uint64_t max_ms = 0;
+};
+
+struct SqlTimeseriesAggRow {
+  int64_t bucket = 0;
+  std::string kind;
+  uint64_t count = 0;
+  double sum_ms = 0.0;
+  uint64_t max_ms = 0;
+};
+
+struct ManualSqlRun {
+  int64_t id = 0;
+  std::string ts;
+  std::string mode;
+  int64_t source_id = 0;
+  std::string sql;
+  bool read_only = false;
+  bool confirmed_write = false;
+  std::string db;
+  bool primary_ok = false;
+  uint64_t primary_ms = 0;
+  bool replica_ok = false;
+  uint64_t replica_ms = 0;
+  bool rows_equal = false;
+  std::string summary;
+  std::string error;
+  int primary_pid = 0;
+  int replica_pid = 0;
+  std::string result_json;
 };
 
 // SQLite-backed statement store. enqueue() never blocks on disk I/O: records
@@ -109,6 +192,25 @@ class SqlStore {
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err);
+  int64_t max_record_id();
+  // Comparison rows where both primary and replica executed and timings are
+  // positive. `after_id` is used by incremental UI caches.
+  bool compare_query(const SqlCompareFilter& filter, int64_t after_id,
+                     int max_rows, SqlComparePage* out, std::string* err);
+  // Grouped latency aggregates (bucket,kind -> count/sum/max). `after_id`
+  // supports incremental bucket updates; max_id is the snapshot upper bound.
+  bool timeseries_query(const SqlTimeseriesFilter& filter, int64_t after_id,
+                        std::vector<SqlTimeseriesAggRow>* out,
+                        int64_t* max_id, std::string* err);
+  bool timeseries_samples(const SqlTimeseriesFilter& filter, int64_t bucket,
+                          int limit, std::vector<SqlRecordRow>* out,
+                          std::string* err);
+  // Separate manual execution/replay history table.
+  bool insert_manual_run(ManualSqlRun* run, std::string* err);
+  bool list_manual_runs(const std::string& range, int limit, int offset,
+                        std::vector<ManualSqlRun>* out, int64_t* total,
+                        std::string* err);
+  bool get_manual_run(int64_t id, ManualSqlRun* out, std::string* err);
   // Backlog of statements that reached MySQL while the replica was locked or
   // failed. All statement kinds are included so replay can run in exact order:
   // SELECTs, writes, transaction control and OTHER statements.
