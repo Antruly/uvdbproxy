@@ -1,4 +1,4 @@
-uvdbproxy 0.2.35 release packages include:
+uvdbproxy 0.2.36 release packages include:
 
 - libuvcpp (MIT) - libuvcpp.dll / libuvcpp.so.1, built from libuvcpp 1.15.1
 - MariaDB Connector/C (LGPL-2.1) - libmariadb.dll and auth plugins on Windows;

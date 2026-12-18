@@ -438,6 +438,21 @@ bool build_auto_increment_insert_sql(UpstreamConnection& primary,
   for (std::size_t count : tuple_value_counts) {
     if (count != col_names_lower.size()) return false;
   }
+  if (auto_idx >= 0) {
+    // When the AUTO_INCREMENT column is supplied explicitly, only replace
+    // placeholders that let the primary generate the id (NULL / 0 / DEFAULT).
+    // Arbitrary explicit id expressions must be mirrored unchanged.
+    for (const auto& tuple : tuple_ranges) {
+      std::vector<std::pair<std::size_t, std::size_t>> values;
+      split_top_level_ranges(sql, tuple.first + 1, tuple.second, ',', &values);
+      if (static_cast<std::size_t>(auto_idx) >= values.size()) return false;
+      const std::string raw = lower_copy(trim_copy(sql.substr(
+          values[static_cast<std::size_t>(auto_idx)].first,
+          values[static_cast<std::size_t>(auto_idx)].second -
+              values[static_cast<std::size_t>(auto_idx)].first)));
+      if (raw != "null" && raw != "0" && raw != "default") return false;
+    }
+  }
 
   uint64_t increment = 1;
   if (tuple_ranges.size() > 1) {
