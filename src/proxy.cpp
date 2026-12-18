@@ -15,6 +15,7 @@
 #include "compare.h"
 #include "crypto.h"
 #include "fsutil.h"
+#include "insert_rewrite.h"
 #include "on_update.h"
 #include "prepared.h"
 
@@ -255,6 +256,21 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           } else if (!rewrite_err.empty()) {
             std::fprintf(stderr,
                          "[proxy] ON UPDATE rewrite skipped: %.200s\n",
+                         rewrite_err.c_str());
+          }
+        }
+        if (it->rewrite_insert && it->result.ok &&
+            it->result.last_insert_id > 0 && it->result.affected_rows > 0) {
+          std::string rewritten;
+          std::string rewrite_err;
+          if (build_auto_increment_insert_sql(*it->conn, it->config, it->sql,
+                                              it->db, it->result.last_insert_id,
+                                              it->result.affected_rows,
+                                              &rewritten, &rewrite_err)) {
+            it->mirror_sql = rewritten;
+          } else if (!rewrite_err.empty()) {
+            std::fprintf(stderr,
+                         "[proxy] AUTO_INCREMENT rewrite skipped: %.200s\n",
                          rewrite_err.c_str());
           }
         }
@@ -940,7 +956,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.34 only speaks mysql_native_password. A client that asks for another
+  // 0.2.35 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1049,7 +1065,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.34; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.35; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1161,7 +1177,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.34");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.35");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1174,7 +1190,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.34");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.35");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1185,7 +1201,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.34 "
+                "this command is not supported by uvdbproxy 0.2.35 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1448,6 +1464,8 @@ void ClientSession::start_mysql(const std::string& sql) {
   item->outbox_ddl = pending_outbox_ddl_;
   item->rewrite_on_update =
       !cmd_is_read_ && cmd_route_.dual && cmd_class_.first_keyword == "UPDATE";
+  item->rewrite_insert =
+      !cmd_is_read_ && cmd_route_.dual && cmd_class_.first_keyword == "INSERT";
   item->session = this;
   item->alive = alive_;
   item->token = ++token_seq_;

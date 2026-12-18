@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uvdbproxy VERSION 0.2.34 LANGUAGES CXX)
+project(uvdbproxy VERSION 0.2.35 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -138,6 +138,7 @@ add_executable(uvdbproxy
   src/dashboard.cpp
   src/replica_ops.cpp
   src/on_update.cpp
+  src/insert_rewrite.cpp
   src/tx_outbox.cpp
   src/prepared.cpp
   src/upstream.cpp

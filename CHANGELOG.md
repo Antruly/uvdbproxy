@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.2.35 — 2026-12-18
+
+- 修复镜像 `INSERT` 未保留主库自增 ID 导致主从 `id` 偏移、按主库 id 更新时从库撞唯一键（1062）的问题：
+  - 主库执行 INSERT 成功后读取主库生成的 `last_insert_id`，在发给从库的镜像 SQL 中显式写入 AUTO_INCREMENT 列及主库生成的 id，从库不再用自己的自增序列；
+  - 支持普通单行/多行 `INSERT ... VALUES`、无列名 `INSERT INTO t VALUES (...)`、列名列表含自增列（含 `NULL`/`0`/`DEFAULT`）以及单行 `INSERT ... ON DUPLICATE KEY UPDATE` 实际插入新行；多行按主库 `auto_increment_increment` 展开 id；显式 id 插入保持原值；
+  - 改写后的 SQL 同步用于实时事务、锁定积压和 outbox，积压重试和崩溃恢复时也从库保持与主库相同的 id；
+  - 主库失败 INSERT 消耗自增号造成的跳号不会再让从库产生不同的 id；`INSERT IGNORE` 部分跳过、`INSERT ... SELECT`、`REPLACE` 等未改写形状仍保留原 SQL；若主库存在自增跳号，这类语句可能仍导致从库 id 偏移，需要用数据比对/重建修复。
 ## 0.2.34 — 2026-12-18
 
 - 数据比对页「比对/同步进度与详情」改为独立卡片显示在表列表上方，取消 sticky 悬浮定位，不再随滚动遮挡或错位覆盖表卡片；单表任务仍只在对应表卡片内显示行内进度。

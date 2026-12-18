@@ -201,6 +201,9 @@ class WorkItem {
   std::string connect_error;
   // Optional post-primary rewrite for ON UPDATE CURRENT_TIMESTAMP columns.
   bool rewrite_on_update = false;
+  // Optional post-primary rewrite adding the primary-generated AUTO_INCREMENT
+  // column/id to an INSERT so the replica keeps identical row ids.
+  bool rewrite_insert = false;
   std::string mirror_sql;
   // Buffered transaction replay: run each statement in order on one connection.
   std::vector<std::string> batch_sql;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.34.
+"""Integration tests for uvdbproxy 0.2.35.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -700,7 +700,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.34" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.35" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -789,6 +789,54 @@ def test_upstream(binary, tmp, args):
     ok, rows = mysql_query(p.port, "app", "proxypass1",
                            "DROP TABLE IF EXISTS crud_probe")
     check(ok, "DROP through the proxy succeeds (%s)" % (rows,))
+
+    # AUTO_INCREMENT ids must be copied from the primary to the replica even
+    # when a failed insert has consumed an id on the primary.
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "CREATE TABLE ai_probe (id INT AUTO_INCREMENT PRIMARY KEY, "
+                           "serial VARCHAR(32), times INT, "
+                           "UNIQUE KEY unique_key(serial, times))")
+    check(ok, "auto-increment probe table creation succeeds (%s)" % (rows,))
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "INSERT INTO ai_probe (serial, times) VALUES ('A1', 1)")
+    check(ok, "auto-increment first insert succeeds (%s)" % (rows,))
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "INSERT INTO ai_probe (serial, times) VALUES ('A1', 1)")
+    check(not ok and "1062" in str(rows),
+          "auto-increment duplicate insert fails on primary (%s)" % (rows,))
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "INSERT INTO ai_probe (serial, times) VALUES ('A2', 1)")
+    check(ok, "auto-increment insert after gap succeeds (%s)" % (rows,))
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "INSERT INTO ai_probe (serial, times) VALUES ('A3', 1), ('A4', 1)")
+    check(ok, "auto-increment multi-row insert succeeds (%s)" % (rows,))
+
+    def replica_auto_rows():
+        rep_port = args.replica_port or args.mysql_port
+        rep_user = args.replica_user or args.mysql_user
+        rep_password = args.replica_password or args.mysql_password
+        rep_db = args.replica_db or args.mysql_db
+        return mysql_query(rep_port, rep_user, rep_password,
+                           "SELECT id, serial FROM %s.ai_probe ORDER BY id" % rep_db)
+
+    ok_p, rows_p = mysql_query(args.mysql_port, args.mysql_user,
+                               args.mysql_password,
+                               "SELECT id, serial FROM %s.ai_probe ORDER BY id" % args.mysql_db)
+    ok_r, rows_r = replica_auto_rows()
+    check(ok_p and rows_p == [["1", "A1"], ["3", "A2"], ["4", "A3"], ["5", "A4"]],
+          "primary auto-increment ids include the failed-insert gap (%s)" % (rows_p,))
+    check(ok_r and rows_r == rows_p,
+          "replica keeps the primary auto-increment ids (%s vs %s)" % (rows_r, rows_p))
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "UPDATE ai_probe SET serial='A2UPD' WHERE id=3")
+    check(ok, "update by primary id succeeds (%s)" % (rows,))
+    ok_r, rows_r = replica_auto_rows()
+    check(ok_r and ["3", "A2UPD"] in rows_r,
+          "update by primary id hits the same row on the replica (%s)" % (rows_r,))
+
+    ok, rows = mysql_query(p.port, "app", "proxypass1",
+                           "DROP TABLE IF EXISTS ai_probe")
+    check(ok, "DROP auto-increment probe table succeeds (%s)" % (rows,))
 
     st, headers, _ = p.login()
     cookie = p.cookie_from(headers)
