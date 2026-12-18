@@ -1264,8 +1264,11 @@ def test_sql_records(binary, tmp, args):
             "GET", "/api/analysis/compare?range=today&faster=replica",
             cookie=cookie)
         rep_only = json.loads(body)
-        check(rep_only.get("total") == 1 and
-              rep_only["records"][0]["sql"] == "SELECT fast_primary",
+        check(rep_only.get("total", 0) >= 1 and
+              any(r["sql"] == "SELECT fast_primary"
+                  for r in rep_only.get("records", [])) and
+              all(r.get("faster_side") == "replica"
+                  for r in rep_only.get("records", [])),
               "compare faster=replica filters replica-faster SQL")
         st, _, body = p.http(
             "GET", "/api/analysis/compare?range=today&faster=primary",
