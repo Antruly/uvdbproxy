@@ -889,6 +889,7 @@
             <option value="success">成功</option>
             <option value="inconsistent">不一致</option>
             <option value="row_order">排序差异</option>
+            <option value="tolerated">行数差异（未锁库）</option>
             <option value="error">错误</option>
             <option value="skipped">从库未执行</option>
             <option value="manual_skip">跳过（手动跳过/忽略）</option>
@@ -921,6 +922,7 @@
           <button class="chip" data-filter="error">错误</button>
           <button class="chip" data-filter="diff">不一致</button>
           <button class="chip" data-filter="order">排序差异</button>
+          <button class="chip" data-filter="tolerated">行数差异</button>
           <button class="chip" data-filter="fast">主库 &lt;1s</button>
           <button class="chip" data-filter="slow">主库 ≥1s</button>
           <button class="chip" data-filter="replica_slow">从库 ≥1s</button>
@@ -1082,7 +1084,7 @@
               <label class="field-inline"><span>横轴</span><select class="filter" id="chartMode"><option value="time">时间</option><option value="id">执行 ID</option></select></label>
               <label class="field-inline"><span>粒度</span><select class="filter" id="chartBucket"><option value="1">1 秒</option><option value="5">5 秒</option><option value="10">10 秒</option><option value="30">30 秒</option><option value="60">1 分钟</option><option value="300">5 分钟</option></select></label>
               <label class="field-inline"><span>指标</span><select class="filter" id="chartMetric"><option value="mysql_ms">主库耗时</option><option value="replica_ms">从库耗时</option><option value="diff_ms">主从差值</option></select></label>
-              <label class="field-inline"><span>状态</span><select class="filter" id="chartStatus"><option value="">全部</option><option value="success">成功</option><option value="inconsistent">不一致</option><option value="row_order">排序差异</option><option value="error">错误</option><option value="skipped">从库未执行</option></select></label>
+              <label class="field-inline"><span>状态</span><select class="filter" id="chartStatus"><option value="">全部</option><option value="success">成功</option><option value="inconsistent">不一致</option><option value="row_order">排序差异</option><option value="tolerated">行数差异（未锁库）</option><option value="error">错误</option><option value="skipped">从库未执行</option></select></label>
               <label class="field-inline"><span>SQL 搜索</span><input id="chartQ" type="text" placeholder="关键字" style="width:130px"></label>
               <label class="field-inline"><span>最小 ms</span><input id="chartMinMs" type="number" min="0" style="width:78px" placeholder="不限"></label>
               <label class="field-inline"><span>最大 ms</span><input id="chartMaxMs" type="number" min="0" style="width:78px" placeholder="不限"></label>
@@ -1404,11 +1406,11 @@
     return '(非表查询)';
   }
   function statusCn(s) {
-    return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', error: '执行失败', skipped: '从库未执行' })[s] || (s || '-');
+    return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', tolerated: '行数差异', error: '执行失败', skipped: '从库未执行' })[s] || (s || '-');
   }
   function statusCls(s) {
     if (s === 'success') return 'ok';
-    if (s === 'row_order' || s === 'skipped') return 'warn';
+    if (s === 'row_order' || s === 'skipped' || s === 'tolerated') return 'warn';
     return 'danger';
   }
   function statusTag(s) {
@@ -2234,6 +2236,7 @@
     if (status === 'error') return 'error';
     if (status === 'inconsistent') return 'diff';
     if (status === 'row_order') return 'order';
+    if (status === 'tolerated') return 'tolerated';
     if (status === 'skipped') return 'skipped';
     if (status === 'manual_skip') return 'manual_skip';
     if (replicaDuration === '1' && !duration) return 'replica_slow';
@@ -2254,6 +2257,7 @@
     else if (filter === 'error') $('statusFilter').value = 'error';
     else if (filter === 'diff') $('statusFilter').value = 'inconsistent';
     else if (filter === 'order') $('statusFilter').value = 'row_order';
+    else if (filter === 'tolerated') $('statusFilter').value = 'tolerated';
     else if (filter === 'fast') $('durationFilter').value = 'lt1';
     else if (filter === 'slow') $('durationFilter').value = '1';
     else if (filter === 'replica_slow') $('replicaDurationFilter').value = '1';
@@ -2445,6 +2449,7 @@
       { label: '成功', value: Number(sc.success) || 0, cls: 'ok' },
       { label: '不一致', value: Number(sc.inconsistent) || 0, cls: 'danger' },
       { label: '排序差异', value: Number(sc.row_order) || 0, cls: 'warn' },
+      { label: '行数差异(未锁库)', value: Number(sc.tolerated) || 0, cls: 'warn' },
       { label: '错误', value: Number(sc.error) || 0, cls: 'danger' },
       { label: '从库未执行', value: Number(sc.skipped) || 0, cls: 'warn' }
     ], total);

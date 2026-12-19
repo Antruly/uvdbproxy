@@ -4,8 +4,9 @@
 
 - 修复幂等 UPDATE 触发 `affected_rows (mysql=0, wodenbase=1)` 被误判为从库写失败并锁定从库的问题：
   - `QueryResult` 捕获 OK packet 的服务器信息（`Rows matched: N Changed: M Warnings: K`），`compare_write` 对 UPDATE 按匹配行/变更行语义判断；
-  - 当 SQL 为单条 UPDATE、主库匹配到行但值未变化（matched>0, changed=0 / affected_rows=0）、从库报告变更或匹配行数 >0 时，视为跨引擎 affected_rows 语义/从库旧值收敛差异，记录成功且不再锁库；主库 matched=0（主库未命中行）或其他 SQL/受影响行数不匹配仍按原逻辑锁定；
-  - 手动执行分析的写入结果比对同步采用该判定规则；补充单元测试与集成回归测试。
+  - 当 SQL 为单条 UPDATE、主库匹配到行但值未变化（matched>0, changed=0 / affected_rows=0）、从库报告变更或匹配行数 >0 时，视为跨引擎 affected_rows 语义/从库旧值收敛差异，记录为独立状态 `tolerated`（数据列表显示「行数差异」，不锁库、不进入待执行队列），并在错误/日志字段保留 `mysql=0, wodenbase=N` 与两侧 `Rows matched/Changed` 原始信息；
+  - 数据列表状态下拉/快捷筛选新增「行数差异（未锁库）」，折线图状态筛选与主/从视角分析的执行结果分布同步包含 `tolerated` 统计；`/api/sql?status=tolerated`、`/api/analysis` 均可查询该类型；
+  - 主库 matched=0（主库未命中行）或其他 SQL/受影响行数不匹配仍按原逻辑锁定；手动执行分析的写入结果比对同步采用该判定规则；补充单元测试与集成回归测试。
 
 ## 0.2.38 — 2026-12-18
 

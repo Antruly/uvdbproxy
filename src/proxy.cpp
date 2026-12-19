@@ -2691,10 +2691,24 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     finish_command();
     return;
   }
+  const bool tolerated_affected =
+      update_affected_rows_equivalent(write_primary_, result, write_job_->sql);
   const std::string why =
-      compare_write(write_primary_, result, write_job_->sql);
+      tolerated_affected
+          ? std::string()
+          : compare_write(write_primary_, result, write_job_->sql);
   if (why.empty()) {
-    emit_job_record(write_job_, "success", elapsed, std::string());
+    if (tolerated_affected) {
+      std::string note =
+          "幂等 UPDATE 受影响行数差异已忽略（未锁库，不中断从库）：mysql=" +
+          std::to_string(write_primary_.affected_rows) + ", wodenbase=" +
+          std::to_string(result.affected_rows);
+      if (!write_primary_.info.empty()) note += "；主库 " + write_primary_.info;
+      if (!result.info.empty()) note += "；从库 " + result.info;
+      emit_job_record(write_job_, "tolerated", elapsed, note);
+    } else {
+      emit_job_record(write_job_, "success", elapsed, std::string());
+    }
     ctx_->stats().writes_equal++;
     finish_tx_flags_on_success();
     if (ctx_->tx_outbox() != nullptr && !replay_outbox_tx_id_.empty()) {

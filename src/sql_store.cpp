@@ -1518,7 +1518,8 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         "THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN replica_ms >= 5000 AND replica_ms < 10000 "
         "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN replica_ms >= 10000 THEN 1 ELSE 0 END),0)"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 10000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN status = 'tolerated' THEN 1 ELSE 0 END),0)"
         " FROM sql_records" +
         (where.sql.empty() ? "" : " WHERE " + where.sql);
     sqlite3_stmt* stmt = nullptr;
@@ -1539,6 +1540,8 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         result.status_counts[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 4 + i));
       }
+      result.status_counts[5] =
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 26));
       for (int i = 0; i < 6; ++i) {
         result.kind_counts[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 9 + i));
@@ -1554,7 +1557,7 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         result.replica_duration_buckets[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 21 + i));
       }
-      for (int i = 0; i < 5; ++i) result.replica_status_counts[i] = result.status_counts[i];
+      for (int i = 0; i < 6; ++i) result.replica_status_counts[i] = result.status_counts[i];
       for (int i = 0; i < 6; ++i) result.replica_kind_counts[i] = result.kind_counts[i];
       result.replica_single_table = result.single_table;
       result.replica_multi_table = result.multi_table;

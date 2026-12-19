@@ -70,8 +70,8 @@ struct SqlQueryPage {
 
 struct SqlAnalysis {
   uint64_t total = 0;
-  // success, inconsistent, row_order, error
-  uint64_t status_counts[5] = {0, 0, 0, 0, 0};
+  // success, inconsistent, row_order, error, skipped, tolerated
+  uint64_t status_counts[6] = {0, 0, 0, 0, 0, 0};
   // SELECT, UPDATE, INSERT, DELETE, DDL, OTHER
   uint64_t kind_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t single_table = 0;
@@ -85,7 +85,7 @@ struct SqlAnalysis {
   uint64_t dropped = 0;
   // Replica-side basic analysis, same shape but measured with replica_ms.
   uint64_t replica_total = 0;
-  uint64_t replica_status_counts[5] = {0, 0, 0, 0, 0};
+  uint64_t replica_status_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t replica_kind_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t replica_single_table = 0;
   uint64_t replica_multi_table = 0;

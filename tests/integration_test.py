@@ -1410,6 +1410,26 @@ def test_sql_records(binary, tmp, args):
         status_after_idempotent = json.loads(body)
         check(st == 200 and status_after_idempotent.get("failed") is False,
               "affected_rows (mysql=0, replica=1) does not latch replica")
+        st, _, body = p.http(
+            "GET", "/api/sql?range=today&status=tolerated&limit=50",
+            cookie=cookie)
+        tolerated_page = json.loads(body)
+        tolerated_rec = next(
+            (x for x in tolerated_page.get("records", [])
+             if "rec_probe SET name='two'" in x.get("sql", "")), None)
+        check(st == 200 and tolerated_rec is not None and
+              tolerated_rec.get("status") == "tolerated" and
+              ("差异已忽略" in tolerated_rec.get("error", "") or
+               "affected rows" in tolerated_rec.get("error", "").lower()),
+              "tolerated UPDATE is recorded and filterable by status")
+        st, _, body = p.http("GET", "/api/analysis?range=today",
+                             cookie=cookie)
+        tolerated_analysis = json.loads(body)
+        check(tolerated_analysis.get("status_counts", {}).get(
+                  "tolerated", 0) >= 1 and
+              tolerated_analysis.get("replica", {}).get(
+                  "status_counts", {}).get("tolerated", 0) >= 1,
+              "analysis counts tolerated UPDATE in both views")
         ok, r = mysql_query(p.port, "app", "proxypass1",
                             "UPDATE rec_probe SET name='after-idempotent' "
                             "WHERE id=2")

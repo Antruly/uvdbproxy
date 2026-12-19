@@ -3203,7 +3203,8 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
          << ",\"inconsistent\":" << status[1]
          << ",\"row_order\":" << status[2]
          << ",\"error\":" << status[3]
-         << ",\"skipped\":" << status[4] << "}"
+         << ",\"skipped\":" << status[4]
+         << ",\"tolerated\":" << status[5] << "}"
          << ",\"kind_counts\":{\"SELECT\":" << kind[0]
          << ",\"UPDATE\":" << kind[1]
          << ",\"INSERT\":" << kind[2]
@@ -3233,7 +3234,8 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
        << ",\"inconsistent\":" << a.status_counts[1]
        << ",\"row_order\":" << a.status_counts[2]
        << ",\"error\":" << a.status_counts[3]
-       << ",\"skipped\":" << a.status_counts[4] << "}"
+       << ",\"skipped\":" << a.status_counts[4]
+       << ",\"tolerated\":" << a.status_counts[5] << "}"
        << ",\"kind_counts\":{\"SELECT\":" << a.kind_counts[0]
        << ",\"UPDATE\":" << a.kind_counts[1]
        << ",\"INSERT\":" << a.kind_counts[2]
@@ -3270,14 +3272,14 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   std::ostringstream os;
   os << "{\"ok\":true,\"range\":" << json_quote(range)
      << ",\"total\":0,\"status_counts\":{\"success\":0,\"inconsistent\":0,"
-        "\"row_order\":0,\"error\":0,\"skipped\":0},"
+        "\"row_order\":0,\"error\":0,\"skipped\":0,\"tolerated\":0},"
         "\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,\"INSERT\":0,\"DELETE\":0,"
         "\"DDL\":0,\"OTHER\":0},\"single_table\":0,\"multi_table\":0,"
         "\"duration_buckets\":{\"lt100ms\":0,\"ms100_1s\":0,\"s1_5\":0,"
         "\"s5_10\":0,\"gte10s\":0},\"p50_ms\":0,\"p95_ms\":0,\"max_ms\":0,"
         "\"dropped_queue\":0,\"top_slow\":[],\"replica\":{\"total\":0,"
         "\"status_counts\":{\"success\":0,\"inconsistent\":0,\"row_order\":0,"
-        "\"error\":0,\"skipped\":0},\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,"
+        "\"error\":0,\"skipped\":0,\"tolerated\":0},\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,"
         "\"INSERT\":0,\"DELETE\":0,\"DDL\":0,\"OTHER\":0},\"single_table\":0,"
         "\"multi_table\":0,\"duration_buckets\":{\"lt100ms\":0,\"ms100_1s\":0,"
         "\"s1_5\":0,\"s5_10\":0,\"gte10s\":0},\"p50_ms\":0,\"p95_ms\":0,"
