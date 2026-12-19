@@ -913,6 +913,15 @@ bool time_range_bound(const std::string& range, std::string* bound) {
   return true;
 }
 
+std::string epoch_to_iso_utc(int64_t sec, bool end_ms) {
+  std::time_t t = static_cast<std::time_t>(sec);
+  std::tm tm{};
+  if (const std::tm* p = std::gmtime(&t)) tm = *p;
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
+  return std::string(buf) + (end_ms ? ".999Z" : ".000Z");
+}
+
 WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
                         const std::string& range) {
   WhereClause w;
@@ -1902,6 +1911,14 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
     if (!where.sql.empty()) where.sql += " AND ";
     where.sql += cond;
   };
+  if (filter.from_sec > 0) {
+    add("ts >= ?");
+    bind.push_back(epoch_to_iso_utc(filter.from_sec, false));
+  }
+  if (filter.to_sec > 0) {
+    add("ts <= ?");
+    bind.push_back(epoch_to_iso_utc(filter.to_sec, true));
+  }
   if (!filter.kinds.empty()) {
     std::string cond = "kind IN (";
     for (std::size_t i = 0; i < filter.kinds.size(); ++i) {
@@ -2005,6 +2022,14 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
     if (!where.sql.empty()) where.sql += " AND ";
     where.sql += cond;
   };
+  if (filter.from_sec > 0) {
+    add("ts >= ?");
+    bind.push_back(epoch_to_iso_utc(filter.from_sec, false));
+  }
+  if (filter.to_sec > 0) {
+    add("ts <= ?");
+    bind.push_back(epoch_to_iso_utc(filter.to_sec, true));
+  }
   if (!filter.kinds.empty()) {
     std::string cond = "kind IN (";
     for (std::size_t i = 0; i < filter.kinds.size(); ++i) {

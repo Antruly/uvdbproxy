@@ -1343,6 +1343,18 @@ def test_sql_records(binary, tmp, args):
         check(st == 200 and samples.get("ok") and
               len(samples.get("records", [])) >= 1,
               "timeseries point drill-down returns SQL records")
+        zoom_from = int((_now - _dt.timedelta(seconds=20)).timestamp())
+        zoom_to = zoom_from + 3
+        st, _, body = p.http(
+            "GET", "/api/analysis/timeseries?range=today&mode=time&bucket=1"
+            "&metric=mysql_ms&from=%d&to=%d" % (zoom_from, zoom_to),
+            cookie=cookie)
+        zoomed_ts = json.loads(body)
+        zoom_points = zoomed_ts.get("points", [])
+        check(st == 200 and zoomed_ts.get("ok") and len(zoom_points) >= 1 and
+              all(zoom_from <= int(pt["key"]) <= zoom_to
+                  for pt in zoom_points),
+              "timeseries time-axis from/to zoom window limits points")
 
         st, _, body = p.http(
             "POST", "/api/analysis/manual/start",

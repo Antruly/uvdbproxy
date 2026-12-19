@@ -137,6 +137,10 @@ struct SqlTimeseriesFilter {
   uint64_t bucket = 1;             // seconds (time mode) or id span
   uint64_t min_ms = 0;
   uint64_t max_ms = 0;
+  // Optional time-axis zoom window (Unix seconds, inclusive) applied in
+  // time mode in addition to `range`.
+  int64_t from_sec = 0;
+  int64_t to_sec = 0;
 };
 
 struct SqlTimeseriesAggRow {

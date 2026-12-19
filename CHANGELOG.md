@@ -11,6 +11,9 @@
   - 导出单个自包含 JSON 文件，包含主库/从库基本分析汇总与 Top 慢 SQL、按 `replica_ms` 排序的 Wodenbase 最慢 SQL、按主从耗时差排序的 Wodenbase 慢于主库 SQL、问题状态 SQL（error/inconsistent/row_order/tolerated，含完整错误说明）、最近 SQL 记录；
   - 每条 SQL 记录保留完整 `sql`、`mysql_ms`、`replica_ms`、`status`、`error`，两侧均有耗时的记录附带 `comparison`（`diff_ms`、`pct_faster`、`faster_side`、`replica_slower`）；
   - 自动采集慢 SQL/问题 SQL 涉及的表的 MySQL 与 Wodenbase `SHOW CREATE TABLE` 结构与索引信息，并附带两侧服务器版本、引擎、配置（不含密码）及导出截断/总数标记，便于直接发送分析 Wodenbase 慢 SQL 原因。
+- 耗时折线图支持时间轴放大缩小：
+  - 在图表上拖拽框选时间范围放大；鼠标滚轮以光标位置为中心缩放；提供「放大 / 缩小 / 重置缩放」按钮，双击图表恢复完整时间轴；
+  - 缩放通过 `/api/analysis/timeseries` 新增的 `from`/`to`（Unix 秒）时间窗口向服务端重新聚合，并同步作用于点击数据点查看 SQL 明细的筛选；缩放区间超出当前范围自动恢复全量，ID 模式下禁用时间轴缩放并提示。
 
 ## 0.2.38 — 2026-12-18
 

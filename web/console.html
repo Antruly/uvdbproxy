@@ -1077,7 +1077,7 @@
 
         <article class="card" style="margin-top:14px">
           <div class="card-head">
-            <div><h2>耗时折线图</h2><p>按时间（最小每秒）或执行 ID 聚合；点击数据点查看该桶 SQL 明细；支持按类型/状态筛选，增量刷新</p></div>
+            <div><h2>耗时折线图</h2><p>按时间（最小每秒，支持拖拽框选/滚轮/按钮放大缩小时间轴，双击重置）或执行 ID 聚合；点击数据点查看该桶 SQL 明细</p></div>
             <div class="head-actions"><span class="muted" id="chartCacheNote" style="font-size:12px"></span><button class="btn" id="chartRefresh">增量刷新</button></div>
           </div>
           <div class="card-pad">
@@ -1100,8 +1100,16 @@
               <label class="field-inline"><input type="checkbox" class="chart-kind" value="DDL" checked><span>DDL</span></label>
               <label class="field-inline"><input type="checkbox" class="chart-kind" value="OTHER" checked><span>OTHER</span></label>
             </div>
-            <div id="chartLegend" class="chart-legend"></div>
-            <div id="chartWrap" style="position:relative;width:100%;overflow:hidden"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:4px">
+              <div id="chartLegend" class="chart-legend" style="margin-bottom:0"></div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                <button class="btn" id="chartZoomIn" style="padding:4px 9px;font-size:12px" title="时间轴放大（也可以拖拽框选区域）">＋ 放大</button>
+                <button class="btn" id="chartZoomOut" style="padding:4px 9px;font-size:12px" title="时间轴缩小">－ 缩小</button>
+                <button class="btn" id="chartZoomReset" style="padding:4px 9px;font-size:12px" title="恢复完整时间轴（也可双击图表）">重置缩放</button>
+                <span class="muted" id="chartZoomLabel" style="font-size:12px"></span>
+              </div>
+            </div>
+            <div id="chartWrap" style="position:relative;width:100%;overflow:hidden;cursor:crosshair"></div>
             <div class="muted" id="chartInfo" style="font-size:12px;margin-top:6px"></div>
           </div>
         </article>
@@ -2535,6 +2543,12 @@
   let lastManualSpecs = [];
   let currentChartFilter = null;
   let currentChartSamples = [];
+  let chartZoom = null;          // {from, to} Unix seconds for time-axis zoom
+  let chartBaseDomain = null;    // full loaded time domain for clamping zoom-out
+  let lastChartDomain = null;    // pixel/domain map of the current SVG
+  let chartSuppressClick = false;
+  let chartZoomDebounce = null;
+  let chartDrag = null;
   let manualHistoryRecords = [];
   let manualBusy = false;
   const AN_KIND_ORDER = ['SELECT', 'UPDATE', 'INSERT', 'DELETE', 'DDL', 'OTHER'];
@@ -2730,6 +2744,7 @@
     if (!series.length) {
       wrap.innerHTML = '<div class="empty-inline" style="padding:26px 0;text-align:center">暂无数据</div>';
       wrap.onclick = null;
+      if (spec.trackDomain) lastChartDomain = null;
       return;
     }
     const xs = [];
@@ -2742,6 +2757,7 @@
     if (!xs.length) {
       wrap.innerHTML = '<div class="empty-inline" style="padding:26px 0;text-align:center">暂无数据</div>';
       wrap.onclick = null;
+      if (spec.trackDomain) lastChartDomain = null;
       return;
     }
     const uniqX = Array.from(new Set(xs)).sort((a, b) => a - b);
@@ -2750,6 +2766,9 @@
     const yLo = Math.min(0, minY);
     const yHi = maxY > 0 ? maxY * 1.12 : (Math.abs(yLo) > 0 ? Math.abs(yLo) * 1.12 : 1);
     const padL = 52, padR = 16, padT = 14, padB = 30;
+    if (spec.trackDomain) {
+      lastChartDomain = { xMin, xMax, padL, padR, padT, padB, width, height, mode: spec.xMode || 'time' };
+    }
     const plotW = width - padL - padR, plotH = height - padT - padB;
     const sx = (x) => padL + (xMin === xMax ? 0.5 : (x - xMin) / (xMax - xMin)) * plotW;
     const sy = (y) => padT + (1 - (y - yLo) / (yHi - yLo || 1)) * plotH;
@@ -2790,6 +2809,7 @@
     parts.push('</svg>');
     wrap.innerHTML = parts.join('');
     wrap.onclick = spec.onClick ? (ev) => {
+      if (chartSuppressClick) return;
       const target = ev.target && ev.target.closest ? ev.target.closest('circle[data-key]') : null;
       if (!target) return;
       const key = Number(target.getAttribute('data-key'));
@@ -2820,6 +2840,10 @@
     if (minMs !== '') p.set('min_ms', minMs);
     const maxMs = $('chartMaxMs').value.trim();
     if (maxMs !== '') p.set('max_ms', maxMs);
+    if (chartZoom) {
+      p.set('from', String(Math.floor(chartZoom.from)));
+      p.set('to', String(Math.ceil(chartZoom.to)));
+    }
     if (includeKinds) {
       const kinds = [];
       document.querySelectorAll('.chart-kind:checked').forEach(cb => kinds.push(cb.value));
@@ -2833,6 +2857,136 @@
     el.innerHTML = names.map(n => '<span><i style="background:' + (n === 'total' ? '#111827' : (AN_KIND_COLORS[n] || '#64748b')) + '"></i>' + (n === 'total' ? '总计' : esc(n)) + '</span>').join('') +
       '<span class="muted">点击圆点查看该' + (mode === 'id' ? ' ID 桶' : '时间点') + ' SQL 明细</span>';
   }
+  function fmtZoomTime(sec) {
+    const d = new Date(Number(sec) * 1000);
+    const pad = (v) => String(v).padStart(2, '0');
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function updateChartZoomLabel() {
+    const isTime = !($('chartMode') && $('chartMode').value === 'id');
+    ['chartZoomIn', 'chartZoomOut', 'chartZoomReset'].forEach(id => {
+      const b = $(id);
+      if (b) b.disabled = !isTime;
+    });
+    const lbl = $('chartZoomLabel');
+    if (!lbl) return;
+    if (!isTime) { lbl.textContent = 'ID 模式不支持时间轴缩放'; return; }
+    if (chartZoom) {
+      lbl.textContent = '缩放区间：' + fmtZoomTime(chartZoom.from) + ' ~ ' + fmtZoomTime(chartZoom.to);
+    } else {
+      lbl.textContent = '可拖拽选择时间范围放大 / 滚轮缩放';
+    }
+  }
+  function resetChartZoom(reload) {
+    chartZoom = null;
+    clearTimeout(chartZoomDebounce);
+    updateChartZoomLabel();
+    if (reload !== false) loadChart(false);
+  }
+  function applyChartZoom(from, to) {
+    if (($('chartMode') && $('chartMode').value) === 'id') return;
+    if (!isFinite(from) || !isFinite(to)) return;
+    const nowSec = Date.now() / 1000;
+    from = Math.floor(Math.max(0, Math.min(from, nowSec + 86400 * 365)));
+    to = Math.ceil(Math.max(0, Math.min(to, nowSec + 86400 * 365)));
+    if (chartBaseDomain) {
+      if (from <= chartBaseDomain.from && to >= chartBaseDomain.to) {
+        resetChartZoom(true);
+        return;
+      }
+      from = Math.max(from, chartBaseDomain.from);
+      to = Math.min(to, chartBaseDomain.to);
+      if (from <= chartBaseDomain.from + 0.001 && to >= chartBaseDomain.to - 0.001) {
+        resetChartZoom(true);
+        return;
+      }
+    }
+    if (to - from < 1) to = from + 1;
+    chartZoom = { from, to };
+    updateChartZoomLabel();
+    clearTimeout(chartZoomDebounce);
+    chartZoomDebounce = setTimeout(() => { loadChart(true); }, 80);
+  }
+  function zoomChartBy(factor, anchorFrac) {
+    if (($('chartMode') && $('chartMode').value) === 'id') return;
+    if (!lastChartDomain) return;
+    const span = Math.max(1, lastChartDomain.xMax - lastChartDomain.xMin);
+    const frac = (anchorFrac === undefined) ? 0.5 : Math.max(0, Math.min(1, anchorFrac));
+    const anchor = lastChartDomain.xMin + span * frac;
+    const newSpan = Math.max(1, span * factor);
+    const from = anchor - newSpan * frac;
+    applyChartZoom(from, from + newSpan);
+  }
+  function chartEventPos(ev) {
+    const wrap = $('chartWrap');
+    if (!wrap) return null;
+    const svg = wrap.querySelector('svg');
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const vb = svg.viewBox.baseVal;
+    return {
+      svg,
+      x: (ev.clientX - rect.left) * (vb.width / rect.width),
+      y: (ev.clientY - rect.top) * (vb.height / rect.height)
+    };
+  }
+  function onChartPointerDown(ev) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    if (($('chartMode') && $('chartMode').value) === 'id') return;
+    if (!lastChartDomain) return;
+    const pos = chartEventPos(ev);
+    if (!pos) return;
+    const d = lastChartDomain;
+    if (pos.x < d.padL || pos.x > d.width - d.padR || pos.y < d.padT || pos.y > d.height - d.padB) return;
+    if (chartDrag && chartDrag.el && chartDrag.el.parentNode) chartDrag.el.parentNode.removeChild(chartDrag.el);
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = document.createElementNS(ns, 'rect');
+    el.setAttribute('fill', 'rgba(37,99,235,0.18)');
+    el.setAttribute('stroke', 'rgba(37,99,235,0.65)');
+    el.setAttribute('stroke-width', '1');
+    el.setAttribute('y', d.padT);
+    el.setAttribute('height', d.padB - d.padT);
+    el.setAttribute('x', pos.x);
+    el.setAttribute('width', 0);
+    pos.svg.appendChild(el);
+    chartDrag = { startX: pos.x, curX: pos.x, el, moved: false };
+  }
+  function onChartPointerMove(ev) {
+    if (!chartDrag || !lastChartDomain) return;
+    const pos = chartEventPos(ev);
+    if (!pos) return;
+    const d = lastChartDomain;
+    const x = Math.max(d.padL, Math.min(d.width - d.padR, pos.x));
+    chartDrag.curX = x;
+    const left = Math.min(chartDrag.startX, x);
+    const w = Math.abs(x - chartDrag.startX);
+    if (chartDrag.el) { chartDrag.el.setAttribute('x', left); chartDrag.el.setAttribute('width', w); }
+    if (w > 4) chartDrag.moved = true;
+  }
+  function onChartPointerUp() {
+    if (!chartDrag) return;
+    const d = chartDrag;
+    chartDrag = null;
+    if (d.el && d.el.parentNode) d.el.parentNode.removeChild(d.el);
+    if (!d.moved || !lastChartDomain) return;
+    const dom = lastChartDomain;
+    const x1 = Math.min(d.startX, d.curX);
+    const x2 = Math.max(d.startX, d.curX);
+    if (x2 - x1 < 6) return;
+    const plotW = dom.width - dom.padL - dom.padR;
+    if (plotW <= 0) return;
+    const toTime = (x) => dom.xMin + Math.max(0, Math.min(1, (x - dom.padL) / plotW)) * (dom.xMax - dom.xMin);
+    const bs = Math.max(1, Number(($('chartBucket') && $('chartBucket').value) || 1));
+    let from = toTime(x1);
+    let to = toTime(x2) + bs;
+    from = Math.floor(from / bs) * bs;
+    to = Math.ceil(to / bs) * bs;
+    if (to <= from) return;
+    chartSuppressClick = true;
+    setTimeout(() => { chartSuppressClick = false; }, 60);
+    applyChartZoom(from, to);
+  }
   function redrawCharts() {
     if (lastChartSpec && $('chartWrap')) drawLineChart($('chartWrap'), lastChartSpec);
     lastManualSpecs.forEach(item => {
@@ -2840,12 +2994,28 @@
       if (el) drawLineChart(el, item.spec);
     });
   }
-  async function loadChart() {
+  async function loadChart(keepZoom) {
+    const keep = keepZoom === true && chartZoom !== null;
+    if (!keep) {
+      chartZoom = null;
+      chartBaseDomain = null;
+      updateChartZoomLabel();
+    }
     const info = $('chartInfo');
     $('chartCacheNote').textContent = '加载中…';
     try {
       const d = await api('/api/analysis/timeseries?' + chartFilterQuery(true, true));
       const points = Array.isArray(d.points) ? d.points : [];
+      if (!keep && (d.mode || 'time') === 'time' && points.length) {
+        let minKey = Infinity, maxKey = -Infinity;
+        points.forEach(p => {
+          const k = Number(p.key);
+          if (isFinite(k)) { if (k < minKey) minKey = k; if (k > maxKey) maxKey = k; }
+        });
+        if (isFinite(minKey) && isFinite(maxKey)) {
+          chartBaseDomain = { from: minKey, to: maxKey + (Number(d.bucket_size) || 1) };
+        }
+      }
       const kindsPresent = [];
       AN_KIND_ORDER.forEach(k => {
         if (points.some(p => p.series && p.series[k])) kindsPresent.push(k);
@@ -2867,7 +3037,7 @@
       });
       const mode = d.mode || 'time';
       lastChartSpec = {
-        xMode: mode, unit: 'ms', height: 260, series,
+        xMode: mode, unit: 'ms', height: 260, series, trackDomain: mode === 'time',
         onClick: (key) => { loadChartSamples(key, mode, d.bucket_size); }
       };
       renderChartLegend(names, mode);
@@ -2878,11 +3048,14 @@
         (d.truncated ? ' · 已截断只显示最近 3000 点' : '') + ' · 最大记录 ID ' + (d.max_id || 0);
       $('chartCacheNote').textContent = d.cache_hit ? '缓存命中' : (d.incremental ? '增量更新' : '已刷新');
       currentChartFilter = chartFilterQuery(true, false);
+      updateChartZoomLabel();
     } catch (e) {
       if (e.message === 'unauthorized') return;
       $('chartWrap').innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
       $('chartCacheNote').textContent = '加载失败';
       info.textContent = '';
+      lastChartDomain = null;
+      updateChartZoomLabel();
     }
   }
   async function loadChartSamples(bucketKey, mode, bucketSize) {
@@ -4548,7 +4721,7 @@
   });
   $('dataReset').addEventListener('click', () => {
     if ($('dataRange')) $('dataRange').value = 'today';
-  if ($('chartMode')) updateChartBucketOptions();
+  if ($('chartMode')) { updateChartBucketOptions(); updateChartZoomLabel(); }
     applyQuickChip('all');
   });
   $('dataRange').addEventListener('change', () => { dataOffset = 0; loadData(); });
@@ -4589,15 +4762,37 @@
     if ($(id)) $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter') loadCompare(); });
   });
   if ($('chartMode')) $('chartMode').addEventListener('change', () => { updateChartBucketOptions(); loadChart(); });
-  if ($('chartApply')) $('chartApply').addEventListener('click', loadChart);
-  if ($('chartRefresh')) $('chartRefresh').addEventListener('click', loadChart);
-  if ($('chartBucket')) $('chartBucket').addEventListener('change', loadChart);
-  if ($('chartMetric')) $('chartMetric').addEventListener('change', loadChart);
-  if ($('chartStatus')) $('chartStatus').addEventListener('change', loadChart);
-  document.querySelectorAll('.chart-kind').forEach(cb => cb.addEventListener('change', loadChart));
+  if ($('chartApply')) $('chartApply').addEventListener('click', () => loadChart());
+  if ($('chartRefresh')) $('chartRefresh').addEventListener('click', () => loadChart(true));
+  if ($('chartBucket')) $('chartBucket').addEventListener('change', () => loadChart());
+  if ($('chartMetric')) $('chartMetric').addEventListener('change', () => loadChart());
+  if ($('chartStatus')) $('chartStatus').addEventListener('change', () => loadChart());
+  document.querySelectorAll('.chart-kind').forEach(cb => cb.addEventListener('change', () => loadChart()));
   ['chartQ', 'chartMinMs', 'chartMaxMs'].forEach(id => {
     if ($(id)) $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter') loadChart(); });
   });
+  if ($('chartZoomIn')) $('chartZoomIn').addEventListener('click', () => zoomChartBy(0.6, 0.5));
+  if ($('chartZoomOut')) $('chartZoomOut').addEventListener('click', () => zoomChartBy(1.6, 0.5));
+  if ($('chartZoomReset')) $('chartZoomReset').addEventListener('click', () => resetChartZoom(true));
+  if ($('chartWrap')) {
+    const chartWrap = $('chartWrap');
+    chartWrap.addEventListener('pointerdown', onChartPointerDown);
+    window.addEventListener('pointermove', onChartPointerMove);
+    window.addEventListener('pointerup', onChartPointerUp);
+    window.addEventListener('pointercancel', onChartPointerUp);
+    chartWrap.addEventListener('wheel', ev => {
+      if (($('chartMode') && $('chartMode').value) === 'id' || !lastChartDomain) return;
+      const pos = chartEventPos(ev);
+      if (!pos) return;
+      const d = lastChartDomain;
+      const plotW = d.width - d.padL - d.padR;
+      if (plotW <= 0) return;
+      const frac = Math.max(0, Math.min(1, (pos.x - d.padL) / plotW));
+      ev.preventDefault();
+      zoomChartBy(ev.deltaY > 0 ? 1.5 : 0.6667, frac);
+    }, { passive: false });
+    chartWrap.addEventListener('dblclick', () => { if (lastChartDomain) resetChartZoom(true); });
+  }
   if ($('manualRun')) $('manualRun').addEventListener('click', () => runManualSql('custom', 0));
   if ($('manualHistoryRefresh')) $('manualHistoryRefresh').addEventListener('click', loadManualHistory);
   window.addEventListener('resize', () => {

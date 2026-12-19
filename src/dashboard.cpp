@@ -3100,6 +3100,14 @@ SqlTimeseriesFilter parse_timeseries_filter(const std::string& url, bool* id_mod
   if (f.id_mode && f.bucket > 100000) f.bucket = 100000;
   f.min_ms = query_u64(url, "min_ms", 0);
   f.max_ms = query_u64(url, "max_ms", 0);
+  f.from_sec = static_cast<int64_t>(query_u64(url, "from", 0));
+  f.to_sec = static_cast<int64_t>(query_u64(url, "to", 0));
+  if (f.id_mode) {
+    f.from_sec = 0;
+    f.to_sec = 0;
+  } else if (f.from_sec > 0 && f.to_sec > 0 && f.from_sec > f.to_sec) {
+    std::swap(f.from_sec, f.to_sec);
+  }
   return f;
 }
 
@@ -3107,7 +3115,7 @@ std::string timeseries_filter_key(const SqlTimeseriesFilter& f) {
   std::ostringstream os;
   os << f.range << "|" << f.status << "|" << f.q << "|" << f.metric << "|"
      << (f.id_mode ? "id" : "time") << "|" << f.bucket << "|" << f.min_ms
-     << "|" << f.max_ms << "|";
+     << "|" << f.max_ms << "|" << f.from_sec << "|" << f.to_sec << "|";
   for (const std::string& k : f.kinds) os << k << ",";
   return os.str();
 }
