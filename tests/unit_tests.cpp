@@ -285,7 +285,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.38") != std::string::npos);
+                       "in 0.2.39") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -785,6 +785,53 @@ void test_sql_pending_cutoff() {
   rmdir(dir.c_str());
 }
 
+void test_write_affected_rows_policy() {
+  QueryResult primary;
+  primary.affected_rows = 0;
+  primary.info = "Rows matched: 1  Changed: 0  Warnings: 0";
+  QueryResult mirror;
+  mirror.affected_rows = 1;
+  mirror.info = "Rows matched: 1 Changed: 1 Warnings: 0";
+  const std::string upd = "UPDATE c_inspect_status SET note='x' WHERE id=97044";
+  CHECK(update_affected_rows_equivalent(primary, mirror, upd));
+  CHECK(compare_write(primary, mirror, upd).empty());
+  // Primary matched no row: a replica change is real divergence, keep latching.
+  QueryResult no_match;
+  no_match.affected_rows = 0;
+  no_match.info = "Rows matched: 0  Changed: 0  Warnings: 0";
+  CHECK(!update_affected_rows_equivalent(no_match, mirror, upd));
+  CHECK_EQ(compare_write(no_match, mirror, upd), std::string("affected_rows"));
+  // Only UPDATE gets this tolerance.
+  CHECK_EQ(compare_write(primary, mirror,
+                         "INSERT INTO t (id) VALUES (1)"),
+           std::string("affected_rows"));
+  // A primary change with zero replica rows is still a failure.
+  QueryResult primary_changed;
+  primary_changed.affected_rows = 1;
+  primary_changed.info = "Rows matched: 1  Changed: 1  Warnings: 0";
+  QueryResult mirror_zero;
+  mirror_zero.affected_rows = 0;
+  mirror_zero.info = "Rows matched: 1 Changed: 0 Warnings: 0";
+  CHECK_EQ(compare_write(primary_changed, mirror_zero, upd),
+           std::string("affected_rows"));
+  // Without server info we cannot prove the primary matched unchanged rows.
+  QueryResult no_info;
+  no_info.affected_rows = 0;
+  CHECK_EQ(compare_write(no_info, mirror, upd),
+           std::string("affected_rows"));
+  // A genuine count mismatch (e.g. 2 vs 1 changed rows) still fails.
+  QueryResult p2;
+  p2.affected_rows = 2;
+  p2.info = "Rows matched: 2 Changed: 2 Warnings: 0";
+  QueryResult m1;
+  m1.affected_rows = 1;
+  CHECK_EQ(compare_write(p2, m1, upd), std::string("affected_rows"));
+  // Equal counts remain equal.
+  QueryResult same;
+  same.affected_rows = 0;
+  CHECK(compare_write(same, same, upd).empty());
+}
+
 void test_show_routing() {
   const StatementRoute create = route_statement(
       "SHOW CREATE TABLE `detection`.`j_staff`", "detection", "detection");
@@ -833,6 +880,7 @@ int main() {
   test_sql_store_helpers();
   test_session_sql_mode_helpers();
   test_show_routing();
+  test_write_affected_rows_policy();
   test_sql_backlog_store();
   test_sql_pending_cutoff();
 

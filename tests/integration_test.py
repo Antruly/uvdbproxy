@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.38.
+"""Integration tests for uvdbproxy 0.2.39.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -702,7 +702,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.38" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.39" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1396,6 +1396,28 @@ def test_sql_records(binary, tmp, args):
         check(st == 400 and ("只读" in rep_err.get("error", "") or
                             "read-only" in rep_err.get("error", "").lower()),
               "manual replay rejects non-read-only SQL")
+
+        # Idempotent UPDATE with a stale replica row: MySQL reports 0 changed
+        # rows (matched 1), replica reports 1 changed row. Must not latch.
+        ok, r = direct_replica(
+            "UPDATE %s.rec_probe SET name='stale-replica' WHERE id=2" % rep_db)
+        check(ok, "direct replica stale row update (%s)" % (r,))
+        ok, r = mysql_query(
+            p.port, "app", "proxypass1",
+            "UPDATE rec_probe SET name='two' WHERE id=2")
+        check(ok, "idempotent UPDATE succeeds (%s)" % (r,))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status_after_idempotent = json.loads(body)
+        check(st == 200 and status_after_idempotent.get("failed") is False,
+              "affected_rows (mysql=0, replica=1) does not latch replica")
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "UPDATE rec_probe SET name='after-idempotent' "
+                            "WHERE id=2")
+        check(ok, "follow-up write after tolerated UPDATE succeeds (%s)" % (r,))
+        ok, r = direct_replica(
+            "SELECT name FROM %s.rec_probe WHERE id=2" % rep_db)
+        check(ok and r == [["after-idempotent"]],
+              "replica row synced after tolerated UPDATE (%s)" % (r,))
 
         # CSV export is session-protected and contains the header.
         st, _, body = p.http("GET", "/api/sql/export.csv", cookie=cookie)

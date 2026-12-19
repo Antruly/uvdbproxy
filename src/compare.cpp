@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
@@ -1069,11 +1070,70 @@ ComparisonResult compare_results(const QueryResult& primary,
   return out;
 }
 
+namespace {
+
+bool parse_update_info_counts(const std::string& info, uint64_t* matched,
+                              uint64_t* changed) {
+  if (matched == nullptr || changed == nullptr) return false;
+  *matched = 0;
+  *changed = 0;
+  auto find_count = [&](const char* key, uint64_t* out) -> bool {
+    const std::size_t key_len = std::strlen(key);
+    std::size_t p = 0;
+    while ((p = info.find(key, p)) != std::string::npos) {
+      p += key_len;
+      while (p < info.size() &&
+             (info[p] == ' ' || info[p] == '\t')) {
+        ++p;
+      }
+      if (p >= info.size() ||
+          !std::isdigit(static_cast<unsigned char>(info[p]))) {
+        continue;
+      }
+      char* end = nullptr;
+      const unsigned long long v =
+          std::strtoull(info.c_str() + p, &end, 10);
+      if (end == info.c_str() + p) continue;
+      *out = static_cast<uint64_t>(v);
+      return true;
+    }
+    return false;
+  };
+  const bool have_matched = find_count("Rows matched:", matched);
+  const bool have_changed = find_count("Changed:", changed);
+  return have_matched && have_changed;
+}
+
+}  // namespace
+
+bool update_affected_rows_equivalent(const QueryResult& primary,
+                                     const QueryResult& mirror,
+                                     const std::string& sql) {
+  if (sql.empty()) return false;
+  if (!primary.ok || !mirror.ok) return false;
+  if (primary.affected_rows != 0 || mirror.affected_rows == 0) return false;
+  const ClassifiedStatement cls = classify_sql(sql);
+  if (cls.first_keyword != "UPDATE") return false;
+  uint64_t matched = 0;
+  uint64_t changed = 0;
+  if (!parse_update_info_counts(primary.info, &matched, &changed)) {
+    return false;
+  }
+  // Only a row that actually matched on the primary but had unchanged values
+  // is a benign idempotent UPDATE. Rows matched: 0 means the primary did not
+  // touch the row, so a replica update would be a real divergence.
+  return matched > 0 && changed == 0;
+}
+
 std::string compare_write(const QueryResult& primary,
-                          const QueryResult& mirror) {
+                          const QueryResult& mirror,
+                          const std::string& sql) {
   if (!primary.ok && !mirror.ok) return std::string();  // both failed: same shape
   if (primary.ok != mirror.ok) return "status";
-  if (primary.affected_rows != mirror.affected_rows) return "affected_rows";
+  if (primary.affected_rows != mirror.affected_rows &&
+      !update_affected_rows_equivalent(primary, mirror, sql)) {
+    return "affected_rows";
+  }
   if (primary.columns.size() != mirror.columns.size()) return "column_count";
   if (primary.rows.size() != mirror.rows.size()) return "row_count";
   return std::string();

@@ -464,12 +464,21 @@ void ManualAnalysis::run_job(std::shared_ptr<Job> job, Config cfg) {
     else if (!cmp.reason.empty()) compare_note = "结果不一致：" + cmp.reason;
     else compare_note = "结果不一致";
   } else {
-    rows_equal = p_res.result.affected_rows == r_res.result.affected_rows;
-    compare_note = rows_equal
-                       ? "影响行数一致"
-                       : ("影响行数不同：主库 " +
-                          std::to_string(p_res.result.affected_rows) +
-                          " / 从库 " + std::to_string(r_res.result.affected_rows));
+    rows_equal = p_res.result.affected_rows == r_res.result.affected_rows ||
+                 update_affected_rows_equivalent(
+                     p_res.result, r_res.result, job->sql);
+    if (rows_equal &&
+        p_res.result.affected_rows != r_res.result.affected_rows) {
+      compare_note = "影响行数差异按幂等 UPDATE 语义视为一致（主库 0 行变更，从库 " +
+                     std::to_string(r_res.result.affected_rows) + " 行变更）";
+    } else {
+      compare_note = rows_equal
+                         ? "影响行数一致"
+                         : ("影响行数不同：主库 " +
+                            std::to_string(p_res.result.affected_rows) +
+                            " / 从库 " +
+                            std::to_string(r_res.result.affected_rows));
+    }
   }
 
   auto fmt_sample_list = [&]() {

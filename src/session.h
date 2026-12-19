@@ -9,7 +9,7 @@ namespace mdp {
 
 // In-memory admin sessions. The cookie carries an opaque 256-bit token; the
 // store keeps only SHA-256 of it, so a memory disclosure does not hand out
-// live cookies. Sessions die with the process (0.2.38 has no persistence) and
+// live cookies. Sessions die with the process (0.2.39 has no persistence) and
 // after 12 hours.
 class SessionStore {
  public:

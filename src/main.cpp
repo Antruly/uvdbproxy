@@ -104,7 +104,7 @@ bool parse_port(const std::string& text, int lo, int hi, int* out,
   return true;
 }
 
-// Parses the 0.2.38 argument set. --config is located separately (it feeds
+// Parses the 0.2.39 argument set. --config is located separately (it feeds
 // load_config), but is accepted here so the parser does not reject it.
 bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
                 std::string* err) {
@@ -128,7 +128,7 @@ bool parse_args(int argc, char** argv, mdp::ConfigOverrides* cli,
     std::string value;
     if (arg == "--help" || arg == "-h") {
       std::cout
-          << "uvdbproxy 0.2.38\n"
+          << "uvdbproxy 0.2.39\n"
              "Usage: uvdbproxy [options]\n"
              "  --data-dir PATH      default $XDG_DATA_HOME/uvdbproxy or "
              "~/.local/share/uvdbproxy\n"
@@ -350,7 +350,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::cout << "uvdbproxy 0.2.38\n"
+  std::cout << "uvdbproxy 0.2.39\n"
             << "uv threadpool: " << uv_tp_size << " (cpu cores)\n"
             << mdp::describe_config(cfg);
   if (mdp::has_remote_listen(cfg)) {
@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
   }
   if (mdp::engine_is_experimental(cfg.mirror.engine)) {
     std::cout << "WARNING: replica_engine=" << cfg.mirror.engine
-              << " is experimental in 0.2.38; only mysql is validated.\n";
+              << " is experimental in 0.2.39; only mysql is validated.\n";
   }
   if (!auth_ready) {
     std::cout << "FIRST RUN: admin/proxy accounts are not initialized yet. "

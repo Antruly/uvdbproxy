@@ -120,6 +120,11 @@ struct QueryResult {
   uint64_t affected_rows = 0;
   uint64_t last_insert_id = 0;
   uint16_t status_flags = kServerStatusAutocommit;
+  // Server-provided human info for OK packets, e.g. "Rows matched: 1  Changed:
+  // 0  Warnings: 0" for UPDATE. Used to distinguish "matched no row" from
+  // "matched rows but values unchanged" when engines report affected rows
+  // differently (MySQL changed rows vs Wodenbase matched rows).
+  std::string info;
 
   std::vector<ColumnDef> columns;
   std::vector<Row> rows;

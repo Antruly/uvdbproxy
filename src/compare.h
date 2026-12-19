@@ -134,10 +134,22 @@ ComparisonResult compare_results(const QueryResult& primary,
                                  std::size_t max_diff_items = 25,
                                  std::size_t max_cell_bytes = 512);
 
+// True for the one benign cross-engine affected-rows difference: an UPDATE
+// that matched at least one row on the primary with no changed values
+// (MySQL reports 0 changed rows) while the replica reports >0 changed/matched
+// rows. The replica row is updated to the same target values, so this must
+// not latch the replica branch. A primary UPDATE that matched no row at all
+// (Rows matched: 0) is NOT tolerated.
+bool update_affected_rows_equivalent(const QueryResult& primary,
+                                     const QueryResult& mirror,
+                                     const std::string& sql);
+
 // Compares only the affected-row count of two successful write results.
-// Returns "" when they agree, else a short reason.
+// Returns "" when they agree (including the benign idempotent-UPDATE case),
+// else a short reason.
 std::string compare_write(const QueryResult& primary,
-                          const QueryResult& mirror);
+                          const QueryResult& mirror,
+                          const std::string& sql = std::string());
 
 // Human name for a MySQL field type byte ("INT", "VARCHAR", "NEWDECIMAL").
 std::string type_name(uint8_t type);

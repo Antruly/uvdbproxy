@@ -315,6 +315,7 @@ QueryResult UpstreamConnection::run_on(MYSQL* m, const std::string& sql,
     out.ok = true;
     out.affected_rows = static_cast<uint64_t>(mysql_affected_rows(m));
     out.last_insert_id = static_cast<uint64_t>(mysql_insert_id(m));
+    if (const char* info = mysql_info(m)) out.info = info;
     return out;
   }
 
@@ -331,6 +332,7 @@ QueryResult UpstreamConnection::run_on(MYSQL* m, const std::string& sql,
     out.ok = true;
     out.affected_rows = static_cast<uint64_t>(mysql_affected_rows(m));
     out.last_insert_id = static_cast<uint64_t>(mysql_insert_id(m));
+    if (const char* info = mysql_info(m)) out.info = info;
     return out;
   }
 
