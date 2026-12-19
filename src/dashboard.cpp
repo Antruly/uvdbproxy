@@ -4,10 +4,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -515,6 +517,13 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     std::string user;
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_analysis_compare_export(req, resp);
+  });
+  server_->get("/api/analysis/export.json", [this](uvcpp::uvcpp_http_request& req,
+                                                    uvcpp::uvcpp_http_response& resp,
+                                                    uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_analysis_export(req, resp);
   });
   server_->get("/api/analysis/timeseries", [this](uvcpp::uvcpp_http_request& req,
                                                   uvcpp::uvcpp_http_response& resp,
@@ -3369,6 +3378,353 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
                        "attachment; filename=\"uvdbproxy-sql-compare.csv\"");
   resp = make_response(uvcpp::http_status::OK, body,
                        "text/csv; charset=utf-8", headers);
+  resp.set_header("cache-control", "no-store");
+  resp.set_header("x-content-type-options", "nosniff");
+}
+
+void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
+                                      uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store == nullptr || !store->is_open()) {
+    send_json(resp, 503,
+              "{\"ok\":false,\"error\":\"SQL 记录存储不可用，无法导出分析包\"}",
+              "");
+    return;
+  }
+  const std::string range = normalize_time_range(
+      url_decode(query_value(req.url, "range", "today")), "today");
+  int record_limit = static_cast<int>(query_u64(req.url, "limit", 1000));
+  if (record_limit <= 0) record_limit = 1000;
+  if (record_limit > 10000) record_limit = 10000;
+  int top_limit = static_cast<int>(query_u64(req.url, "top", 200));
+  if (top_limit <= 0) top_limit = 200;
+  if (top_limit > 1000) top_limit = 1000;
+
+  SqlAnalysisExportRows rows;
+  std::string err;
+  if (!store->export_analysis_rows(range, record_limit, top_limit, &rows,
+                                   &err)) {
+    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+              "");
+    return;
+  }
+  SqlAnalysis a;
+  if (!store->analyze(range, &a, &err)) {
+    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+              "");
+    return;
+  }
+
+  const Config& cfg = ctx_->cfg();
+  auto qi = [](const std::string& id) {
+    std::string out = "`";
+    for (char c : id) {
+      if (c == '`') out += "``";
+      else out.push_back(c);
+    }
+    out += "`";
+    return out;
+  };
+  std::string primary_db = !cfg.primary.db.empty() ? cfg.primary.db : cfg.target_db;
+  std::string replica_db = !cfg.mirror.db.empty() ? cfg.mirror.db : cfg.target_db;
+
+  UpstreamConnection pconn, rconn;
+  std::string pconn_err, rconn_err;
+  const bool pconn_ok = pconn.connect(cfg.primary, cfg, &pconn_err, false);
+  const bool rconn_ok = rconn.connect(cfg.mirror, cfg, &rconn_err, false);
+  auto version_of = [](UpstreamConnection& conn, bool connected) {
+    if (!connected) return std::string();
+    QueryResult q = conn.run_query("SELECT VERSION()", "", nullptr);
+    if (q.ok && !q.rows.empty() && !q.rows[0].cells.empty() &&
+        !q.rows[0].cells[0].is_null) {
+      return q.rows[0].cells[0].value;
+    }
+    return conn.server_version();
+  };
+  const std::string pver = version_of(pconn, pconn_ok);
+  const std::string rver = version_of(rconn, rconn_ok);
+
+  // Capture SHOW CREATE TABLE for the tables referenced by the slow/problem
+  // SQL so index/column/type differences between MySQL and Wodenbase are
+  // visible in the same file.
+  std::vector<std::pair<std::string, std::string>> schemas;
+  std::set<std::string> seen_tables;
+  auto add_tables_from = [&](const std::vector<SqlRecordRow>& list) {
+    for (const SqlRecordRow& row : list) {
+      if (schemas.size() >= 30) return;
+      for (std::string name : SqlStore::table_names(row.record.sql)) {
+        std::string db = !row.record.db.empty()
+                             ? row.record.db
+                             : (!cfg.target_db.empty() ? cfg.target_db : primary_db);
+        std::string table = name;
+        const std::size_t dot = name.rfind('.');
+        if (dot != std::string::npos) {
+          db = name.substr(0, dot);
+          table = name.substr(dot + 1);
+        }
+        if (table.empty()) continue;
+        const std::string key = db + "\x1f" + table;
+        if (!seen_tables.insert(key).second) continue;
+        schemas.emplace_back(db, table);
+        if (schemas.size() >= 30) return;
+      }
+    }
+  };
+  add_tables_from(rows.replica_slower_than_primary);
+  add_tables_from(rows.replica_slowest);
+  add_tables_from(rows.problem_status);
+  add_tables_from(a.top_slow);
+  add_tables_from(a.replica_top_slow);
+  add_tables_from(rows.recent_records);
+
+  std::time_t now_time = std::time(nullptr);
+  std::tm gm{};
+  std::tm local{};
+  if (const std::tm* p = std::gmtime(&now_time)) gm = *p;
+  if (const std::tm* p = std::localtime(&now_time)) local = *p;
+  char iso_buf[32], file_buf[32];
+  std::strftime(iso_buf, sizeof(iso_buf), "%Y-%m-%dT%H:%M:%SZ", &gm);
+  std::strftime(file_buf, sizeof(file_buf), "%Y%m%d-%H%M%S", &local);
+
+  auto append_counts = [](std::ostringstream& os, const uint64_t* counts) {
+    os << "{\"success\":" << counts[0]
+       << ",\"inconsistent\":" << counts[1]
+       << ",\"row_order\":" << counts[2]
+       << ",\"error\":" << counts[3]
+       << ",\"skipped\":" << counts[4]
+       << ",\"tolerated\":" << counts[5] << "}";
+  };
+  auto append_kinds = [](std::ostringstream& os, const uint64_t* counts) {
+    os << "{\"SELECT\":" << counts[0]
+       << ",\"UPDATE\":" << counts[1]
+       << ",\"INSERT\":" << counts[2]
+       << ",\"DELETE\":" << counts[3]
+       << ",\"DDL\":" << counts[4]
+       << ",\"OTHER\":" << counts[5] << "}";
+  };
+  auto append_durations = [](std::ostringstream& os, const uint64_t* counts) {
+    os << "{\"lt100ms\":" << counts[0]
+       << ",\"ms100_1s\":" << counts[1]
+       << ",\"s1_5\":" << counts[2]
+       << ",\"s5_10\":" << counts[3]
+       << ",\"gte10s\":" << counts[4] << "}";
+  };
+  auto export_record = [&](const SqlRecordRow& row) -> std::string {
+    std::string base = record_to_json(row);
+    if (!base.empty() && base.back() == '}') base.pop_back();
+    const SqlRecord& r = row.record;
+    std::ostringstream extra;
+    extra.setf(std::ios::fixed);
+    extra << std::setprecision(2);
+    if (r.mysql_ms > 0 && r.replica_ms > 0) {
+      const uint64_t faster = std::min(r.mysql_ms, r.replica_ms);
+      const uint64_t slower = std::max(r.mysql_ms, r.replica_ms);
+      const uint64_t diff = slower - faster;
+      const double pct = faster > 0
+                             ? static_cast<double>(diff) * 100.0 /
+                                   static_cast<double>(faster)
+                             : 0.0;
+      const char* side = r.mysql_ms < r.replica_ms
+                             ? "primary"
+                             : (r.replica_ms < r.mysql_ms ? "replica" : "equal");
+      extra << ",\"comparison\":{\"diff_ms\":" << diff
+            << ",\"faster_ms\":" << faster << ",\"slower_ms\":" << slower
+            << ",\"pct_faster\":" << pct << ",\"faster_side\":"
+            << json_quote(side) << ",\"replica_slower\":"
+            << (r.replica_ms > r.mysql_ms ? "true" : "false") << "}";
+    } else {
+      extra << ",\"comparison\":null";
+    }
+    return base + extra.str() + "}";
+  };
+  auto emit_records = [&](std::ostringstream& os,
+                          const std::vector<SqlRecordRow>& list) {
+    os << "[";
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (i) os << ",";
+      os << export_record(list[i]);
+    }
+    os << "]";
+  };
+  auto emit_analysis_side = [&](std::ostringstream& os, bool replica) {
+    const uint64_t total = replica ? a.replica_total : a.total;
+    const uint64_t* status = replica ? a.replica_status_counts : a.status_counts;
+    const uint64_t* kind = replica ? a.replica_kind_counts : a.kind_counts;
+    const uint64_t single = replica ? a.replica_single_table : a.single_table;
+    const uint64_t multi = replica ? a.replica_multi_table : a.multi_table;
+    const uint64_t* buckets = replica ? a.replica_duration_buckets
+                                      : a.duration_buckets;
+    const uint64_t p50 = replica ? a.replica_p50_ms : a.p50_ms;
+    const uint64_t p95 = replica ? a.replica_p95_ms : a.p95_ms;
+    const uint64_t max_ms = replica ? a.replica_max_ms : a.max_ms;
+    const auto& top = replica ? a.replica_top_slow : a.top_slow;
+    os << "{\"total\":" << total << ",\"status_counts\":";
+    append_counts(os, status);
+    os << ",\"kind_counts\":";
+    append_kinds(os, kind);
+    os << ",\"single_table\":" << single << ",\"multi_table\":" << multi
+       << ",\"duration_buckets\":";
+    append_durations(os, buckets);
+    os << ",\"p50_ms\":" << p50 << ",\"p95_ms\":" << p95
+       << ",\"max_ms\":" << max_ms
+       << ",\"dropped_queue\":" << (replica ? 0 : a.dropped)
+       << ",\"top_slow\":";
+    emit_records(os, top);
+    os << "}";
+  };
+
+  std::ostringstream os;
+  os << "{\"format\":\"uvdbproxy-analysis-export\",\"format_version\":1"
+     << ",\"proxy_version\":\"0.2.39\""
+     << ",\"generated_at\":" << json_quote(iso_buf)
+     << ",\"range\":" << json_quote(range)
+     << ",\"notes\":["
+     << json_quote("本文件由 uvdbproxy 数据分析模块导出，用于排查 Wodenbase 慢 SQL、主从执行差异与问题 SQL。") << ","
+     << json_quote("analysis 为区间内主库/从库基本分析汇总及 Top 慢 SQL；wodenbase_slow 提供按从库耗时、主从耗时差排序及问题状态的候选 SQL；schemas 为涉及表的 SHOW CREATE TABLE（含列与索引）。") << ","
+     << json_quote("每条记录包含完整 sql、mysql_ms、replica_ms、status、error；主从两侧均有耗时的记录额外带 comparison（diff_ms、pct_faster、faster_side、replica_slower）。") << ","
+     << json_quote("各列表受 meta.limits 限制，meta.totals 给出区间真实命中数；密码类字段不会导出。")
+     << "],\"meta\":{"
+     << "\"range\":" << json_quote(range)
+     << ",\"total_records\":" << rows.total_records
+     << ",\"limits\":{\"records\":" << record_limit
+     << ",\"top\":" << top_limit << ",\"schemas\":30}"
+     << ",\"totals\":{\"records\":" << rows.total_records
+     << ",\"replica_timed\":" << rows.total_replica_slowest
+     << ",\"replica_slower_than_primary\":"
+     << rows.total_replica_slower_than_primary
+     << ",\"problem_status\":" << rows.total_problem_status << "}"
+     << ",\"truncated\":{\"recent_records\":"
+     << (rows.total_records > record_limit ? "true" : "false")
+     << ",\"replica_slowest\":"
+     << (rows.total_replica_slowest > top_limit ? "true" : "false")
+     << ",\"replica_slower_than_primary\":"
+     << (rows.total_replica_slower_than_primary > top_limit ? "true"
+                                                             : "false")
+     << ",\"problem_status\":"
+     << (rows.total_problem_status > top_limit ? "true" : "false") << "}"
+     << ",\"proxy\":{\"version\":\"0.2.39\",\"mode\":" << json_quote(cfg.mode)
+     << ",\"target_db\":" << json_quote(cfg.target_db)
+     << ",\"sql_mode\":" << json_quote(cfg.sql_mode)
+     << ",\"read_join_ms\":" << cfg.read_join_ms
+     << ",\"write_timeout_ms\":" << cfg.write_timeout_ms
+     << ",\"stop_on_read_mismatch\":"
+     << (cfg.stop_on_read_mismatch ? "true" : "false") << "}"
+     << ",\"primary\":{\"engine\":" << json_quote(cfg.primary.engine)
+     << ",\"host\":" << json_quote(cfg.primary.host)
+     << ",\"port\":" << cfg.primary.port
+     << ",\"db\":" << json_quote(cfg.primary.db)
+     << ",\"alias\":" << json_quote(cfg.primary.alias)
+     << ",\"tls_mode\":" << json_quote(cfg.primary.tls_mode)
+     << ",\"sql_mode\":" << json_quote(cfg.primary.session_sql_mode)
+     << ",\"connected\":" << (pconn_ok ? "true" : "false")
+     << ",\"server_version\":" << json_quote(pconn.server_version())
+     << ",\"version\":" << json_quote(pver)
+     << ",\"connect_error\":" << json_quote(pconn_err) << "}"
+     << ",\"replica\":{\"engine\":" << json_quote(cfg.mirror.engine)
+     << ",\"host\":" << json_quote(cfg.mirror.host)
+     << ",\"port\":" << cfg.mirror.port
+     << ",\"db\":" << json_quote(cfg.mirror.db)
+     << ",\"alias\":" << json_quote(cfg.mirror.alias)
+     << ",\"tls_mode\":" << json_quote(cfg.mirror.tls_mode)
+     << ",\"sql_mode\":" << json_quote(cfg.mirror.session_sql_mode)
+     << ",\"connected\":" << (rconn_ok ? "true" : "false")
+     << ",\"server_version\":" << json_quote(rconn.server_version())
+     << ",\"version\":" << json_quote(rver)
+     << ",\"connect_error\":" << json_quote(rconn_err) << "}"
+     << "},\"summary\":{\"total_records\":" << rows.total_records
+     << ",\"primary\":{\"total\":" << a.total
+     << ",\"p50_ms\":" << a.p50_ms << ",\"p95_ms\":" << a.p95_ms
+     << ",\"max_ms\":" << a.max_ms << ",\"status_counts\":";
+  append_counts(os, a.status_counts);
+  os << ",\"kind_counts\":";
+  append_kinds(os, a.kind_counts);
+  os << ",\"duration_buckets\":";
+  append_durations(os, a.duration_buckets);
+  os << "},\"replica\":{\"total\":" << a.replica_total
+     << ",\"p50_ms\":" << a.replica_p50_ms
+     << ",\"p95_ms\":" << a.replica_p95_ms
+     << ",\"max_ms\":" << a.replica_max_ms << ",\"status_counts\":";
+  append_counts(os, a.replica_status_counts);
+  os << ",\"kind_counts\":";
+  append_kinds(os, a.replica_kind_counts);
+  os << ",\"duration_buckets\":";
+  append_durations(os, a.replica_duration_buckets);
+  os << "},\"replica_timed_total\":" << rows.total_replica_slowest
+     << ",\"replica_slower_than_primary_total\":"
+     << rows.total_replica_slower_than_primary
+     << ",\"problem_status_total\":" << rows.total_problem_status << "}"
+     << ",\"analysis\":{\"primary\":";
+  emit_analysis_side(os, false);
+  os << ",\"replica\":";
+  emit_analysis_side(os, true);
+  os << "},\"wodenbase_slow\":{"
+     << "\"replica_slowest_total\":" << rows.total_replica_slowest
+     << ",\"replica_slowest\":";
+  emit_records(os, rows.replica_slowest);
+  os << ",\"replica_slower_than_primary_total\":"
+     << rows.total_replica_slower_than_primary
+     << ",\"replica_slower_than_primary\":";
+  emit_records(os, rows.replica_slower_than_primary);
+  os << ",\"problem_status_total\":" << rows.total_problem_status
+     << ",\"problem_status\":";
+  emit_records(os, rows.problem_status);
+  os << ",\"recent_records_total\":" << rows.total_records
+     << ",\"recent_records\":";
+  emit_records(os, rows.recent_records);
+  os << "},\"schemas\":{\"captured\":true,\"table_limit\":30,\"tables\":[";
+  bool first_schema = true;
+  for (const auto& db_table : schemas) {
+    const std::string& db = db_table.first;
+    const std::string& table = db_table.second;
+    auto fetch_create = [&](UpstreamConnection& conn, bool connected,
+                            const std::string& conn_err, bool* ok,
+                            std::string* create_sql, std::string* qerr) {
+      *ok = false;
+      create_sql->clear();
+      qerr->clear();
+      if (!connected) {
+        *qerr = conn_err.empty() ? "not connected" : conn_err;
+        return;
+      }
+      std::string sql = "SHOW CREATE TABLE ";
+      if (!db.empty()) sql += qi(db) + ".";
+      sql += qi(table);
+      QueryResult q = conn.run_query(sql, "", nullptr);
+      if (!q.ok) {
+        *qerr = q.error_message;
+        return;
+      }
+      if (q.rows.empty() || q.rows[0].cells.size() < 2) {
+        *qerr = "empty SHOW CREATE TABLE result";
+        return;
+      }
+      *ok = true;
+      *create_sql = q.rows[0].cells[1].value;
+    };
+    bool p_ok = false, r_ok = false;
+    std::string p_sql, r_sql, p_err, r_err;
+    fetch_create(pconn, pconn_ok, pconn_err, &p_ok, &p_sql, &p_err);
+    fetch_create(rconn, rconn_ok, rconn_err, &r_ok, &r_sql, &r_err);
+    if (!first_schema) os << ",";
+    first_schema = false;
+    os << "{\"db\":" << json_quote(db) << ",\"table\":" << json_quote(table)
+       << ",\"primary\":{\"ok\":" << (p_ok ? "true" : "false")
+       << ",\"create_table\":" << json_quote(p_sql)
+       << ",\"error\":" << json_quote(p_err) << "}"
+       << ",\"replica\":{\"ok\":" << (r_ok ? "true" : "false")
+       << ",\"create_table\":" << json_quote(r_sql)
+       << ",\"error\":" << json_quote(r_err) << "}}";
+  }
+  os << "]}}";
+
+  const std::string json = os.str();
+  const std::string filename = "uvdbproxy-analysis-" + range + "-" +
+                               std::string(file_buf) + ".json";
+  std::vector<std::pair<std::string, std::string>> headers;
+  headers.emplace_back("content-disposition",
+                       "attachment; filename=\"" + filename + "\"");
+  resp = make_response(uvcpp::http_status::OK, json,
+                       "application/json; charset=utf-8", headers);
   resp.set_header("cache-control", "no-store");
   resp.set_header("x-content-type-options", "nosniff");
 }

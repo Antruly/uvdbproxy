@@ -965,6 +965,7 @@
               <option value="365d">最近一年</option>
               <option value="all">全部</option>
             </select>
+            <button class="btn" id="analysisExport" title="导出当前时间范围的数据分析 JSON 分析包：含主/从分析汇总、完整 SQL、主从耗时比对、Wodenbase 慢 SQL 候选、问题状态记录与涉及表结构">导出分析包</button>
             <button class="btn primary" id="analysisRefresh">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>刷新
             </button>
@@ -2539,6 +2540,42 @@
   const AN_KIND_ORDER = ['SELECT', 'UPDATE', 'INSERT', 'DELETE', 'DDL', 'OTHER'];
   const AN_KIND_COLORS = { SELECT: '#2563eb', UPDATE: '#f59e0b', INSERT: '#10b981', DELETE: '#ef4444', DDL: '#8b5cf6', OTHER: '#64748b' };
 
+  async function exportAnalysisBundle() {
+    const btn = $('analysisExport');
+    if (!btn) return;
+    const oldLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    try {
+      const range = ($('aRange') && $('aRange').value) || 'today';
+      const r = await fetch('/api/analysis/export.json?range=' + encodeURIComponent(range), { cache: 'no-store' });
+      if (r.status === 401) { location.href = '/login'; return; }
+      if (!r.ok) {
+        let msg = 'HTTP ' + r.status;
+        try { const d = await r.json(); if (d && d.error) msg = d.error; } catch (e) {}
+        throw new Error(msg);
+      }
+      const blob = await r.blob();
+      let name = 'uvdbproxy-analysis-' + range + '.json';
+      const cd = r.headers.get('content-disposition') || '';
+      const m = cd.match(/filename="?([^";]+)"?/i);
+      if (m && m[1]) name = m[1];
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      toast('分析包已导出');
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast('导出分析包失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldLabel;
+    }
+  }
   function compareFilterQuery() {
     const p = new URLSearchParams();
     p.set('range', ($('aRange') && $('aRange').value) || 'today');
@@ -4530,6 +4567,7 @@
   $('analysisRefresh').addEventListener('click', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
   $('aRange').addEventListener('change', () => { loadCompare(); loadChart(); loadManualHistory(); });
   if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis) renderAnalytics(currentAnalysis); });
+  if ($('analysisExport')) $('analysisExport').addEventListener('click', exportAnalysisBundle);
   if ($('cmpApply')) $('cmpApply').addEventListener('click', loadCompare);
   if ($('cmpRefresh')) $('cmpRefresh').addEventListener('click', loadCompare);
   if ($('cmpReset')) $('cmpReset').addEventListener('click', () => {

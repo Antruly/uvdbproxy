@@ -147,6 +147,18 @@ struct SqlTimeseriesAggRow {
   uint64_t max_ms = 0;
 };
 
+// Rows selected for the analytics export bundle (full SQL retained).
+struct SqlAnalysisExportRows {
+  std::vector<SqlRecordRow> recent_records;
+  std::vector<SqlRecordRow> replica_slowest;
+  std::vector<SqlRecordRow> replica_slower_than_primary;
+  std::vector<SqlRecordRow> problem_status;
+  int64_t total_records = 0;
+  int64_t total_replica_slowest = 0;
+  int64_t total_replica_slower_than_primary = 0;
+  int64_t total_problem_status = 0;
+};
+
 struct ManualSqlRun {
   int64_t id = 0;
   std::string ts;
@@ -205,6 +217,13 @@ class SqlStore {
   bool timeseries_samples(const SqlTimeseriesFilter& filter, int64_t bucket,
                           int limit, std::vector<SqlRecordRow>* out,
                           std::string* err);
+  // Selects the SQL records needed for the analysis export bundle: recent
+  // records (capped), Wodenbase slowest, replica-slower-than-primary and
+  // problem statuses (error/inconsistent/row_order/tolerated), plus totals
+  // so the caller can report truncation.
+  bool export_analysis_rows(const std::string& range, int record_limit,
+                            int top_limit, SqlAnalysisExportRows* out,
+                            std::string* err);
   // Separate manual execution/replay history table.
   bool insert_manual_run(ManualSqlRun* run, std::string* err);
   bool list_manual_runs(const std::string& range, int limit, int offset,

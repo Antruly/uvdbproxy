@@ -7,6 +7,10 @@
   - 当 SQL 为单条 UPDATE、主库匹配到行但值未变化（matched>0, changed=0 / affected_rows=0）、从库报告变更或匹配行数 >0 时，视为跨引擎 affected_rows 语义/从库旧值收敛差异，记录为独立状态 `tolerated`（数据列表显示「行数差异」，不锁库、不进入待执行队列），并在错误/日志字段保留 `mysql=0, wodenbase=N` 与两侧 `Rows matched/Changed` 原始信息；
   - 数据列表状态下拉/快捷筛选新增「行数差异（未锁库）」，折线图状态筛选与主/从视角分析的执行结果分布同步包含 `tolerated` 统计；`/api/sql?status=tolerated`、`/api/analysis` 均可查询该类型；
   - 主库 matched=0（主库未命中行）或其他 SQL/受影响行数不匹配仍按原逻辑锁定；手动执行分析的写入结果比对同步采用该判定规则；补充单元测试与集成回归测试。
+- 数据分析模块新增「导出分析包」（`GET /api/analysis/export.json?range=...&limit=...&top=...`，页面数据分析右上角「导出分析包」按钮）：
+  - 导出单个自包含 JSON 文件，包含主库/从库基本分析汇总与 Top 慢 SQL、按 `replica_ms` 排序的 Wodenbase 最慢 SQL、按主从耗时差排序的 Wodenbase 慢于主库 SQL、问题状态 SQL（error/inconsistent/row_order/tolerated，含完整错误说明）、最近 SQL 记录；
+  - 每条 SQL 记录保留完整 `sql`、`mysql_ms`、`replica_ms`、`status`、`error`，两侧均有耗时的记录附带 `comparison`（`diff_ms`、`pct_faster`、`faster_side`、`replica_slower`）；
+  - 自动采集慢 SQL/问题 SQL 涉及的表的 MySQL 与 Wodenbase `SHOW CREATE TABLE` 结构与索引信息，并附带两侧服务器版本、引擎、配置（不含密码）及导出截断/总数标记，便于直接发送分析 Wodenbase 慢 SQL 原因。
 
 ## 0.2.38 — 2026-12-18
 

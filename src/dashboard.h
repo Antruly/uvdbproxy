@@ -152,6 +152,8 @@ class Dashboard {
                               uvcpp::uvcpp_http_response& resp);
   void route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
                                      uvcpp::uvcpp_http_response& resp);
+  void route_analysis_export(uvcpp::uvcpp_http_request& req,
+                             uvcpp::uvcpp_http_response& resp);
   void route_analysis_timeseries(uvcpp::uvcpp_http_request& req,
                                  uvcpp::uvcpp_http_response& resp);
   void route_analysis_timeseries_samples(uvcpp::uvcpp_http_request& req,

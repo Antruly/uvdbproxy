@@ -2073,6 +2073,100 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
   return true;
 }
 
+bool SqlStore::export_analysis_rows(const std::string& range,
+                                    int record_limit, int top_limit,
+                                    SqlAnalysisExportRows* out,
+                                    std::string* err) {
+  if (out == nullptr) return false;
+  *out = SqlAnalysisExportRows();
+  if (record_limit <= 0) record_limit = 1000;
+  if (record_limit > 10000) record_limit = 10000;
+  if (top_limit <= 0) top_limit = 200;
+  if (top_limit > 2000) top_limit = 2000;
+  std::lock_guard<std::mutex> lock(read_mu_);
+  if (read_db_ == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  SqlQueryFilter qf;
+  qf.range = range;
+  WhereClause base = build_where(qf, true, "");
+  auto combined = [&](const std::string& extra) {
+    std::string w = base.sql;
+    if (!extra.empty()) {
+      if (!w.empty()) w += " AND ";
+      w += extra;
+    }
+    return w;
+  };
+  auto count_rows = [&](const std::string& extra, int64_t* count) -> bool {
+    const std::string where = combined(extra);
+    const std::string sql = "SELECT COUNT(*) FROM sql_records" +
+                            (where.empty() ? "" : " WHERE " + where);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) !=
+        SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+      return false;
+    }
+    for (std::size_t i = 0; i < base.args.size(); ++i) {
+      bind_text(st, static_cast<int>(i + 1), base.args[i]);
+    }
+    *count = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) *count = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return true;
+  };
+  auto load_rows = [&](const std::string& extra, const std::string& order,
+                       int lim, std::vector<SqlRecordRow>* rows) -> bool {
+    const std::string where = combined(extra);
+    const std::string sql = std::string("SELECT ") + kSelectColumns +
+                            " FROM sql_records" +
+                            (where.empty() ? "" : " WHERE " + where) +
+                            " ORDER BY " + order + " LIMIT " +
+                            std::to_string(lim);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) !=
+        SQLITE_OK) {
+      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+      return false;
+    }
+    for (std::size_t i = 0; i < base.args.size(); ++i) {
+      bind_text(st, static_cast<int>(i + 1), base.args[i]);
+    }
+    rows->clear();
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      SqlRecordRow row;
+      row.id = sqlite3_column_int64(st, 0);
+      row.record = read_record_from(st, 1);
+      rows->push_back(std::move(row));
+    }
+    sqlite3_finalize(st);
+    return true;
+  };
+  if (!count_rows("", &out->total_records) ||
+      !count_rows("replica_ms > 0", &out->total_replica_slowest) ||
+      !count_rows("mysql_ms > 0 AND replica_ms > mysql_ms",
+                  &out->total_replica_slower_than_primary) ||
+      !count_rows("status IN ('error','inconsistent','row_order','tolerated')",
+                  &out->total_problem_status)) {
+    return false;
+  }
+  if (!load_rows("", "id DESC", record_limit, &out->recent_records) ||
+      !load_rows("replica_ms > 0", "replica_ms DESC, id DESC", top_limit,
+                 &out->replica_slowest) ||
+      !load_rows("mysql_ms > 0 AND replica_ms > mysql_ms",
+                 "(replica_ms - mysql_ms) DESC, id DESC", top_limit,
+                 &out->replica_slower_than_primary) ||
+      !load_rows("status IN ('error','inconsistent','row_order','tolerated')",
+                 "CASE status WHEN 'error' THEN 0 WHEN 'inconsistent' THEN 1 "
+                 "WHEN 'row_order' THEN 2 ELSE 3 END, replica_ms DESC, id DESC",
+                 top_limit, &out->problem_status)) {
+    return false;
+  }
+  return true;
+}
+
 bool SqlStore::insert_manual_run(ManualSqlRun* run, std::string* err) {
   if (run == nullptr || path_.empty()) return false;
   sqlite3* db = nullptr;

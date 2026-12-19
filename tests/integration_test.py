@@ -1439,6 +1439,55 @@ def test_sql_records(binary, tmp, args):
         check(ok and r == [["after-idempotent"]],
               "replica row synced after tolerated UPDATE (%s)" % (r,))
 
+        # Analytics export bundle: structured JSON containing analysis for
+        # both sides, slow/diagnostic SQL candidates, timings and schemas.
+        st, hdrs, body = p.http(
+            "GET", "/api/analysis/export.json?range=today&limit=200&top=50",
+            cookie=cookie)
+        export = json.loads(body)
+        check(st == 200 and "attachment" in hdrs.get(
+                  "content-disposition", "") and
+              export.get("format") == "uvdbproxy-analysis-export",
+              "analysis export bundle downloads as JSON attachment")
+        check(export.get("summary", {}).get("primary", {}).get(
+                  "total") == export.get("summary", {}).get(
+                      "replica", {}).get("total") and
+              "status_counts" in export.get("analysis", {}).get(
+                  "replica", {}) and
+              isinstance(export.get("analysis", {}).get("replica", {}).get(
+                  "top_slow"), list),
+              "analysis export contains primary and replica analysis")
+        slow_export = export.get("wodenbase_slow", {})
+        slower = slow_export.get("replica_slower_than_primary", [])
+        sb = next((x for x in slower
+                   if x.get("sql") == "SELECT slow_big"), None)
+        check(sb is not None and
+              sb.get("comparison", {}).get("diff_ms") == 100 and
+              abs(sb.get("comparison", {}).get("pct_faster", 0) - 50.0)
+              < 0.01 and
+              sb.get("comparison", {}).get("faster_side") == "primary",
+              "analysis export includes full slow SQL with comparison detail")
+        probs = slow_export.get("problem_status", [])
+        check(any(x.get("sql") == "SELECT peak_row" and
+                  x.get("status") == "inconsistent" and
+                  x.get("error") == "cell diff" for x in probs),
+              "analysis export includes problem-status SQL with errors")
+        check(any(x.get("status") == "tolerated" for x in probs),
+              "analysis export includes tolerated UPDATE records")
+        tables_export = export.get("schemas", {}).get("tables", [])
+        check(any(t.get("table") == "rec_probe" and
+                  t.get("primary", {}).get("ok") and
+                  t.get("replica", {}).get("ok") and
+                  "CREATE TABLE" in t.get("primary", {}).get(
+                      "create_table", "").upper()
+                  for t in tables_export),
+              "analysis export includes table schemas for involved tables")
+        raw_export = body.decode("utf-8", "replace")
+        leaked = [pw for pw in (args.mysql_password,
+                                args.replica_password) if pw]
+        check(all(pw not in raw_export for pw in leaked),
+              "analysis export never contains upstream passwords")
+
         # CSV export is session-protected and contains the header.
         st, _, body = p.http("GET", "/api/sql/export.csv", cookie=cookie)
         check(st == 200 and b"id,ts,connection_id,kind,sql" in body,
