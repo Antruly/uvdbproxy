@@ -19,6 +19,7 @@
 #include "mysql_proto.h"
 #include "session.h"
 #include "sql_store.h"
+#include "upstream.h"
 
 using namespace mdp;
 
@@ -285,7 +286,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.39") != std::string::npos);
+                       "in 0.2.40") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -832,6 +833,18 @@ void test_write_affected_rows_policy() {
   CHECK(compare_write(same, same, upd).empty());
 }
 
+void test_connection_failure_classification() {
+  CHECK(is_connection_failure_code(2003));
+  CHECK(is_connection_failure_code(2006));
+  CHECK(is_connection_failure_code(2013));
+  CHECK(is_connection_failure_code(2055));
+  // SQL-level errors must never be treated as transient connection failures.
+  CHECK(!is_connection_failure_code(0));
+  CHECK(!is_connection_failure_code(1062));
+  CHECK(!is_connection_failure_code(1146));
+  CHECK(!is_connection_failure_code(2014));  // commands out of sync, not transport loss
+}
+
 void test_show_routing() {
   const StatementRoute create = route_statement(
       "SHOW CREATE TABLE `detection`.`j_staff`", "detection", "detection");
@@ -880,6 +893,7 @@ int main() {
   test_sql_store_helpers();
   test_session_sql_mode_helpers();
   test_show_routing();
+  test_connection_failure_classification();
   test_write_affected_rows_policy();
   test_sql_backlog_store();
   test_sql_pending_cutoff();

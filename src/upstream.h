@@ -27,6 +27,17 @@ bool list_databases(const std::string& host, int port,
                     std::vector<std::string>* out, std::string* err);
 
 
+// True when a MySQL client/server error code represents a lost or unavailable
+// connection rather than a SQL-level rejection. Used for retrying mirror
+// statements once before latching the replica branch.
+inline bool is_connection_failure_code(int code) {
+  // 2003: can't connect / server handshake failed
+  // 2006: server has gone away
+  // 2013: lost connection during query
+  // 2055: lost connection at reading/parsing packets
+  return code == 2003 || code == 2006 || code == 2013 || code == 2055;
+}
+
 // Cooperative cancellation for a blocking libmysqlclient call. The loop thread
 // calls request() when a statement no longer needs its result (mirror read past
 // the deadline, write timeout); the worker notices `requested()` between rows

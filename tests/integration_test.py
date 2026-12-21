@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.39.
+"""Integration tests for uvdbproxy 0.2.40.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 FAILS = []
@@ -151,6 +152,100 @@ class Proxy:
     def cookie_from(self, headers):
         raw = headers.get("set-cookie", "")
         return raw.split(";", 1)[0].strip()
+
+
+class FlakyForwarder:
+    """TCP forwarder that closes the next N connections before forwarding.
+
+    Used to simulate a replica connection failure (connect/handshake error)
+    that recovers on the next attempt, and a persistent failure that must
+    still latch the replica.
+    """
+
+    def __init__(self, target_port):
+        self.target_port = target_port
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.listen(64)
+        self.fail_remaining = 0
+        self.lock = threading.Lock()
+        self.failed = 0
+        self.forwarded = 0
+        self._stop = False
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def set_fail(self, n):
+        with self.lock:
+            self.fail_remaining = n
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                fail = self.fail_remaining > 0
+                if fail:
+                    self.fail_remaining -= 1
+                    self.failed += 1
+                else:
+                    self.forwarded += 1
+            if fail:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            threading.Thread(target=self._relay, args=(client,), daemon=True).start()
+
+    def _relay(self, client):
+        try:
+            upstream = socket.create_connection(
+                ("127.0.0.1", self.target_port), timeout=3)
+        except OSError:
+            client.close()
+            return
+
+        def pump(src, dst):
+            try:
+                while True:
+                    chunk = src.recv(65536)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        try:
+            client.close()
+        except OSError:
+            pass
+        try:
+            upstream.close()
+        except OSError:
+            pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -702,7 +797,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.39" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.40" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1969,6 +2064,118 @@ def test_replica_ops(binary, tmp, args):
                   "replica password not logged by replica-ops run")
 
 
+def test_replica_connection_retry(binary, tmp, args):
+    if not args.mysql_port or not args.replica_port:
+        print("SKIP replica connection retry tests (need --mysql-port and --replica-port)")
+        return
+    db = args.mysql_db
+    rep_db = args.replica_db or args.mysql_db
+
+    def direct_primary(sql):
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    def direct_replica(sql):
+        return mysql_query(args.replica_port, args.replica_user,
+                           args.replica_password, sql)
+
+    for runner, target in ((direct_primary, db), (direct_replica, rep_db)):
+        runner("DROP TABLE IF EXISTS `%s`.conn_retry_probe" % target)
+        ok, res = runner(
+            "CREATE TABLE `%s`.conn_retry_probe "
+            "(id INT PRIMARY KEY, v VARCHAR(32))" % target)
+        check(ok, "create conn_retry_probe in %s (%s)" % (target, res))
+
+    fwd = FlakyForwarder(args.replica_port)
+    env = {
+        "PROXY_PRIMARY_HOST": "127.0.0.1",
+        "PROXY_PRIMARY_PORT": str(args.mysql_port),
+        "PROXY_PRIMARY_USER": args.mysql_user,
+        "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+        "PROXY_PRIMARY_DB": db,
+        "PROXY_TARGET_DB": db,
+        "PROXY_MIRROR_HOST": "127.0.0.1",
+        "PROXY_MIRROR_PORT": str(fwd.port),
+        "PROXY_MIRROR_USER": args.replica_user,
+        "PROXY_MIRROR_PASSWORD": args.replica_password,
+        "PROXY_MIRROR_DB": rep_db,
+    }
+    p = Proxy(binary, os.path.join(tmp, "conn_retry"), env=env)
+    try:
+        check(p.start(), "connection-retry proxy starts")
+        p.setup()
+        p.stop()
+        p = Proxy(binary, os.path.join(tmp, "conn_retry"), env=env)
+        check(p.start(), "connection-retry proxy restarts with auth")
+        if not p.proc:
+            return
+        st, headers, _ = p.login()
+        cookie = p.cookie_from(headers)
+        check(st == 200, "login for connection-retry test")
+
+        def wait_record(needle, timeout=8.0):
+            deadline = time.time() + timeout
+            last = None
+            while time.time() < deadline:
+                st, _, body = p.http("GET", "/api/sql?limit=100", cookie=cookie)
+                if st == 200:
+                    last = json.loads(body)
+                    for rec in last.get("records", []):
+                        if needle in rec.get("sql", ""):
+                            return rec
+                time.sleep(0.1)
+            return None
+
+        # First connection attempt dies before the handshake; the one retry
+        # must succeed and the replica must not latch.
+        fwd.set_fail(1)
+        failed_before = fwd.failed
+        ok, res = mysql_query(p.port, "app", "proxypass1",
+                              "INSERT INTO conn_retry_probe VALUES (1, 'retry-ok')")
+        check(ok, "primary insert before transient replica connection failure (%s)" % (res,))
+        rec = wait_record("'retry-ok'")
+        check(rec is not None and rec.get("status") == "success",
+              "replica connection failure is retried once and succeeds (%s)" % (rec,))
+        check(fwd.failed - failed_before == 1,
+              "exactly one failed replica connection before retry succeeds (%d)"
+              % (fwd.failed - failed_before))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("failed") is False and status.get("replica_locked") is False,
+              "transient replica connection failure does not latch (%s)" % (status,))
+        ok, rows = direct_replica(
+            "SELECT id, v FROM `%s`.conn_retry_probe WHERE id=1" % rep_db)
+        check(ok and rows == [["1", "retry-ok"]],
+              "retried INSERT reached the replica (%s)" % (rows,))
+
+        # Two consecutive connection failures exceed the single retry and
+        # must latch the replica, leaving the write in the pending backlog.
+        fwd.set_fail(2)
+        failed_before = fwd.failed
+        ok, res = mysql_query(p.port, "app", "proxypass1",
+                              "INSERT INTO conn_retry_probe VALUES (2, 'retry-fail')")
+        check(ok, "primary insert before persistent replica connection failure (%s)" % (res,))
+        rec2 = wait_record("'retry-fail'")
+        check(rec2 is not None and rec2.get("status") == "skipped",
+              "second consecutive replica connection failure latches and skips (%s)" % (rec2,))
+        check(fwd.failed - failed_before == 2,
+              "persistent replica connection failure uses one retry then stops (%d)"
+              % (fwd.failed - failed_before))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("failed") is True and status.get("replica_locked") is True,
+              "persistent replica connection failure locks the replica (%s)" % (status,))
+        ok, rows = direct_replica(
+            "SELECT id FROM `%s`.conn_retry_probe WHERE id=2" % rep_db)
+        check(ok and rows == [],
+              "failed retry INSERT is not applied to the replica (%s)" % (rows,))
+    finally:
+        p.stop()
+        fwd.close()
+        for runner, target in ((direct_primary, db), (direct_replica, rep_db)):
+            runner("DROP TABLE IF EXISTS `%s`.conn_retry_probe" % target)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -1994,6 +2201,7 @@ def main():
         test_upstream(args.binary, tmp, args)
         test_sql_records(args.binary, tmp, args)
         test_replica_ops(args.binary, tmp, args)
+        test_replica_connection_retry(args.binary, tmp, args)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

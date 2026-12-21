@@ -196,6 +196,11 @@ class WorkItem {
   uint64_t elapsed_ms = 0;  // worker-measured upstream execution time
   bool pre_sql_ok = false;
   bool write_link = false;  // uses the dedicated write connection
+  // Safe to retry once on a lost/unavailable replica connection. Disabled for
+  // statements that belong to an open replica transaction or batch replay:
+  // a lost connection rolls back that session's uncommitted state, so the
+  // normal latch/backlog path must handle it instead of silently restarting.
+  bool retry_connection = false;
   QueryResult result;
   bool connect_failed = false;
   std::string connect_error;

@@ -149,6 +149,12 @@ void release_timer(TimerOwner* owner) {
   delete t;
 }
 
+bool mirror_connection_failure(const WorkItem& item) {
+  if (!item.mirror) return false;
+  if (item.connect_failed) return true;
+  return !item.result.ok && is_connection_failure_code(item.result.error_code);
+}
+
 void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
   uvcpp::uvcpp_work* w = new uvcpp::uvcpp_work();
   w->set_data(item);
@@ -173,106 +179,123 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           }
           return;
         }
-        if (!it->conn) it->conn.reset(new UpstreamConnection());
-        if (it->conn->connected() && it->multi_statements &&
-            !it->conn->multi_enabled()) {
-          // The pooled write connection was opened without multi-statements;
-          // reconnect once so a batch can use one round trip.
-          it->conn->disconnect();
-        }
-        bool freshly_connected = false;
-        if (!it->conn->connected()) {
-          if (!it->conn->connect(it->backend, it->config, &it->connect_error,
-                                 it->multi_statements)) {
-            it->connect_failed = true;
-            it->result.set_error(2003, "HY000", it->connect_error);
-            return;
+        auto run_attempt = [&]() {
+          if (!it->conn) it->conn.reset(new UpstreamConnection());
+          if (it->conn->connected() && it->multi_statements &&
+              !it->conn->multi_enabled()) {
+            // The pooled write connection was opened without multi-statements;
+            // reconnect once so a batch can use one round trip.
+            it->conn->disconnect();
           }
-          freshly_connected = true;
-        }
-        if (freshly_connected && !it->session_sql_mode_sql.empty()) {
-          it->result =
-              it->conn->run_query(it->session_sql_mode_sql, it->db, nullptr);
-          if (!it->result.ok) return;
-        }
-        if (!it->pre_sql.empty()) {
-          QueryResult pre = it->conn->run_query(it->pre_sql, it->db, nullptr);
-          if (!pre.ok) {
-            it->result = std::move(pre);
-            return;
-          }
-          it->pre_sql_ok = true;
-        }
-        if (it->prepare_only) {
-          it->result = it->conn->prepare_metadata(it->sql, it->db);
-          return;
-        }
-        if (it->outbox != nullptr && !it->outbox_sqls.empty() &&
-            !it->outbox_tx_id.empty()) {
-          std::string oerr;
-          if (!it->outbox->prepare(it->outbox_tx_id, it->outbox_db,
-                                   it->outbox_sqls, &oerr)) {
-            it->result.set_error(
-                1105, "HY000",
-                "outbox prepare failed: " + oerr);
-            return;
-          }
-        }
-        if (!it->batch_sql.empty()) {
-          it->result = it->conn->run_batch(
-              it->batch_sql, it->db,
-              it->cancel ? it->cancel.get() : nullptr);
-        } else {
-          it->result = it->conn->run_query(
-              it->sql, it->db,
-              it->cancel ? it->cancel.get() : nullptr);
-        }
-        if (it->outbox != nullptr && !it->outbox_tx_id.empty()) {
-          std::string oerr;
-          if (it->result.ok) {
-            if (!it->outbox->mark_committed(it->outbox_tx_id, &oerr)) {
-              std::fprintf(stderr,
-                           "[outbox] mark_committed %s failed: %s\n",
-                           it->outbox_tx_id.c_str(), oerr.c_str());
+          bool freshly_connected = false;
+          if (!it->conn->connected()) {
+            if (!it->conn->connect(it->backend, it->config, &it->connect_error,
+                                   it->multi_statements)) {
+              it->connect_failed = true;
+              it->result.set_error(2003, "HY000", it->connect_error);
+              return;
             }
-          } else if (!it->outbox_ddl) {
-            it->outbox->discard(it->outbox_tx_id, &oerr);
+            freshly_connected = true;
+          }
+          if (freshly_connected && !it->session_sql_mode_sql.empty()) {
+            it->result =
+                it->conn->run_query(it->session_sql_mode_sql, it->db, nullptr);
+            if (!it->result.ok) return;
+          }
+          if (!it->pre_sql.empty()) {
+            QueryResult pre = it->conn->run_query(it->pre_sql, it->db, nullptr);
+            if (!pre.ok) {
+              it->result = std::move(pre);
+              return;
+            }
+            it->pre_sql_ok = true;
+          }
+          if (it->prepare_only) {
+            it->result = it->conn->prepare_metadata(it->sql, it->db);
+            return;
+          }
+          if (it->outbox != nullptr && !it->outbox_sqls.empty() &&
+              !it->outbox_tx_id.empty()) {
+            std::string oerr;
+            if (!it->outbox->prepare(it->outbox_tx_id, it->outbox_db,
+                                     it->outbox_sqls, &oerr)) {
+              it->result.set_error(
+                  1105, "HY000",
+                  "outbox prepare failed: " + oerr);
+              return;
+            }
+          }
+          if (!it->batch_sql.empty()) {
+            it->result = it->conn->run_batch(
+                it->batch_sql, it->db,
+                it->cancel ? it->cancel.get() : nullptr);
           } else {
-            std::fprintf(stderr,
-                         "[outbox] DDL transaction %s failed on primary; "
-                         "leaving prepared record\n",
-                         it->outbox_tx_id.c_str());
+            it->result = it->conn->run_query(
+                it->sql, it->db,
+                it->cancel ? it->cancel.get() : nullptr);
           }
-        }
-        if (!it->batch_sql.empty()) {
-          // Replay result is checked as a batch, not affected-row-by-row.
-        } else if (it->rewrite_on_update && it->result.ok &&
-            it->result.affected_rows > 0) {
-          std::string rewritten;
-          std::string rewrite_err;
-          if (build_on_update_update_sql(*it->conn, it->config, it->sql,
-                                         it->db, &rewritten, &rewrite_err)) {
-            it->mirror_sql = rewritten;
-          } else if (!rewrite_err.empty()) {
-            std::fprintf(stderr,
-                         "[proxy] ON UPDATE rewrite skipped: %.200s\n",
-                         rewrite_err.c_str());
+          if (it->outbox != nullptr && !it->outbox_tx_id.empty()) {
+            std::string oerr;
+            if (it->result.ok) {
+              if (!it->outbox->mark_committed(it->outbox_tx_id, &oerr)) {
+                std::fprintf(stderr,
+                             "[outbox] mark_committed %s failed: %s\n",
+                             it->outbox_tx_id.c_str(), oerr.c_str());
+              }
+            } else if (!it->outbox_ddl) {
+              it->outbox->discard(it->outbox_tx_id, &oerr);
+            } else {
+              std::fprintf(stderr,
+                           "[outbox] DDL transaction %s failed on primary; "
+                           "leaving prepared record\n",
+                           it->outbox_tx_id.c_str());
+            }
           }
-        }
-        if (it->rewrite_insert && it->result.ok &&
-            it->result.last_insert_id > 0 && it->result.affected_rows > 0) {
-          std::string rewritten;
-          std::string rewrite_err;
-          if (build_auto_increment_insert_sql(*it->conn, it->config, it->sql,
-                                              it->db, it->result.last_insert_id,
-                                              it->result.affected_rows,
-                                              &rewritten, &rewrite_err)) {
-            it->mirror_sql = rewritten;
-          } else if (!rewrite_err.empty()) {
-            std::fprintf(stderr,
-                         "[proxy] AUTO_INCREMENT rewrite skipped: %.200s\n",
-                         rewrite_err.c_str());
+          if (!it->batch_sql.empty()) {
+            // Replay result is checked as a batch, not affected-row-by-row.
+          } else if (it->rewrite_on_update && it->result.ok &&
+              it->result.affected_rows > 0) {
+            std::string rewritten;
+            std::string rewrite_err;
+            if (build_on_update_update_sql(*it->conn, it->config, it->sql,
+                                           it->db, &rewritten, &rewrite_err)) {
+              it->mirror_sql = rewritten;
+            } else if (!rewrite_err.empty()) {
+              std::fprintf(stderr,
+                           "[proxy] ON UPDATE rewrite skipped: %.200s\n",
+                           rewrite_err.c_str());
+            }
           }
+          if (it->rewrite_insert && it->result.ok &&
+              it->result.last_insert_id > 0 && it->result.affected_rows > 0) {
+            std::string rewritten;
+            std::string rewrite_err;
+            if (build_auto_increment_insert_sql(*it->conn, it->config, it->sql,
+                                                it->db, it->result.last_insert_id,
+                                                it->result.affected_rows,
+                                                &rewritten, &rewrite_err)) {
+              it->mirror_sql = rewritten;
+            } else if (!rewrite_err.empty()) {
+              std::fprintf(stderr,
+                           "[proxy] AUTO_INCREMENT rewrite skipped: %.200s\n",
+                           rewrite_err.c_str());
+            }
+          }
+        };
+        run_attempt();
+        // A lost/unavailable replica connection is transient (replica restart,
+        // handshake timeout, server gone away): retry the same statement once
+        // on a fresh connection before the normal failure path can latch the
+        // replica. SQL-level errors (1062/1146/...) are never retried.
+        if (it->retry_connection && !(it->cancel && it->cancel->requested()) &&
+            mirror_connection_failure(*it)) {
+          it->conn.reset();
+          it->result = QueryResult();
+          it->connect_failed = false;
+          it->connect_error.clear();
+          it->pre_sql_ok = false;
+          it->mirror_sql.clear();
+          run_attempt();
         }
       },
       [](uvcpp::uvcpp_work* self, int status) {
@@ -956,7 +979,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.39 only speaks mysql_native_password. A client that asks for another
+  // 0.2.40 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1065,7 +1088,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.39; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.40; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1177,7 +1200,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.39");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.40");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1190,7 +1213,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.39");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.40");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1201,7 +1224,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.39 "
+                "this command is not supported by uvdbproxy 0.2.40 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -2265,6 +2288,13 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     item->op = WorkItem::Op::kQuery;
     item->mirror = true;
     item->write_link = true;
+    item->retry_connection =
+        job->pre_sql.empty() && !job->tx_read && !job->tx_control &&
+        !job->batch && !job->tx_close_after &&
+        job->tx_buffer_prior.empty() &&
+        !job->primary_only_reply &&
+        !job->primary_failed_reply && !mirror_tx_open_ &&
+        !in_transaction_ && !tx_buffer_mode_ && !autocommit_off_;
     if (mirror_.conn) item->conn = std::move(mirror_.conn);
     item->backend = mirror_.backend;
     item->config = ctx_->cfg();
@@ -2298,6 +2328,7 @@ void ClientSession::pump_mirror() {
   item->op = WorkItem::Op::kQuery;
   item->mirror = true;
   item->write_link = false;
+  item->retry_connection = !job->tx_read;
   if (mirror_read_.conn) {
     item->conn = std::move(mirror_read_.conn);
   } else {
