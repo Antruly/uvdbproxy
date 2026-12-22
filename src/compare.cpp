@@ -443,6 +443,17 @@ bool contains_keyword(const std::vector<SqlToken>& tokens,
   return false;
 }
 
+bool is_mysql_system_schema(const std::string& name) {
+  std::string lower;
+  lower.reserve(name.size());
+  for (char c : name) {
+    lower.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return lower == "information_schema" || lower == "performance_schema" ||
+         lower == "mysql" || lower == "sys";
+}
+
 }  // namespace
 
 // --- classification -------------------------------------------------------
@@ -576,6 +587,11 @@ StatementRoute route_statement(const std::string& sql,
     }
     if (!refs.empty()) {
       for (const std::string& ref : refs) {
+        if (is_mysql_system_schema(ref)) {
+          route.reason = "系统库 " + ref +
+                         " 是 MySQL 元数据/会话状态，不参与主从数据同步";
+          return route;
+        }
         if (lower(ref) != target) {
           route.reason = "SHOW references schema " + ref;
           return route;
@@ -592,6 +608,13 @@ StatementRoute route_statement(const std::string& sql,
   }
 
   const std::vector<std::string> refs = schema_references(tokens);
+  for (const std::string& ref : refs) {
+    if (is_mysql_system_schema(ref)) {
+      route.reason = "系统库 " + ref +
+                     " 是 MySQL 元数据/会话状态，不参与主从数据同步";
+      return route;
+    }
+  }
   bool has_non_target_ref = false;
   for (const std::string& ref : refs) {
     if (lower(ref) != target) has_non_target_ref = true;

@@ -11,6 +11,7 @@
 - SQL 记录新增 `served_by` 字段（`primary`/`replica`/空），旧 SQLite 库自动 `ALTER TABLE` 迁移；`/api/sql` 支持 `served_by=` 过滤，详情 JSON 与 CSV 导出包含该字段；数据列表与详情显示「主库返回 / 从库返回」标签并新增来源筛选，重置筛选会清空来源。
 - 新增 DML 详细写入追踪日志：`proxy-diff.jsonl` 为 INSERT/UPDATE/DELETE/REPLACE 记录 `kind=write_trace` 行，包含主库结果、从库每次执行尝试（含连接重试前失败与第二次结果）、`mirror_retried`、`outcome` 与 `client_reply`；客户端在命令或响应写出期间断开记录 `client_closed`。用于判断 1062 是主库重复、从库错误还是连接假失败后重试导致。
 - SQL 记录新增从库尝试次数与成功尝试序号（`replica_attempts`/`replica_success_attempt`/`replica_first_error`，JSON 含 `replica_retried`），读写重试后可区分“第1次成功”还是“第2次成功”及首次失败原因；列表/详情/CSV/导出均已展示。
+- 系统库查询（`INFORMATION_SCHEMA` / `PERFORMANCE_SCHEMA` / `mysql` / `sys`）继续仅主库执行，并在记录中明确说明原因（元数据/会话状态不参与主从数据同步），不再笼统显示其他 schema 引用。
 - 版本号升级至 0.2.41，补充单元测试与真实 MySQL 主从集成测试（读策略切换、连接失败回退、锁定/恢复、竞速先后与失败不抢答、来源过滤/导出/迁移）。
 - 数据分析新增「同类仅 3 条」筛选（`/api/analysis` 与 `/api/analysis/compare` 的 `per_sql_limit=3/1/5/10/0`，默认页面 3、接口 0 兼容）：`SqlStore::sql_fingerprint` 将字符串/数值字面量归一为 `?`、忽略空白/注释/大小写差异，按 SQL 模板对慢 SQL 排行和主从耗时比对每类最多返回指定条数；比对分页 `total`、缓存键、CSV 导出同步支持，页面顶部新增下拉框并在摘要/备注显示当前每类上限。
 - 数据列表与数据分析新增「按 SQL 归类」视图（默认开启，接口 `group_sql=1` 显式开启，关闭时保持原逐条行为）：同一 SQL 模板（仅查询条件字面量/空白/大小写不同）归并为一类，只显示一条代表记录和同类条数 `group_count`，避免重复 SQL 刷屏；慢 SQL 排行和主从耗时比对返回同类聚合（最小/最大/平均耗时或差值）并支持点击展开同类明细（`group_key` 精确筛选）；数据列表分页 `total` 按类计数，导出 CSV 仍输出逐条明细；归类模式与原有 `per_sql_limit` 兼容，关闭归类后按原上限逐条展示。

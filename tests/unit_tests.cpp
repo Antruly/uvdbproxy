@@ -883,6 +883,19 @@ void test_show_routing() {
   const StatementRoute tables =
       route_statement("SHOW TABLES", "detection", "detection");
   CHECK(tables.dual);
+  const StatementRoute info = route_statement(
+      "SELECT QUERY_ID, SUM(DURATION) AS SUM_DURATION FROM "
+      "INFORMATION_SCHEMA.PROFILING GROUP BY QUERY_ID",
+      "detection", "detection");
+  CHECK(!info.dual);
+  CHECK(info.reason.find("INFORMATION_SCHEMA") != std::string::npos);
+  const StatementRoute perf = route_statement(
+      "SELECT * FROM performance_schema.threads", "detection", "detection");
+  CHECK(!perf.dual);
+  CHECK(perf.reason.find("performance_schema") != std::string::npos);
+  const StatementRoute target = route_statement(
+      "SELECT * FROM detection.j_staff", "detection", "detection");
+  CHECK(target.dual);
 }
 
 void test_session_sql_mode_helpers() {
