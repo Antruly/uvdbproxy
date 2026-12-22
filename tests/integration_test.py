@@ -2156,6 +2156,12 @@ def test_replica_connection_retry(binary, tmp, args):
         rec = wait_record("'retry-ok'")
         check(rec is not None and rec.get("status") == "success",
               "replica connection failure is retried once and succeeds (%s)" % (rec,))
+        check(rec is not None and rec.get("replica_attempts") == 2 and
+              rec.get("replica_retried") is True and
+              rec.get("replica_success_attempt") == 2 and
+              "2003" in rec.get("replica_first_error", ""),
+              "retry success record identifies attempt #2 and first error (%s)"
+              % (rec,))
         check(fwd.failed - failed_before == 1,
               "exactly one failed replica connection before retry succeeds (%d)"
               % (fwd.failed - failed_before))
@@ -2180,6 +2186,26 @@ def test_replica_connection_retry(binary, tmp, args):
             "write trace records the failed connection attempt and successful retry (%s)"
             % (retry_traces,))
 
+        # A read also retries a transient replica connection failure once; its
+        # SQL record must likewise say the second attempt succeeded.
+        fwd.set_fail(1)
+        failed_before = fwd.failed
+        ok_read, res_read = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT id, v FROM conn_retry_probe WHERE id=1 /* retry-read */")
+        check(ok_read, "read succeeds after transient replica failure (%s)" % (res_read,))
+        rec_read = wait_record("/* retry-read */")
+        check(rec_read is not None and rec_read.get("status") == "success" and
+              rec_read.get("replica_attempts") == 2 and
+              rec_read.get("replica_retried") is True and
+              rec_read.get("replica_success_attempt") == 2 and
+              "2003" in rec_read.get("replica_first_error", ""),
+              "read retry record identifies attempt #2 and first error (%s)"
+              % (rec_read,))
+        check(fwd.failed - failed_before == 1,
+              "exactly one failed replica read connection before retry (%d)"
+              % (fwd.failed - failed_before))
+
         # A duplicate INSERT later reaches MySQL first; the record must show a
         # primary error (replica_ms=0, no mirror attempt) and must not latch.
         ok_dup, res_dup = mysql_query(
@@ -2192,6 +2218,11 @@ def test_replica_connection_retry(binary, tmp, args):
               "1062" in rec_dup.get("error", ""),
               "duplicate INSERT is recorded as a primary error, not a replica failure (%s)"
               % (rec_dup,))
+        check(rec_dup is not None and rec_dup.get("replica_attempts") == 0 and
+              rec_dup.get("replica_retried") is False and
+              rec_dup.get("replica_success_attempt") == 0 and
+              rec_dup.get("replica_first_error") == "",
+              "primary duplicate record has no replica attempt (%s)" % (rec_dup,))
         st, _, body = p.http("GET", "/api/status", cookie=cookie)
         status = json.loads(body)
         check(status.get("failed") is False and status.get("replica_locked") is False,

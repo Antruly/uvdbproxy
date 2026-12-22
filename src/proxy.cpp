@@ -188,6 +188,22 @@ bool is_traced_dml_keyword(const std::string& keyword) {
          keyword == "DELETE" || keyword == "REPLACE";
 }
 
+// Compact error text for one failed mirror attempt, stored on the SQL record
+// as replica_first_error when the first attempt failed (typically before the
+// once-only replica connection retry).
+std::string attempt_trace_error(const UpstreamAttemptTrace& trace) {
+  if (trace.ok) return std::string();
+  std::string message = trace.error_message;
+  if (message.empty() && trace.connect_failed) message = trace.connect_error;
+  if (trace.error_code != 0) {
+    if (message.empty()) return std::to_string(trace.error_code);
+    return std::to_string(trace.error_code) + ": " + message;
+  }
+  if (!message.empty()) return message;
+  if (trace.connect_failed) return "connect failed";
+  return "unknown error";
+}
+
 void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
   uvcpp::uvcpp_work* w = new uvcpp::uvcpp_work();
   w->set_data(item);
@@ -220,7 +236,7 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
             uint64_t started;
             const bool* fresh;
             ~AttemptTraceGuard() {
-              if (!item->trace_write) return;
+              if (!item->mirror) return;
               UpstreamAttemptTrace trace;
               trace.freshly_connected = *fresh;
               trace.connect_failed = item->connect_failed;
@@ -1521,6 +1537,9 @@ void ClientSession::start_command() {
   race_read_job_.reset();
   replica_fallback_ = false;
   replica_fallback_note_.clear();
+  replica_fallback_attempts_ = 0;
+  replica_fallback_success_attempt_ = 0;
+  replica_fallback_first_error_.clear();
   race_primary_done_ = false;
   race_primary_ok_ = false;
   race_primary_result_ = QueryResult();
@@ -1531,6 +1550,9 @@ void ClientSession::start_command() {
   race_replica_result_ = QueryResult();
   race_replica_ms_ = 0;
   race_replica_error_.clear();
+  race_replica_attempts_ = 0;
+  race_replica_success_attempt_ = 0;
+  race_replica_first_error_.clear();
   race_answered_ = false;
 
   switch (cmd_.kind) {
@@ -1814,7 +1836,8 @@ void ClientSession::finish_race_answer(const QueryResult& result,
       ok ? note : (note.empty() ? query_error_text(result, "mysql error") : note);
   emit_sql_record(cmd_.sql, ok ? "success" : "error", mysql_ms, replica_ms,
                   result.affected_rows, error, std::string(), false,
-                  served_by);
+                  served_by, race_replica_attempts_,
+                  race_replica_success_attempt_, race_replica_first_error_);
   if (ok) {
     send_result(cmd_.seq, result);
   } else {
@@ -1861,6 +1884,9 @@ void ClientSession::on_race_replica_done(const std::shared_ptr<MirrorJob>& job,
                                          bool connect_failed,
                                          uint64_t worker_ms) {
   if (!job || job != race_read_job_) return;
+  race_replica_attempts_ = job->replica_attempts;
+  race_replica_success_attempt_ = job->replica_success_attempt;
+  race_replica_first_error_ = job->replica_first_error;
   race_read_job_.reset();
   if (closed_ || tore_down_ || race_answered_) return;
   if (!in_command_ || read_route_ != ReadRoute::kRace) return;
@@ -1913,6 +1939,9 @@ void ClientSession::on_replica_read_done(
       read_route_ != ReadRoute::kReplica || replica_fallback_) {
     return;
   }
+  replica_fallback_attempts_ = job->replica_attempts;
+  replica_fallback_success_attempt_ = job->replica_success_attempt;
+  replica_fallback_first_error_ = job->replica_first_error;
   if (ctx_->wodenbase_failed()) {
     start_primary_fallback("从库已锁定，已改为主库返回");
     return;
@@ -1935,14 +1964,17 @@ void ClientSession::on_replica_read_done(
   if (!result.ok) {
     emit_sql_record(cmd_.sql, "error", 0, worker_ms, result.affected_rows,
                     query_error_text(result, "replica error"), std::string(),
-                    false, "replica");
+                    false, "replica", job->replica_attempts,
+                    job->replica_success_attempt, job->replica_first_error);
     write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
               result.sqlstate, result.error_message);
     finish_command();
     return;
   }
   emit_sql_record(cmd_.sql, "success", 0, worker_ms, result.affected_rows,
-                  "从库返回", std::string(), false, "replica");
+                  "从库返回", std::string(), false, "replica",
+                  job->replica_attempts, job->replica_success_attempt,
+                  job->replica_first_error);
   send_result(cmd_.seq, result);
   finish_command();
 }
@@ -2096,7 +2128,9 @@ void ClientSession::on_read_mysql_done() {
     }
     emit_sql_record(cmd_.sql, ok ? "success" : "error", primary_read_ms_, 0,
                     primary_result_.affected_rows, error, std::string(), false,
-                    "primary");
+                    "primary", replica_fallback_attempts_,
+                    replica_fallback_success_attempt_,
+                    replica_fallback_first_error_);
     if (ok) {
       send_result(cmd_.seq, primary_result_);
     } else {
@@ -2849,6 +2883,13 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   const bool trace_write = item->trace_write;
   std::vector<UpstreamAttemptTrace> attempt_traces =
       std::move(item->attempt_traces);
+  const int replica_attempts = static_cast<int>(attempt_traces.size());
+  const int replica_success_attempt =
+      (result.ok && replica_attempts > 0) ? replica_attempts : 0;
+  const std::string replica_first_error =
+      (!attempt_traces.empty() && !attempt_traces[0].ok)
+          ? attempt_trace_error(attempt_traces[0])
+          : std::string();
   const std::string trace_sql = item->sql;
   const std::string trace_db = item->db;
   const std::string note = item->cancel && item->cancel->requested()
@@ -2871,6 +2912,9 @@ void ClientSession::on_mirror_done(WorkItem* item) {
       mirror_tx_open_ = false;
     }
     if (write_job_ && write_job_->token == token) {
+      write_job_->replica_attempts = replica_attempts;
+      write_job_->replica_success_attempt = replica_success_attempt;
+      write_job_->replica_first_error = replica_first_error;
       if (trace_write) {
         const std::string outcome =
             !result.ok ? std::string("mirror_error")
@@ -2926,6 +2970,9 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   job->result = result;
   job->note = note;
   job->elapsed_ms = worker_ms;
+  job->replica_attempts = replica_attempts;
+  job->replica_success_attempt = replica_success_attempt;
+  job->replica_first_error = replica_first_error;
 
   if (job->route == MirrorJob::Route::kReplicaRead) {
     on_replica_read_done(job, result, note, connect_failed, worker_ms);
@@ -2982,6 +3029,18 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
                                               const std::string& note) {
   arm_timer(2, 0);  // disarm write only
   const uint64_t elapsed = write_job_->elapsed_ms;
+  auto emit_write_record = [&](const std::string& sql,
+                               const std::string& status, uint64_t mysql_ms,
+                               uint64_t replica_ms, uint64_t affected_rows,
+                               const std::string& error,
+                               const std::string& db_override = std::string(),
+                               bool force = false) {
+    emit_sql_record(sql, status, mysql_ms, replica_ms, affected_rows, error,
+                    db_override, force, std::string("primary"),
+                    write_job_->replica_attempts,
+                    write_job_->replica_success_attempt,
+                    write_job_->replica_first_error);
+  };
   auto emit_prior_skipped = [&]() {
     for (const std::string& s : write_job_->tx_buffer_prior) {
       emit_sql_record(s, "skipped", elapsed, 0,
@@ -3003,10 +3062,10 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
       emit_prior_skipped();
       const std::string merr =
           query_error_text(result, note.empty() ? "error" : note);
-      emit_sql_record(cmd_.sql, "success", write_primary_ms_, elapsed,
-                      write_primary_.affected_rows,
-                      write_job_->primary_only_note +
-                          "；从库事务隐式提交失败，已锁定从库: " + merr);
+      emit_write_record(cmd_.sql, "success", write_primary_ms_, elapsed,
+                        write_primary_.affected_rows,
+                        write_job_->primary_only_note +
+                            "；从库事务隐式提交失败，已锁定从库: " + merr);
       latch("write_failed", cmd_.sql);
       send_result(cmd_.seq, write_primary_);
       finish_command();
@@ -3022,8 +3081,9 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     }
     replay_outbox_tx_id_.clear();
     ctx_->stats().primary_only++;
-    emit_sql_record(cmd_.sql, "success", write_primary_ms_, elapsed,
-                    write_primary_.affected_rows, write_job_->primary_only_note);
+    emit_write_record(cmd_.sql, "success", write_primary_ms_, elapsed,
+                      write_primary_.affected_rows,
+                      write_job_->primary_only_note);
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -3034,9 +3094,9 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     if (!result.ok || (!note.empty() && note != "cancelled")) {
       const std::string merr =
           query_error_text(result, note.empty() ? "error" : note);
-      emit_sql_record(cmd_.sql, "error", write_primary_ms_, elapsed,
-                      write_primary_.affected_rows,
-                      perr + "；从库事务提交失败，已锁定从库: " + merr);
+      emit_write_record(cmd_.sql, "error", write_primary_ms_, elapsed,
+                        write_primary_.affected_rows,
+                        perr + "；从库事务提交失败，已锁定从库: " + merr);
       latch("write_failed", cmd_.sql);
       send_result(cmd_.seq, write_primary_);
       finish_command();
@@ -3051,9 +3111,9 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
       }
     }
     replay_outbox_tx_id_.clear();
-    emit_sql_record(cmd_.sql, "error", write_primary_ms_, elapsed,
-                    write_primary_.affected_rows,
-                    perr + "（主库事务已隐式提交，从库已同步提交）");
+    emit_write_record(cmd_.sql, "error", write_primary_ms_, elapsed,
+                      write_primary_.affected_rows,
+                      perr + "（主库事务已隐式提交，从库已同步提交）");
     send_result(cmd_.seq, write_primary_);
     finish_command();
     return;
@@ -3139,8 +3199,8 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
       return false;
     }
     emit_job_record(write_job_, "success", elapsed, reason);
-    emit_sql_record(write_job_->sql, "success", write_primary_ms_, elapsed,
-                    write_primary_.affected_rows, reason, std::string(), true);
+    emit_write_record(write_job_->sql, "success", write_primary_ms_, elapsed,
+                      write_primary_.affected_rows, reason, std::string(), true);
     ctx_->stats().primary_only++;
     send_result(cmd_.seq, write_primary_);
     finish_command();
@@ -3160,17 +3220,17 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
     report_write_failure(failed, elapsed, note, std::string());
     if (write_job_->batch) {
       for (const std::string& s : write_job_->batch_sqls) {
-        emit_sql_record(s, "skipped", elapsed, 0,
-                        write_primary_.affected_rows,
-                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
-                        std::string(), true);
+        emit_write_record(s, "skipped", elapsed, 0,
+                          write_primary_.affected_rows,
+                          "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                          std::string(), true);
       }
     } else {
       emit_prior_skipped();
-      emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
-                      write_primary_.affected_rows,
-                      "从库首次执行失败，已进入待执行队列，等待恢复重试",
-                      std::string(), true);
+      emit_write_record(write_job_->sql, "skipped", elapsed, 0,
+                        write_primary_.affected_rows,
+                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                        std::string(), true);
     }
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
@@ -3190,17 +3250,17 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
                          std::string());
     if (write_job_->batch) {
       for (const std::string& s : write_job_->batch_sqls) {
-        emit_sql_record(s, "skipped", elapsed, 0,
-                        write_primary_.affected_rows,
-                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
-                        std::string(), true);
+        emit_write_record(s, "skipped", elapsed, 0,
+                          write_primary_.affected_rows,
+                          "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                          std::string(), true);
       }
     } else {
       emit_prior_skipped();
-      emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
-                      write_primary_.affected_rows,
-                      "从库首次执行失败，已进入待执行队列，等待恢复重试",
-                      std::string(), true);
+      emit_write_record(write_job_->sql, "skipped", elapsed, 0,
+                        write_primary_.affected_rows,
+                        "从库首次执行失败，已进入待执行队列，等待恢复重试",
+                        std::string(), true);
     }
     latch("write_failed", cmd_.sql);
     send_result(cmd_.seq, write_primary_);
@@ -3283,10 +3343,10 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   emit_job_record(write_job_, "inconsistent", elapsed, detail);
   report_write_failure(result, elapsed, "affected_rows_mismatch", detail);
   emit_prior_skipped();
-  emit_sql_record(write_job_->sql, "skipped", elapsed, 0,
-                  write_primary_.affected_rows,
-                  "从库首次执行失败，已进入待执行队列，等待恢复重试：" + detail,
-                  std::string(), true);
+  emit_write_record(write_job_->sql, "skipped", elapsed, 0,
+                    write_primary_.affected_rows,
+                    "从库首次执行失败，已进入待执行队列，等待恢复重试：" + detail,
+                    std::string(), true);
   latch("write_failed", cmd_.sql);
   send_result(cmd_.seq, write_primary_);
   finish_command();
@@ -3744,7 +3804,10 @@ void ClientSession::emit_sql_record(const std::string& sql,
                                     const std::string& error,
                                     const std::string& db_override,
                                     bool force,
-                                    const std::string& served_by) {
+                                    const std::string& served_by,
+                                    int replica_attempts,
+                                    int replica_success_attempt,
+                                    const std::string& replica_first_error) {
   if (!force && cmd_backlog_track_ && cmd_primary_success_ &&
       (status == "success" || status == "skipped")) {
     // The command started while the replica was locked. Its normal per-branch
@@ -3767,6 +3830,9 @@ void ClientSession::emit_sql_record(const std::string& sql,
   rec.error = error;
   rec.replica_engine = ctx_->cfg().mirror.engine;
   rec.served_by = served_by;
+  rec.replica_attempts = replica_attempts;
+  rec.replica_success_attempt = replica_success_attempt;
+  rec.replica_first_error = replica_first_error;
   rec.db = db_override.empty() ? current_db_ : db_override;
   {
     const std::vector<std::string> names = SqlStore::table_names(sql);
@@ -3815,6 +3881,9 @@ void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
                            ? ctx_->cfg().mirror.engine
                            : job->replica_engine;
   rec.served_by = served_by;
+  rec.replica_attempts = job->replica_attempts;
+  rec.replica_success_attempt = job->replica_success_attempt;
+  rec.replica_first_error = job->replica_first_error;
   rec.db = current_db_;
   {
     const std::vector<std::string> names = SqlStore::table_names(job->sql);

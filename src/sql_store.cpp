@@ -812,7 +812,10 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "db TEXT NOT NULL DEFAULT '',"
       "manual_skip INTEGER NOT NULL DEFAULT 0,"
       "tables TEXT NOT NULL DEFAULT '',"
-      "served_by TEXT NOT NULL DEFAULT ''"
+      "served_by TEXT NOT NULL DEFAULT '',"
+      "replica_attempts INTEGER NOT NULL DEFAULT 0,"
+      "replica_success_attempt INTEGER NOT NULL DEFAULT 0,"
+      "replica_first_error TEXT NOT NULL DEFAULT ''"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
@@ -899,6 +902,25 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
                "ALTER TABLE sql_records ADD COLUMN served_by TEXT NOT NULL DEFAULT ''",
                nullptr, nullptr, &alter_msg);
   if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  // Migrations for databases created before replica attempt tracking existed.
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN replica_attempts "
+               "INTEGER NOT NULL DEFAULT 0",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN replica_success_attempt "
+               "INTEGER NOT NULL DEFAULT 0",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN replica_first_error "
+               "TEXT NOT NULL DEFAULT ''",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
   return true;
 }
 
@@ -938,6 +960,8 @@ void SqlStore::enqueue(SqlRecord rec) {
   if (!open_.load()) return;
   rec.sql = truncate_utf8(sanitize_sql(rec.sql), kMaxSqlBytes);
   rec.error = truncate_utf8(rec.error, kMaxErrorBytes);
+  rec.replica_first_error =
+      truncate_utf8(rec.replica_first_error, kMaxErrorBytes);
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (queue_.size() >= max_queue_) {
@@ -990,7 +1014,9 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   static const char* kInsert =
       "INSERT INTO sql_records (ts, connection_id, kind, sql, table_count, "
       "status, mysql_ms, replica_ms, affected_rows, error, replica_engine, db, "
-      "tables, served_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "tables, served_by, replica_attempts, replica_success_attempt, "
+      "replica_first_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+      "?, ?, ?)";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db, kInsert, -1, &stmt, nullptr) != SQLITE_OK) {
     exec_sql(db, "ROLLBACK", nullptr);
@@ -1023,6 +1049,9 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
     bind_text(stmt, 12, r.db);
     bind_text(stmt, 13, r.tables);
     bind_text(stmt, 14, r.served_by);
+    sqlite3_bind_int(stmt, 15, r.replica_attempts);
+    sqlite3_bind_int(stmt, 16, r.replica_success_attempt);
+    bind_text(stmt, 17, r.replica_first_error);
     if (sqlite3_step(stmt) != SQLITE_DONE) {
       ok = false;
       break;
@@ -1199,7 +1228,7 @@ bool prepare_where(sqlite3* db, const std::string& base,
 const char* const kSelectColumns =
     "id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
     "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables, "
-    "served_by";
+    "served_by, replica_attempts, replica_success_attempt, replica_first_error";
 
 }  // namespace
 
@@ -1223,6 +1252,9 @@ SqlRecord read_record_from(sqlite3_stmt* stmt, int base) {
   r.manual_skip = sqlite3_column_int(stmt, base + 12) != 0 ? 1 : 0;
   r.tables = column_text(stmt, base + 13);
   r.served_by = column_text(stmt, base + 14);
+  r.replica_attempts = sqlite3_column_int(stmt, base + 15);
+  r.replica_success_attempt = sqlite3_column_int(stmt, base + 16);
+  r.replica_first_error = column_text(stmt, base + 17);
   return r;
 }
 }  // namespace
@@ -1300,7 +1332,7 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
     row.id = sqlite3_column_int64(stmt, 0);
     row.record = read_record_from(stmt, 1);
     if (filter.group_sql) {
-      row.group_count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 16));
+      row.group_count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 19));
       row.group_key = SqlStore::sql_fingerprint(row.record.sql);
     }
     page.records.push_back(std::move(row));
@@ -1335,7 +1367,8 @@ bool SqlStore::list_skipped_page(int64_t after_id, int limit,
   std::string query =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
       "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables, "
-      "served_by FROM sql_records WHERE status='skipped' AND manual_skip=0 AND id > ?";
+      "served_by, replica_attempts, replica_success_attempt, replica_first_error "
+      "FROM sql_records WHERE status='skipped' AND manual_skip=0 AND id > ?";
   if (!cutoff_ts.empty()) {
     query += " AND (ts > ? OR (ts = ? AND id > ?))";
   }
@@ -1890,13 +1923,13 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         row.record = read_record_from(stmt, 1);
         if (group_sql) {
           row.group_count =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 16));
-          row.group_avg_ms = static_cast<uint64_t>(
-              sqlite3_column_double(stmt, 17) + 0.5);
-          row.group_min_ms =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 18));
-          row.group_max_ms =
               static_cast<uint64_t>(sqlite3_column_int64(stmt, 19));
+          row.group_avg_ms = static_cast<uint64_t>(
+              sqlite3_column_double(stmt, 20) + 0.5);
+          row.group_min_ms =
+              static_cast<uint64_t>(sqlite3_column_int64(stmt, 21));
+          row.group_max_ms =
+              static_cast<uint64_t>(sqlite3_column_int64(stmt, 22));
           row.group_key = SqlStore::sql_fingerprint(row.record.sql);
         }
         dst->push_back(std::move(row));
@@ -2194,11 +2227,11 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
                   : 0.0;
     if (grouped) {
       row.group_count =
-          static_cast<uint64_t>(sqlite3_column_int64(st, 16));
+          static_cast<uint64_t>(sqlite3_column_int64(st, 19));
       row.group_key = SqlStore::sql_fingerprint(row.record.sql);
       row.group_max_diff_ms =
-          static_cast<uint64_t>(sqlite3_column_int64(st, 17));
-      row.group_avg_diff_ms = sqlite3_column_double(st, 18);
+          static_cast<uint64_t>(sqlite3_column_int64(st, 20));
+      row.group_avg_diff_ms = sqlite3_column_double(st, 21);
     }
     out->rows.push_back(std::move(row));
   }

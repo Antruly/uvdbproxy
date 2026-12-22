@@ -301,6 +301,11 @@ struct MirrorJob {
   std::string sql_kind;
   int table_count = 0;
   std::string replica_engine;
+  // Attempt summary set when the mirror WorkItem finishes, recorded on the
+  // final SQL record and used to distinguish first-try vs retry success.
+  int replica_attempts = 0;
+  int replica_success_attempt = 0;
+  std::string replica_first_error;
   bool record_emitted = false;
   bool batch = false;
   std::vector<std::string> batch_sqls;
@@ -409,7 +414,10 @@ class ClientSession {
                        uint64_t affected_rows, const std::string& error,
                        const std::string& db_override = std::string(),
                        bool force = false,
-                       const std::string& served_by = std::string("primary"));
+                       const std::string& served_by = std::string("primary"),
+                       int replica_attempts = 0,
+                       int replica_success_attempt = 0,
+                       const std::string& replica_first_error = std::string());
   void emit_skipped_batch(const std::vector<std::string>& sqls);
   void emit_job_record(const std::shared_ptr<MirrorJob>& job,
                        const std::string& status, uint64_t replica_ms,
@@ -545,6 +553,9 @@ class ClientSession {
   std::shared_ptr<MirrorJob> race_read_job_;
   bool replica_fallback_ = false;
   std::string replica_fallback_note_;
+  int replica_fallback_attempts_ = 0;
+  int replica_fallback_success_attempt_ = 0;
+  std::string replica_fallback_first_error_;
   // Race state: both branches run independently. The first successful branch
   // answers; failures wait for the other side. When the replica answers first,
   // race_primary_inflight_ keeps the next queued command from starting until
@@ -560,6 +571,9 @@ class ClientSession {
   QueryResult race_replica_result_;
   uint64_t race_replica_ms_ = 0;
   std::string race_replica_error_;
+  int race_replica_attempts_ = 0;
+  int race_replica_success_attempt_ = 0;
+  std::string race_replica_first_error_;
   bool race_answered_ = false;
   QueryResult write_primary_;
   uint64_t write_primary_ms_ = 0;

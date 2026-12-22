@@ -946,6 +946,9 @@ void test_sql_served_by_store() {
     CHECK(store.query(filter, &page, &err));
     CHECK_EQ(page.total, static_cast<int64_t>(1));
     CHECK(page.records[0].record.served_by.empty());
+    CHECK_EQ(page.records[0].record.replica_attempts, 0);
+    CHECK_EQ(page.records[0].record.replica_success_attempt, 0);
+    CHECK(page.records[0].record.replica_first_error.empty());
     SqlRecord p = page.records[0].record;
     p.sql = "SELECT via_primary";
     p.served_by = "primary";
@@ -953,6 +956,9 @@ void test_sql_served_by_store() {
     SqlRecord r = p;
     r.sql = "SELECT via_replica";
     r.served_by = "replica";
+    r.replica_attempts = 2;
+    r.replica_success_attempt = 2;
+    r.replica_first_error = "2003: connect failed";
     store.enqueue(r);
     SqlRecord skipped = r;
     skipped.sql = "SELECT pending";
@@ -974,6 +980,10 @@ void test_sql_served_by_store() {
     CHECK_EQ(page.total, static_cast<int64_t>(1));
     CHECK_EQ(page.records[0].record.sql, std::string("SELECT via_replica"));
     CHECK_EQ(page.records[0].record.served_by, std::string("replica"));
+    CHECK_EQ(page.records[0].record.replica_attempts, 2);
+    CHECK_EQ(page.records[0].record.replica_success_attempt, 2);
+    CHECK_EQ(page.records[0].record.replica_first_error,
+             std::string("2003: connect failed"));
     filter.served_by = "primary";
     CHECK(store.query(filter, &page, &err));
     CHECK_EQ(page.total, static_cast<int64_t>(2));

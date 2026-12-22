@@ -33,6 +33,15 @@ struct SqlRecord {
   std::string db;  // session current database when the statement ran
   int manual_skip = 0;  // 1 = operator marked this pending row skipped
   std::string tables;  // unit-separator joined table names (internal)
+  // Replica execution attempt summary. replica_attempts is 0 when the
+  // statement never reached the replica, 1 for a single attempt and 2 for
+  // the once-only connection retry. replica_success_attempt is the 1-based
+  // attempt number that returned a successful replica result (0 if none).
+  // replica_first_error preserves the failure reason of attempt #1 when the
+  // proxy retried and the second attempt succeeded (or also failed).
+  int replica_attempts = 0;
+  int replica_success_attempt = 0;
+  std::string replica_first_error;
 };
 
 struct TableSyncState {

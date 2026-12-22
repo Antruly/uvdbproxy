@@ -1477,6 +1477,22 @@
     if (s === 'replica') return '<span class="tag info">从库返回</span>';
     return '';
   }
+  function replicaAttemptSummary(r) {
+    const n = Number(r.replica_attempts) || 0;
+    const ok = Number(r.replica_success_attempt) || 0;
+    if (!n) return '—（未执行）';
+    if (ok) return '第 ' + ok + ' 次成功' + (ok > 1 ? '（重试）' : '');
+    if (n > 1) return '第 ' + n + ' 次失败（已重试）';
+    return '第 1 次失败';
+  }
+  function replicaAttemptTag(r) {
+    const n = Number(r.replica_attempts) || 0;
+    if (n <= 1) return '';
+    const ok = Number(r.replica_success_attempt) || 0;
+    const label = '第' + n + '次' + (ok ? '成功' : '失败');
+    const title = r.replica_first_error ? ('第1次失败：' + r.replica_first_error) : '第1次失败后进行了重试';
+    return ' <span class="tag ' + (ok ? 'warn' : 'danger') + '" title="' + esc(title) + '">' + esc(label) + '</span>';
+  }
   function statusCls(s) {
     if (s === 'success') return 'ok';
     if (s === 'row_order' || s === 'skipped' || s === 'tolerated') return 'warn';
@@ -2489,7 +2505,7 @@
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
           '<td class="num"' + (Number(r.replica_ms) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : ((r.error || '').indexOf('未镜像') === 0 ? '<span class="muted" title="' + esc(r.error) + '">未镜像</span>' : esc(formatMs(r.replica_ms)))))) + '</td>' +
-          '<td>' + (r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status)) + '</td>' +
+          '<td>' + (r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status)) + replicaAttemptTag(r) + '</td>' +
           '<td class="num">' + esc(fmtNum(r.affected_rows)) + '</td>' +
           '</tr>';
       }).join('');
@@ -2581,6 +2597,8 @@
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
         { label: '从库耗时', value: primaryErrOnly ? '—（未执行）' : (r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms))))) },
         { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : (primaryErrOnly ? '未执行（主库执行失败）' : (r.status === 'error' ? '从库执行失败' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)))) },
+        { label: '从库尝试', value: replicaAttemptSummary(r) },
+        ...(r.replica_first_error ? [{ label: '首次从库错误', value: r.replica_first_error }] : []),
         { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
         { label: '影响行数', value: r.affected_rows }
       ],

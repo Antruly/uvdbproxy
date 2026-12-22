@@ -2247,6 +2247,11 @@ void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
        << ",\"mysql_ms\":" << row.record.mysql_ms
        << ",\"replica_ms\":" << row.record.replica_ms
        << ",\"affected_rows\":" << row.record.affected_rows
+       << ",\"replica_attempts\":" << row.record.replica_attempts
+       << ",\"replica_success_attempt\":"
+       << row.record.replica_success_attempt
+       << ",\"replica_first_error\":"
+       << json_quote(row.record.replica_first_error)
        << ",\"error\":" << json_quote(row.record.error) << "}";
   }
   os << "]}";
@@ -2963,6 +2968,12 @@ std::string record_to_json(const SqlRecordRow& row) {
      << ",\"error\":" << json_quote(row.record.error)
      << ",\"replica_engine\":" << json_quote(row.record.replica_engine)
      << ",\"served_by\":" << json_quote(row.record.served_by)
+     << ",\"replica_attempts\":" << row.record.replica_attempts
+     << ",\"replica_retried\":"
+     << (row.record.replica_attempts > 1 ? "true" : "false")
+     << ",\"replica_success_attempt\":" << row.record.replica_success_attempt
+     << ",\"replica_first_error\":"
+     << json_quote(row.record.replica_first_error)
      << ",\"db\":" << json_quote(row.record.db)
      << ",\"manual_skip\":" << (row.record.manual_skip != 0 ? "true" : "false")
      << ",\"read_only\":" << (ManualAnalysis::IsReadOnlySql(row.record.sql) ? "true" : "false");
@@ -3424,7 +3435,8 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
       std::ostringstream os;
       os << "id,ts,connection_id,kind,db,table_count,status,mysql_ms,replica_ms,"
             "diff_ms,faster_side,pct_faster,slower_ms,affected_rows,"
-            "replica_engine,served_by,error,compare_log,sql\r\n";
+            "replica_engine,served_by,error,compare_log,replica_attempts,"
+            "replica_success_attempt,replica_first_error,sql\r\n";
       for (const SqlCompareRow& row : page.rows) {
         const SqlRecord& r = row.record;
         os << row.id << "," << csv_field(r.ts) << "," << r.connection_id << ","
@@ -3436,7 +3448,10 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
            << r.affected_rows << "," << csv_field(r.replica_engine) << ","
            << csv_field(r.served_by) << ","
            << csv_field(r.error) << "," << csv_field(compare_log_line(row))
-           << "," << csv_field(r.sql) << "\r\n";
+           << "," << r.replica_attempts << ","
+           << r.replica_success_attempt << ","
+           << csv_field(r.replica_first_error) << ","
+           << csv_field(r.sql) << "\r\n";
       }
       body = os.str();
     }
@@ -4037,7 +4052,8 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     if (store->query(filter, &page, &err)) {
       std::ostringstream os;
       os << "id,ts,connection_id,kind,sql,table_count,status,mysql_ms,"
-            "replica_ms,affected_rows,error,replica_engine,served_by\r\n";
+            "replica_ms,affected_rows,error,replica_engine,served_by,"
+            "replica_attempts,replica_success_attempt,replica_first_error\r\n";
       for (const auto& row : page.records) {
         const SqlRecord& r = row.record;
         os << row.id << "," << csv_field(r.ts) << "," << r.connection_id << ","
@@ -4045,7 +4061,9 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
            << r.table_count << "," << csv_field(r.status) << "," << r.mysql_ms
            << "," << r.replica_ms << "," << r.affected_rows << ","
            << csv_field(r.error) << "," << csv_field(r.replica_engine) << ","
-           << csv_field(r.served_by) << "\r\n";
+           << csv_field(r.served_by) << "," << r.replica_attempts << ","
+           << r.replica_success_attempt << ","
+           << csv_field(r.replica_first_error) << "\r\n";
       }
       body = os.str();
     }
