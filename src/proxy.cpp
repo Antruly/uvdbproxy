@@ -1002,6 +1002,9 @@ void ClientSession::abort_mirror() {
     read_job_.reset();
     finish_command();
   }
+  // Race records waiting on an abandoned branch must still be written. Use
+  // the observed elapsed time for the branch that never completed.
+  finalize_pending_race_records(now_ms());
 }
 
 void ClientSession::abandon_direct_replica_route(const std::string& why) {
@@ -1026,6 +1029,10 @@ void ClientSession::abandon_direct_replica_route(const std::string& why) {
   if (read_route_ == ReadRoute::kRace && race_read_job_) {
     auto job = race_read_job_;
     race_read_job_.reset();
+    if (job) {
+      const uint64_t now = now_ms();
+      race_replica_ms_ = now > job->started_ms ? now - job->started_ms : 0;
+    }
     cancel_job(job);
     if (!in_command_ || race_answered_) return;
     race_replica_done_ = true;
@@ -1540,6 +1547,7 @@ void ClientSession::start_command() {
   replica_fallback_attempts_ = 0;
   replica_fallback_success_attempt_ = 0;
   replica_fallback_first_error_.clear();
+  replica_fallback_ms_ = 0;
   race_primary_done_ = false;
   race_primary_ok_ = false;
   race_primary_result_ = QueryResult();
@@ -1553,6 +1561,7 @@ void ClientSession::start_command() {
   race_replica_attempts_ = 0;
   race_replica_success_attempt_ = 0;
   race_replica_first_error_.clear();
+  race_replica_token_ = 0;
   race_answered_ = false;
 
   switch (cmd_.kind) {
@@ -1815,6 +1824,7 @@ void ClientSession::start_race_replica_read() {
   job->sql_kind = SqlStore::classify_kind(cmd_.sql);
   job->table_count = SqlStore::count_tables(cmd_.sql);
   job->replica_engine = ctx_->cfg().mirror.engine;
+  race_replica_token_ = job->token;
   start_mirror(job);
 }
 
@@ -1825,19 +1835,80 @@ void ClientSession::start_primary_fallback(const std::string& note) {
   start_mysql(cmd_.sql);
 }
 
+void ClientSession::emit_race_record(const PendingRaceRecord& rec) {
+  emit_sql_record(rec.sql, rec.status, rec.mysql_ms, rec.replica_ms,
+                  rec.affected_rows, rec.error, rec.db, true, rec.served_by,
+                  rec.replica_attempts, rec.replica_success_attempt,
+                  rec.replica_first_error);
+}
+
+PendingRaceRecord* ClientSession::find_pending_race_by_replica(uint64_t token) {
+  if (token == 0) return nullptr;
+  for (auto& rec : pending_race_records_) {
+    if (rec.replica_token == token) return &rec;
+  }
+  return nullptr;
+}
+
+PendingRaceRecord* ClientSession::find_pending_race_by_primary(uint64_t token) {
+  if (token == 0) return nullptr;
+  for (auto& rec : pending_race_records_) {
+    if (rec.primary_token == token) return &rec;
+  }
+  return nullptr;
+}
+
+void ClientSession::finalize_pending_race_records(uint64_t now) {
+  if (pending_race_records_.empty()) return;
+  std::vector<PendingRaceRecord> records;
+  records.swap(pending_race_records_);
+  for (PendingRaceRecord& rec : records) {
+    const uint64_t elapsed = now > rec.started_ms ? now - rec.started_ms : 0;
+    if (!rec.has_primary_ms) {
+      rec.mysql_ms = elapsed;
+      rec.has_primary_ms = true;
+    }
+    if (!rec.has_replica_ms) {
+      rec.replica_ms = elapsed;
+      rec.has_replica_ms = true;
+    }
+    emit_race_record(rec);
+  }
+}
+
 void ClientSession::finish_race_answer(const QueryResult& result,
                                        const std::string& served_by,
                                        uint64_t mysql_ms, uint64_t replica_ms,
                                        const std::string& note) {
+  (void)mysql_ms;
+  (void)replica_ms;
   if (race_answered_) return;
   race_answered_ = true;
   const bool ok = result.ok;
   const std::string error =
       ok ? note : (note.empty() ? query_error_text(result, "mysql error") : note);
-  emit_sql_record(cmd_.sql, ok ? "success" : "error", mysql_ms, replica_ms,
-                  result.affected_rows, error, std::string(), false,
-                  served_by, race_replica_attempts_,
-                  race_replica_success_attempt_, race_replica_first_error_);
+  PendingRaceRecord rec;
+  rec.sql = cmd_.sql;
+  rec.db = current_db_;
+  rec.primary_token = race_primary_token_;
+  rec.replica_token = race_replica_token_;
+  rec.started_ms = cmd_start_ms_;
+  rec.has_primary_ms = race_primary_done_;
+  rec.has_replica_ms = race_replica_done_;
+  rec.mysql_ms = race_primary_done_ ? race_primary_ms_ : 0;
+  rec.replica_ms = race_replica_done_ ? race_replica_ms_ : 0;
+  rec.status = ok ? "success" : "error";
+  rec.affected_rows = result.affected_rows;
+  rec.error = error;
+  rec.served_by = served_by;
+  rec.replica_attempts = race_replica_attempts_;
+  rec.replica_success_attempt = race_replica_success_attempt_;
+  rec.replica_first_error = race_replica_first_error_;
+  if (rec.has_primary_ms && rec.has_replica_ms) {
+    emit_race_record(rec);
+  } else {
+    pending_race_records_.push_back(std::move(rec));
+  }
   if (ok) {
     send_result(cmd_.seq, result);
   } else {
@@ -1857,17 +1928,14 @@ void ClientSession::on_race_primary_done(const QueryResult& result,
   race_primary_ms_ = elapsed_ms;
   if (race_answered_) return;
   if (result.ok) {
-    // Primary succeeded: answer now. The replica branch may still be running;
-    // dropping the pointer makes its later completion a silent cleanup.
-    race_read_job_.reset();
-    const uint64_t rep_ms =
-        (race_replica_done_ && race_replica_ok_) ? race_replica_ms_ : 0;
-    finish_race_answer(result, "primary", elapsed_ms, rep_ms, "主库先返回");
+    // Primary succeeded: answer now. Keep race_read_job_ alive so a still
+    // running replica branch can fill replica_ms on the pending SQL record.
+    finish_race_answer(result, "primary", elapsed_ms,
+                       race_replica_done_ ? race_replica_ms_ : 0, "主库先返回");
     return;
   }
   if (race_replica_done_) {
     // Replica already failed too: return the primary error (authority).
-    race_read_job_.reset();
     const std::string err =
         query_error_text(result, connect_failed ? "connect_failed"
                                                 : "mysql error");
@@ -1883,11 +1951,36 @@ void ClientSession::on_race_replica_done(const std::shared_ptr<MirrorJob>& job,
                                          const std::string& note,
                                          bool connect_failed,
                                          uint64_t worker_ms) {
-  if (!job || job != race_read_job_) return;
-  race_replica_attempts_ = job->replica_attempts;
-  race_replica_success_attempt_ = job->replica_success_attempt;
-  race_replica_first_error_ = job->replica_first_error;
-  race_read_job_.reset();
+  if (!job) return;
+  // A primary winner may have already answered this race; its SQL record is
+  // waiting in pending_race_records_ for this replica job's real duration.
+  if (PendingRaceRecord* pending =
+          find_pending_race_by_replica(job->token)) {
+    pending->has_replica_ms = true;
+    pending->replica_ms = worker_ms;
+    pending->replica_attempts = job->replica_attempts;
+    pending->replica_success_attempt = job->replica_success_attempt;
+    pending->replica_first_error = job->replica_first_error;
+    if (pending->has_primary_ms) {
+      const PendingRaceRecord rec = *pending;
+      for (auto it = pending_race_records_.begin();
+           it != pending_race_records_.end(); ++it) {
+        if (it->replica_token == job->token) {
+          pending_race_records_.erase(it);
+          break;
+        }
+      }
+      emit_race_record(rec);
+    }
+  }
+  const bool is_current = (job == race_read_job_);
+  if (is_current) {
+    race_replica_attempts_ = job->replica_attempts;
+    race_replica_success_attempt_ = job->replica_success_attempt;
+    race_replica_first_error_ = job->replica_first_error;
+    race_read_job_.reset();
+  }
+  if (!is_current) return;
   if (closed_ || tore_down_ || race_answered_) return;
   if (!in_command_ || read_route_ != ReadRoute::kRace) return;
   bool ok = result.ok;
@@ -1919,8 +2012,8 @@ void ClientSession::on_race_replica_done(const std::shared_ptr<MirrorJob>& job,
   }
   if (race_primary_done_) {
     if (race_primary_ok_) {
-      finish_race_answer(race_primary_result_, "primary", race_primary_ms_, 0,
-                         "主库返回");
+      finish_race_answer(race_primary_result_, "primary", race_primary_ms_,
+                         worker_ms, "主库返回");
     } else {
       finish_race_answer(
           race_primary_result_, "primary", race_primary_ms_, worker_ms,
@@ -1942,6 +2035,7 @@ void ClientSession::on_replica_read_done(
   replica_fallback_attempts_ = job->replica_attempts;
   replica_fallback_success_attempt_ = job->replica_success_attempt;
   replica_fallback_first_error_ = job->replica_first_error;
+  replica_fallback_ms_ = worker_ms;
   if (ctx_->wodenbase_failed()) {
     start_primary_fallback("从库已锁定，已改为主库返回");
     return;
@@ -2034,6 +2128,21 @@ void ClientSession::on_mysql_done(WorkItem* item) {
     race_primary_ok_ = result.ok;
     race_primary_result_ = result;
     race_primary_ms_ = elapsed;
+    if (PendingRaceRecord* pending = find_pending_race_by_primary(token)) {
+      pending->has_primary_ms = true;
+      pending->mysql_ms = elapsed;
+      if (pending->has_replica_ms) {
+        const PendingRaceRecord rec = *pending;
+        for (auto it = pending_race_records_.begin();
+             it != pending_race_records_.end(); ++it) {
+          if (it->primary_token == token) {
+            pending_race_records_.erase(it);
+            break;
+          }
+        }
+        emit_race_record(rec);
+      }
+    }
     pump();
     return;
   }
@@ -2126,9 +2235,10 @@ void ClientSession::on_read_mysql_done() {
       if (!error.empty()) error += "；";
       error += "主库执行失败：" + query_error_text(primary_result_, "mysql error");
     }
-    emit_sql_record(cmd_.sql, ok ? "success" : "error", primary_read_ms_, 0,
-                    primary_result_.affected_rows, error, std::string(), false,
-                    "primary", replica_fallback_attempts_,
+    emit_sql_record(cmd_.sql, ok ? "success" : "error", primary_read_ms_,
+                    replica_fallback_ms_, primary_result_.affected_rows, error,
+                    std::string(), false, "primary",
+                    replica_fallback_attempts_,
                     replica_fallback_success_attempt_,
                     replica_fallback_first_error_);
     if (ok) {
@@ -2145,7 +2255,11 @@ void ClientSession::on_read_mysql_done() {
     // compared. Stop the mirror job that was started in parallel.
     const std::string err = query_error_text(primary_result_, "mysql error");
     if (read_job_) {
-      emit_job_record(read_job_, "error", 0, err);
+      read_job_->primary = primary_result_;
+      read_job_->primary_ms = primary_read_ms_;
+      emit_job_record(read_job_, "error",
+                      read_job_->have_result ? read_job_->elapsed_ms : 0,
+                      err);
       read_job_->abandoned = true;
       read_job_->aborted = true;
       if (read_job_->cancel) read_job_->cancel->request();

@@ -2531,8 +2531,11 @@ def test_read_mode_routing(binary, tmp, args):
         rec, _ = wait_record(p, cookie, "rm-race-r-ok",
                              lambda r: r.get("served_by") == "replica")
         check(rec is not None and rec.get("served_by") == "replica" and
-              rec.get("mysql_ms") == 0,
-              "race replica success records served_by=replica (%s)" % (rec,))
+              rec.get("status") == "success" and
+              rec.get("mysql_ms") is not None and
+              rec.get("replica_ms") is not None,
+              "race replica success records served_by=replica with both timings (%s)"
+              % (rec,))
 
         # Both sides fail: primary error is authoritative, served_by=primary.
         ok, rows = mysql_query(
@@ -2762,10 +2765,14 @@ def test_read_mode_routing(binary, tmp, args):
         "read_mode_race_primary",
         base_env(mirror_port=fwd_slow_replica.port, read_mode="race"),
         "read-mode race primary-win")
+    conn4 = None
     try:
         if p4 is not None:
-            ok, rows = mysql_query(
-                p4.port, "app", "proxypass1",
+            # Keep the client connection open after the primary wins; the
+            # deferred SQL record must wait for the still-running replica
+            # branch and store its real elapsed time.
+            conn4 = MySQLConn(p4.port, "app", "proxypass1")
+            ok, rows = conn4.query(
                 "SELECT v FROM read_mode_probe WHERE id=1 /* rm-race-pwin */")
             check(ok and rows == [["from_primary"]],
                   "slow replica lets primary win race (%s)" % (rows,))
@@ -2773,8 +2780,10 @@ def test_read_mode_routing(binary, tmp, args):
                 p4, cookie4, "rm-race-pwin",
                 lambda r: r.get("served_by") == "primary")
             check(rec is not None and rec.get("served_by") == "primary" and
-                  rec.get("mysql_ms") > 0,
-                  "primary race winner records served_by=primary (%s)" % (rec,))
+                  rec.get("mysql_ms") > 0 and
+                  rec.get("replica_ms") >= 200,
+                  "primary race winner records both primary and replica timings (%s)"
+                  % (rec,))
             time.sleep(1.5)  # allow abandoned background replica branch to finish
             check(len(records_with(p4, cookie4, "rm-race-pwin")) == 1,
                   "race primary winner emits no duplicate SQL record")
@@ -2782,6 +2791,8 @@ def test_read_mode_routing(binary, tmp, args):
             check(json.loads(body).get("failed") is False,
                   "race primary winner does not latch")
     finally:
+        if conn4 is not None:
+            conn4.close()
         if p4 is not None:
             p4.stop()
         fwd_slow_replica.close()
@@ -2801,12 +2812,9 @@ def test_read_mode_routing(binary, tmp, args):
                     "SELECT v FROM read_mode_probe WHERE id=1 /* rm-race-rwin */")
                 check(ok and rows == [["from_replica"]],
                       "slow primary lets replica win race (%s)" % (rows,))
-                rec, _ = wait_record(
-                    p5, cookie5, "rm-race-rwin",
-                    lambda r: r.get("served_by") == "replica")
-                check(rec is not None and rec.get("served_by") == "replica" and
-                      rec.get("mysql_ms") == 0,
-                      "replica race winner records served_by=replica (%s)" % (rec,))
+                # The replica winner answers immediately; the next command must
+                # wait for the still-running primary branch (which also lets the
+                # deferred SQL record receive the real mysql_ms).
                 t0 = time.time()
                 ok2, rows2 = conn.query("SELECT 42 AS n")
                 elapsed = time.time() - t0
@@ -2815,6 +2823,14 @@ def test_read_mode_routing(binary, tmp, args):
                 check(elapsed >= 0.2,
                       "next command waits for in-flight primary branch (%.3fs)" %
                       elapsed)
+                rec, _ = wait_record(
+                    p5, cookie5, "rm-race-rwin",
+                    lambda r: r.get("served_by") == "replica")
+                check(rec is not None and rec.get("served_by") == "replica" and
+                      rec.get("mysql_ms") >= 200 and
+                      rec.get("replica_ms") > 0,
+                      "replica race winner records both primary and replica timings (%s)"
+                      % (rec,))
             finally:
                 conn.close()
             time.sleep(1.2)

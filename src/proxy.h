@@ -332,6 +332,29 @@ struct MirrorJob {
   uint64_t background_deadline_ms = 0;  // report missing after this
 };
 
+// A race-mode SQL record held until both branches (primary and replica) have
+// reported their completion time. The client reply is sent immediately by the
+// winning branch; the record is emitted once both timings are known so both
+// mysql_ms and replica_ms are accurate.
+struct PendingRaceRecord {
+  std::string sql;
+  std::string db;
+  uint64_t primary_token = 0;
+  uint64_t replica_token = 0;
+  uint64_t started_ms = 0;
+  bool has_primary_ms = false;
+  bool has_replica_ms = false;
+  uint64_t mysql_ms = 0;
+  uint64_t replica_ms = 0;
+  std::string status;
+  uint64_t affected_rows = 0;
+  std::string error;
+  std::string served_by;
+  int replica_attempts = 0;
+  int replica_success_attempt = 0;
+  std::string replica_first_error;
+};
+
 // Per-client protocol state machine. One command at a time; MySQL's result
 // gates the answer; 从库 never blocks the client beyond the join window.
 class ClientSession {
@@ -392,6 +415,10 @@ class ClientSession {
   void finish_race_answer(const QueryResult& result,
                           const std::string& served_by, uint64_t mysql_ms,
                           uint64_t replica_ms, const std::string& note);
+  void emit_race_record(const PendingRaceRecord& rec);
+  PendingRaceRecord* find_pending_race_by_replica(uint64_t token);
+  PendingRaceRecord* find_pending_race_by_primary(uint64_t token);
+  void finalize_pending_race_records(uint64_t now_ms);
   void abandon_direct_replica_route(const std::string& why);
   void maybe_abandon_direct_on_lock();
   void start_tx_read_mirror();
@@ -556,6 +583,7 @@ class ClientSession {
   int replica_fallback_attempts_ = 0;
   int replica_fallback_success_attempt_ = 0;
   std::string replica_fallback_first_error_;
+  uint64_t replica_fallback_ms_ = 0;
   // Race state: both branches run independently. The first successful branch
   // answers; failures wait for the other side. When the replica answers first,
   // race_primary_inflight_ keeps the next queued command from starting until
@@ -574,7 +602,9 @@ class ClientSession {
   int race_replica_attempts_ = 0;
   int race_replica_success_attempt_ = 0;
   std::string race_replica_first_error_;
+  uint64_t race_replica_token_ = 0;
   bool race_answered_ = false;
+  std::vector<PendingRaceRecord> pending_race_records_;
   QueryResult write_primary_;
   uint64_t write_primary_ms_ = 0;
   // Set when the primary worker produced an ON UPDATE-rewritten mirror SQL.
