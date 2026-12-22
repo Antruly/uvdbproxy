@@ -306,6 +306,7 @@ struct MirrorJob {
   int replica_attempts = 0;
   int replica_success_attempt = 0;
   std::string replica_first_error;
+  std::string read_mode;  // configured read policy when the job was created
   bool record_emitted = false;
   bool batch = false;
   std::vector<std::string> batch_sqls;
@@ -353,6 +354,7 @@ struct PendingRaceRecord {
   int replica_attempts = 0;
   int replica_success_attempt = 0;
   std::string replica_first_error;
+  std::string read_mode;
 };
 
 // Per-client protocol state machine. One command at a time; MySQL's result
@@ -444,7 +446,8 @@ class ClientSession {
                        const std::string& served_by = std::string("primary"),
                        int replica_attempts = 0,
                        int replica_success_attempt = 0,
-                       const std::string& replica_first_error = std::string());
+                       const std::string& replica_first_error = std::string(),
+                       const std::string& read_mode = std::string());
   void emit_skipped_batch(const std::vector<std::string>& sqls);
   void emit_job_record(const std::shared_ptr<MirrorJob>& job,
                        const std::string& status, uint64_t replica_ms,
@@ -553,6 +556,7 @@ class ClientSession {
   uint32_t next_stmt_id_ = 1;
   uint64_t token_seq_ = 0;
   uint64_t cmd_start_ms_ = 0;
+  std::string cmd_read_mode_;
   uint8_t multi_seq_ = 1;
   // Ordered catch-up queue: while the replica is locked, every client SQL
   // statement (SELECT/写/事务控制/OTHER) is recorded once as skipped in

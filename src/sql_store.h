@@ -30,6 +30,9 @@ struct SqlRecord {
   // Which upstream actually returned the client result: "primary" or "replica"
   // (empty for older rows / unset).
   std::string served_by;
+  // Configured read policy snapshot when the command started: primary/replica/race
+  // (empty for older rows / non-read statements).
+  std::string read_mode;
   std::string db;  // session current database when the statement ran
   int manual_skip = 0;  // 1 = operator marked this pending row skipped
   std::string tables;  // unit-separator joined table names (internal)

@@ -840,7 +840,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.41 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.42 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -993,7 +993,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.41 console and any existing
+  // `mirror` is kept as an alias so the 0.2.42 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1337,7 +1337,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.41 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.42 仅支持 mode=mirror_test\"}", "");
         return;
       }
     } else if (member.first == "read_mode") {
@@ -1377,7 +1377,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.41 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.42 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -2247,6 +2247,7 @@ void Dashboard::route_replica_pending(uvcpp::uvcpp_http_request& req,
        << ",\"mysql_ms\":" << row.record.mysql_ms
        << ",\"replica_ms\":" << row.record.replica_ms
        << ",\"affected_rows\":" << row.record.affected_rows
+       << ",\"read_mode\":" << json_quote(row.record.read_mode)
        << ",\"replica_attempts\":" << row.record.replica_attempts
        << ",\"replica_success_attempt\":"
        << row.record.replica_success_attempt
@@ -2968,6 +2969,7 @@ std::string record_to_json(const SqlRecordRow& row) {
      << ",\"error\":" << json_quote(row.record.error)
      << ",\"replica_engine\":" << json_quote(row.record.replica_engine)
      << ",\"served_by\":" << json_quote(row.record.served_by)
+     << ",\"read_mode\":" << json_quote(row.record.read_mode)
      << ",\"replica_attempts\":" << row.record.replica_attempts
      << ",\"replica_retried\":"
      << (row.record.replica_attempts > 1 ? "true" : "false")
@@ -3435,7 +3437,7 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
       std::ostringstream os;
       os << "id,ts,connection_id,kind,db,table_count,status,mysql_ms,replica_ms,"
             "diff_ms,faster_side,pct_faster,slower_ms,affected_rows,"
-            "replica_engine,served_by,error,compare_log,replica_attempts,"
+            "replica_engine,served_by,read_mode,error,compare_log,replica_attempts,"
             "replica_success_attempt,replica_first_error,sql\r\n";
       for (const SqlCompareRow& row : page.rows) {
         const SqlRecord& r = row.record;
@@ -3446,7 +3448,7 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
            << csv_field(row.faster_side) << "," << std::fixed
            << std::setprecision(2) << row.pct << "," << row.slower_ms << ","
            << r.affected_rows << "," << csv_field(r.replica_engine) << ","
-           << csv_field(r.served_by) << ","
+           << csv_field(r.served_by) << "," << csv_field(r.read_mode) << ","
            << csv_field(r.error) << "," << csv_field(compare_log_line(row))
            << "," << r.replica_attempts << ","
            << r.replica_success_attempt << ","
@@ -3658,7 +3660,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 
   std::ostringstream os;
   os << "{\"format\":\"uvdbproxy-analysis-export\",\"format_version\":1"
-     << ",\"proxy_version\":\"0.2.41\""
+     << ",\"proxy_version\":\"0.2.42\""
      << ",\"generated_at\":" << json_quote(iso_buf)
      << ",\"range\":" << json_quote(range)
      << ",\"notes\":["
@@ -3685,7 +3687,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
                                                              : "false")
      << ",\"problem_status\":"
      << (rows.total_problem_status > top_limit ? "true" : "false") << "}"
-     << ",\"proxy\":{\"version\":\"0.2.41\",\"mode\":" << json_quote(cfg.mode)
+     << ",\"proxy\":{\"version\":\"0.2.42\",\"mode\":" << json_quote(cfg.mode)
      << ",\"target_db\":" << json_quote(cfg.target_db)
      << ",\"sql_mode\":" << json_quote(cfg.sql_mode)
      << ",\"read_mode\":" << json_quote(cfg.read_mode)
@@ -4052,7 +4054,7 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     if (store->query(filter, &page, &err)) {
       std::ostringstream os;
       os << "id,ts,connection_id,kind,sql,table_count,status,mysql_ms,"
-            "replica_ms,affected_rows,error,replica_engine,served_by,"
+            "replica_ms,affected_rows,error,replica_engine,served_by,read_mode,"
             "replica_attempts,replica_success_attempt,replica_first_error\r\n";
       for (const auto& row : page.records) {
         const SqlRecord& r = row.record;
@@ -4061,7 +4063,8 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
            << r.table_count << "," << csv_field(r.status) << "," << r.mysql_ms
            << "," << r.replica_ms << "," << r.affected_rows << ","
            << csv_field(r.error) << "," << csv_field(r.replica_engine) << ","
-           << csv_field(r.served_by) << "," << r.replica_attempts << ","
+           << csv_field(r.served_by) << "," << csv_field(r.read_mode) << ","
+           << r.replica_attempts << ","
            << r.replica_success_attempt << ","
            << csv_field(r.replica_first_error) << "\r\n";
       }

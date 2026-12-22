@@ -2598,6 +2598,7 @@
         { label: '从库耗时', value: primaryErrOnly ? '—（未执行）' : (r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms))))) },
         { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : (primaryErrOnly ? '未执行（主库执行失败）' : (r.status === 'error' ? '从库执行失败' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)))) },
         { label: '从库尝试', value: replicaAttemptSummary(r) },
+        { label: '读策略', value: r.read_mode || '—（旧记录）' },
         ...(r.replica_first_error ? [{ label: '首次从库错误', value: r.replica_first_error }] : []),
         { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
         { label: '影响行数', value: r.affected_rows }
@@ -3756,7 +3757,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.41 运行模式仍仅支持 mirror_test，读策略可在代理运行中随时切换并立即生效', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.42 运行模式仍仅支持 mirror_test，读策略可在代理运行中随时切换并立即生效', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }

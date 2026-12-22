@@ -290,7 +290,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.41") != std::string::npos);
+                       "in 0.2.42") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -962,6 +962,7 @@ void test_sql_served_by_store() {
     CHECK_EQ(page.records[0].record.replica_attempts, 0);
     CHECK_EQ(page.records[0].record.replica_success_attempt, 0);
     CHECK(page.records[0].record.replica_first_error.empty());
+    CHECK(page.records[0].record.read_mode.empty());
     SqlRecord p = page.records[0].record;
     p.sql = "SELECT via_primary";
     p.served_by = "primary";
@@ -972,6 +973,7 @@ void test_sql_served_by_store() {
     r.replica_attempts = 2;
     r.replica_success_attempt = 2;
     r.replica_first_error = "2003: connect failed";
+    r.read_mode = "race";
     store.enqueue(r);
     SqlRecord skipped = r;
     skipped.sql = "SELECT pending";
@@ -997,6 +999,7 @@ void test_sql_served_by_store() {
     CHECK_EQ(page.records[0].record.replica_success_attempt, 2);
     CHECK_EQ(page.records[0].record.replica_first_error,
              std::string("2003: connect failed"));
+    CHECK_EQ(page.records[0].record.read_mode, std::string("race"));
     filter.served_by = "primary";
     CHECK(store.query(filter, &page, &err));
     CHECK_EQ(page.total, static_cast<int64_t>(2));

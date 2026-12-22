@@ -1209,7 +1209,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.41 only speaks mysql_native_password. A client that asks for another
+  // 0.2.42 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1318,7 +1318,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.41; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.42; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1430,7 +1430,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.41");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.42");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1443,7 +1443,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.41");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.42");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1454,7 +1454,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.41 "
+                "this command is not supported by uvdbproxy 0.2.42 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1515,6 +1515,7 @@ void ClientSession::start_command() {
     return allow;
   };
   cmd_start_ms_ = now_ms();
+  cmd_read_mode_ = ctx_->cfg().read_mode;
   cmd_backlog_track_ =
       (cmd_.kind == QueuedCommand::Kind::kQuery ||
        cmd_.kind == QueuedCommand::Kind::kInitDb) &&
@@ -1839,7 +1840,7 @@ void ClientSession::emit_race_record(const PendingRaceRecord& rec) {
   emit_sql_record(rec.sql, rec.status, rec.mysql_ms, rec.replica_ms,
                   rec.affected_rows, rec.error, rec.db, true, rec.served_by,
                   rec.replica_attempts, rec.replica_success_attempt,
-                  rec.replica_first_error);
+                  rec.replica_first_error, rec.read_mode);
 }
 
 PendingRaceRecord* ClientSession::find_pending_race_by_replica(uint64_t token) {
@@ -1904,6 +1905,7 @@ void ClientSession::finish_race_answer(const QueryResult& result,
   rec.replica_attempts = race_replica_attempts_;
   rec.replica_success_attempt = race_replica_success_attempt_;
   rec.replica_first_error = race_replica_first_error_;
+  rec.read_mode = cmd_read_mode_;
   if (rec.has_primary_ms && rec.has_replica_ms) {
     emit_race_record(rec);
   } else {
@@ -2901,6 +2903,7 @@ void ClientSession::start_tx_buffer_replay(const std::string& label) {
 // --- mirror scheduling ----------------------------------------------------
 
 void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
+  if (job && job->read_mode.empty()) job->read_mode = cmd_read_mode_;
   if (ctx_->wodenbase_failed() || job->aborted) {
     job->aborted = true;
     emit_job_record(job, "error", 0, "aborted");
@@ -3921,7 +3924,8 @@ void ClientSession::emit_sql_record(const std::string& sql,
                                     const std::string& served_by,
                                     int replica_attempts,
                                     int replica_success_attempt,
-                                    const std::string& replica_first_error) {
+                                    const std::string& replica_first_error,
+                                    const std::string& read_mode) {
   if (!force && cmd_backlog_track_ && cmd_primary_success_ &&
       (status == "success" || status == "skipped")) {
     // The command started while the replica was locked. Its normal per-branch
@@ -3947,6 +3951,7 @@ void ClientSession::emit_sql_record(const std::string& sql,
   rec.replica_attempts = replica_attempts;
   rec.replica_success_attempt = replica_success_attempt;
   rec.replica_first_error = replica_first_error;
+  rec.read_mode = read_mode.empty() ? cmd_read_mode_ : read_mode;
   rec.db = db_override.empty() ? current_db_ : db_override;
   {
     const std::vector<std::string> names = SqlStore::table_names(sql);
@@ -3998,6 +4003,7 @@ void ClientSession::emit_job_record(const std::shared_ptr<MirrorJob>& job,
   rec.replica_attempts = job->replica_attempts;
   rec.replica_success_attempt = job->replica_success_attempt;
   rec.replica_first_error = job->replica_first_error;
+  rec.read_mode = job->read_mode.empty() ? cmd_read_mode_ : job->read_mode;
   rec.db = current_db_;
   {
     const std::vector<std::string> names = SqlStore::table_names(job->sql);

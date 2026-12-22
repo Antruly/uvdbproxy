@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.41.
+"""Integration tests for uvdbproxy 0.2.42.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -801,7 +801,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.41" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.42" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -2162,6 +2162,8 @@ def test_replica_connection_retry(binary, tmp, args):
               "2003" in rec.get("replica_first_error", ""),
               "retry success record identifies attempt #2 and first error (%s)"
               % (rec,))
+        check(rec is not None and rec.get("read_mode") == "primary",
+              "record captures configured read_mode (%s)" % (rec,))
         check(fwd.failed - failed_before == 1,
               "exactly one failed replica connection before retry succeeds (%d)"
               % (fwd.failed - failed_before))
@@ -2504,7 +2506,8 @@ def test_read_mode_routing(binary, tmp, args):
         want_side = "primary" if rows == [["from_primary"]] else "replica"
         rec, _ = wait_record(p, cookie, "rm-race-basic",
                              lambda r: r.get("served_by") == want_side)
-        check(rec is not None and rec.get("served_by") == want_side,
+        check(rec is not None and rec.get("served_by") == want_side and
+              rec.get("read_mode") == "race",
               "race mode records served_by matching the returned side (%s)" % (rec,))
 
         # Replica fails (missing table) while primary succeeds: replica error
