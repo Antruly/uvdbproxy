@@ -982,6 +982,13 @@
               <option value="365d">最近一年</option>
               <option value="all">全部</option>
             </select>
+            <select class="filter" id="aPerSql" aria-label="同类 SQL 上限" title="按 SQL 模板归一（忽略字符串/数值字面量），同类最多展示指定条数，避免相同 SQL 不同查询值刷屏；适用于慢 SQL 排行与主从耗时比对">
+              <option value="3" selected>同类仅 3 条</option>
+              <option value="1">同类仅 1 条</option>
+              <option value="5">同类仅 5 条</option>
+              <option value="10">同类仅 10 条</option>
+              <option value="0">同类不限</option>
+            </select>
             <button class="btn" id="analysisExport" title="导出当前时间范围的数据分析 JSON 分析包：含主/从分析汇总、完整 SQL、主从耗时比对、Wodenbase 慢 SQL 候选、问题状态记录与涉及表结构">导出分析包</button>
             <button class="btn primary" id="analysisRefresh">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>刷新
@@ -2531,7 +2538,9 @@
     $('aP50Label').textContent = 'P50 ' + sideName + '耗时';
     $('aP95Label').textContent = 'P95 ' + sideName + '耗时';
     $('aMaxLabel').textContent = '最大' + sideName + '耗时';
-    $('aSlowDesc').textContent = '按' + sideName + '执行耗时 · 点击行查看详情';
+    $('aSlowDesc').textContent = '按' + sideName + '执行耗时' +
+      (Number(src.per_sql_limit) > 0 ? ' · 同类每类≤' + src.per_sql_limit + '条' : '') +
+      ' · 点击行查看详情';
     $('aSlowSideHead').textContent = sideName;
     $('aP50').textContent = formatMs(src.p50_ms);
     $('aP95').textContent = formatMs(src.p95_ms);
@@ -2609,8 +2618,11 @@
   let currentAnalysis = null;
   async function loadAnalysis() {
     const range = $('aRange').value || 'today';
+    const perSqlEl = $('aPerSql');
+    const perSql = perSqlEl ? String(perSqlEl.value || '0') : '0';
     try {
-      const a = await api('/api/analysis?range=' + encodeURIComponent(range));
+      const a = await api('/api/analysis?range=' + encodeURIComponent(range) +
+        '&per_sql_limit=' + encodeURIComponent(perSql));
       currentAnalysis = a;
       renderAnalytics(a);
     } catch (e) {
@@ -2690,6 +2702,7 @@
     setIf('cmpMinMs', 'min_ms');
     setIf('cmpMaxMs', 'max_ms');
     setIf('cmpQ', 'q');
+    setIf('aPerSql', 'per_sql_limit');
     p.set('limit', '200');
     return p.toString();
   }
@@ -2776,7 +2789,8 @@
     body.querySelectorAll('.cmp-check').forEach(cb => cb.addEventListener('change', updateCompareSelectionNote));
     const note = $('cmpNote');
     const basisText = ($('cmpBasis').selectedOptions[0] || {}).textContent || '较慢方';
-    note.setAttribute('data-base', '当前阈值：快出 ≥ ' + ($('cmpMinPct').value || '0') + '% 且 差值 ≥ ' + ($('cmpMinDiff').value || '0') + ' ms；延时基准 ' + basisText + '；导出 CSV 含完整 SQL 与比对日志');
+    const perSqlCap = Number(d.per_sql_limit) || 0;
+    note.setAttribute('data-base', '当前阈值：快出 ≥ ' + ($('cmpMinPct').value || '0') + '% 且 差值 ≥ ' + ($('cmpMinDiff').value || '0') + ' ms；延时基准 ' + basisText + '；导出 CSV 含完整 SQL 与比对日志' + (perSqlCap > 0 ? '；同类 SQL 每类最多 ' + perSqlCap + ' 条' : ''));
     updateCompareSelectionNote();
   }
   async function loadCompare() {
@@ -4830,7 +4844,8 @@
   });
 
   $('analysisRefresh').addEventListener('click', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
-  $('aRange').addEventListener('change', () => { loadCompare(); loadChart(); loadManualHistory(); });
+  $('aRange').addEventListener('change', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
+  if ($('aPerSql')) $('aPerSql').addEventListener('change', () => { loadAnalysis(); loadCompare(); });
   if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis) renderAnalytics(currentAnalysis); });
   if ($('analysisExport')) $('analysisExport').addEventListener('click', exportAnalysisBundle);
   if ($('cmpApply')) $('cmpApply').addEventListener('click', loadCompare);

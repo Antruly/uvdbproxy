@@ -10,6 +10,8 @@
 - 配置 API 与控制台支持运行中切换 `read_mode` 并立即生效（不触发会话上游连接重置/当前库重置），`/api/status` 新增 `read_mode` 与 `effective_read_mode`（锁定或关闭时为 `primary`）；设置页代理设置与代理控制卡片显示当前/生效读策略并提供快捷切换。
 - SQL 记录新增 `served_by` 字段（`primary`/`replica`/空），旧 SQLite 库自动 `ALTER TABLE` 迁移；`/api/sql` 支持 `served_by=` 过滤，详情 JSON 与 CSV 导出包含该字段；数据列表与详情显示「主库返回 / 从库返回」标签并新增来源筛选，重置筛选会清空来源。
 - 版本号升级至 0.2.41，补充单元测试与真实 MySQL 主从集成测试（读策略切换、连接失败回退、锁定/恢复、竞速先后与失败不抢答、来源过滤/导出/迁移）。
+- 数据分析新增「同类仅 3 条」筛选（`/api/analysis` 与 `/api/analysis/compare` 的 `per_sql_limit=3/1/5/10/0`，默认页面 3、接口 0 兼容）：`SqlStore::sql_fingerprint` 将字符串/数值字面量归一为 `?`、忽略空白/注释/大小写差异，按 SQL 模板对慢 SQL 排行和主从耗时比对每类最多返回指定条数；比对分页 `total`、缓存键、CSV 导出同步支持，页面顶部新增下拉框并在摘要/备注显示当前每类上限。
+- 写入时间字段同步加强：单表 `UPDATE` 的 `update_time=NOW()` / `CURRENT_TIMESTAMP` 显式时钟赋值及无 WHERE 的 UPDATE 也会在主库执行后回读主库实际值并改写镜像 SQL；单行 `INSERT` 的省略 `DEFAULT CURRENT_TIMESTAMP` / `ON UPDATE` 列、显式 `DEFAULT` / `NOW()` 时间值同样回读主库结果并写入镜像 SQL（按主库自增 ID 或主键定位），避免两库各自执行时钟跨秒导致 1 秒差异。多行 INSERT、ODKU 更新/多表 UPDATE 仍保持原 SQL，待后续扩展。
 
 ## 0.2.40 — 2026-12-21
 

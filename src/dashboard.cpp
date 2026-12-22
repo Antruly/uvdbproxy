@@ -3057,6 +3057,8 @@ SqlCompareFilter parse_compare_filter(const std::string& url) {
       f.latency_basis != "replica" && f.latency_basis != "slow") {
     f.latency_basis = "slow";
   }
+  const uint64_t per_sql = query_u64(url, "per_sql_limit", 0);
+  f.per_sql_limit = per_sql > 100 ? 100 : static_cast<int>(per_sql);
   f.min_pct = query_double(url, "min_pct", 0.0);
   f.min_diff_ms = query_u64(url, "min_diff_ms", 0);
   f.min_ms = query_u64(url, "min_ms", 0);
@@ -3088,7 +3090,7 @@ std::string compare_filter_key(const SqlCompareFilter& f) {
   os << f.range << "|" << f.kind << "|" << f.status << "|" << f.q << "|"
      << f.faster << "|" << f.latency_basis << "|" << f.min_pct << "|"
      << f.min_diff_ms << "|" << f.min_ms << "|" << f.max_ms << "|"
-     << f.limit << "|" << f.offset << "|";
+     << f.per_sql_limit << "|" << f.limit << "|" << f.offset << "|";
   for (int64_t id : f.ids) os << id << ",";
   return os.str();
 }
@@ -3211,7 +3213,10 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   const std::string range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
-  const std::string key = "analysis|" + range;
+  const uint64_t per_sql_raw = query_u64(req.url, "per_sql_limit", 0);
+  const int per_sql_limit = per_sql_raw > 100 ? 100 : static_cast<int>(per_sql_raw);
+  const std::string key =
+      "analysis|" + range + "|" + std::to_string(per_sql_limit);
   if (store != nullptr && store->is_open()) {
     const int64_t max_id = store->max_record_id();
     {
@@ -3225,7 +3230,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
     }
     SqlAnalysis a;
     std::string err;
-    if (!store->analyze(range, &a, &err)) {
+    if (!store->analyze(range, &a, &err, per_sql_limit)) {
       send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
       return;
     }
@@ -3241,6 +3246,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
       const uint64_t max_ms = replica ? a.replica_max_ms : a.max_ms;
       const auto& top = replica ? a.replica_top_slow : a.top_slow;
       os << "{\"total\":" << total
+         << ",\"per_sql_limit\":" << per_sql_limit
          << ",\"status_counts\":{\"success\":" << status[0]
          << ",\"inconsistent\":" << status[1]
          << ",\"row_order\":" << status[2]
@@ -3271,6 +3277,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
     };
     std::ostringstream os;
     os << "{\"ok\":true,\"range\":" << json_quote(range)
+       << ",\"per_sql_limit\":" << per_sql_limit
        << ",\"total\":" << a.total
        << ",\"status_counts\":{\"success\":" << a.status_counts[0]
        << ",\"inconsistent\":" << a.status_counts[1]
@@ -3313,6 +3320,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   }
   std::ostringstream os;
   os << "{\"ok\":true,\"range\":" << json_quote(range)
+     << ",\"per_sql_limit\":" << per_sql_limit
      << ",\"total\":0,\"status_counts\":{\"success\":0,\"inconsistent\":0,"
         "\"row_order\":0,\"error\":0,\"skipped\":0,\"tolerated\":0},"
         "\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,\"INSERT\":0,\"DELETE\":0,"
@@ -3361,7 +3369,9 @@ void Dashboard::route_analysis_compare(uvcpp::uvcpp_http_request& req,
   std::ostringstream os;
   os << "{\"ok\":true,\"cache_hit\":false,\"max_id\":" << max_id
      << ",\"total\":" << page.total << ",\"limit\":" << filter.limit
-     << ",\"offset\":" << filter.offset << ",\"records\":[";
+     << ",\"offset\":" << filter.offset
+     << ",\"per_sql_limit\":" << filter.per_sql_limit
+     << ",\"records\":[";
   for (std::size_t i = 0; i < page.rows.size(); ++i) {
     if (i) os << ",";
     os << compare_row_to_json(page.rows[i]);

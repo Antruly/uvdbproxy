@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -222,6 +223,33 @@ std::string quote_ident(const std::string& name) {
   return out;
 }
 
+// True when the SET expression asks the server to evaluate its own clock
+// (NOW()/CURRENT_TIMESTAMP/...). Such assignments must be taken from the
+// primary's resulting row; deterministic literals stay untouched.
+bool is_current_time_expr(const std::string& expr) {
+  std::string s;
+  for (char c : expr) {
+    if (!std::isspace(static_cast<unsigned char>(c))) {
+      s.push_back(static_cast<char>(
+          std::tolower(static_cast<unsigned char>(c))));
+    }
+  }
+  if (s.empty()) return false;
+  const std::size_t open = s.find('(');
+  std::string name = s;
+  if (open != std::string::npos) {
+    if (s.back() != ')' || open + 1 >= s.size()) return false;
+    const std::string inside = s.substr(open + 1, s.size() - open - 2);
+    for (char c : inside) {
+      if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
+    name = s.substr(0, open);
+  }
+  return name == "now" || name == "current_timestamp" || name == "localtime" ||
+         name == "localtimestamp" || name == "sysdate" ||
+         name == "utc_timestamp";
+}
+
 }  // namespace
 
 bool build_on_update_update_sql(UpstreamConnection& primary, const Config& cfg,
@@ -238,48 +266,64 @@ bool build_on_update_update_sql(UpstreamConnection& primary, const Config& cfg,
   std::size_t p = 7;
   // Reject UPDATE modifiers and multi-table updates; only the common
   // single-table shape is rewritten.
-  while (p < sql.size() && std::isspace(static_cast<unsigned char>(sql[p]))) ++p;
+  while (p < trimmed.size() &&
+         std::isspace(static_cast<unsigned char>(trimmed[p]))) {
+    ++p;
+  }
   std::string table;
   if (!read_identifier(trimmed, &p, &table)) return false;
   {
     std::size_t q = p;
-    while (q < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[q]))) ++q;
-    if (q < trimmed.size() && (trimmed[q] == ',' || trimmed[q] == '.')) return false;
+    while (q < trimmed.size() &&
+           std::isspace(static_cast<unsigned char>(trimmed[q]))) {
+      ++q;
+    }
+    if (q < trimmed.size() &&
+        (trimmed[q] == ',' || trimmed[q] == '.' || trimmed[q] == '`')) {
+      return false;
+    }
   }
   const std::size_t set_pos = find_top_level_word(trimmed, p, "set");
-  const std::size_t where_pos = find_top_level_word(trimmed, set_pos == std::string::npos ? p : set_pos + 3, "where");
-  if (set_pos == std::string::npos || where_pos == std::string::npos ||
-      where_pos <= set_pos) {
-    return false;
-  }
+  if (set_pos == std::string::npos) return false;
+  const std::size_t where_pos =
+      find_top_level_word(trimmed, set_pos + 3, "where");
+  const bool has_where = where_pos != std::string::npos && where_pos > set_pos;
+  const std::size_t set_end = has_where ? where_pos : trimmed.size();
   // Reject JOIN / multi-table syntax before SET.
-  if (find_top_level_word(trimmed, p, "join") != std::string::npos &&
-      find_top_level_word(trimmed, p, "join") < set_pos) {
-    return false;
-  }
-  if (trimmed.find(',', p) < set_pos &&
-      find_top_level_word(trimmed, p, "join") != std::string::npos) {
+  const std::size_t join_pos = find_top_level_word(trimmed, p, "join");
+  if (join_pos != std::string::npos && join_pos < set_pos) return false;
+  if (trimmed.find(',', p) < set_pos && join_pos != std::string::npos) {
     return false;
   }
 
   const std::string set_clause =
-      trimmed.substr(set_pos + 3, where_pos - (set_pos + 3));
-  const std::string where_clause = trimmed.substr(where_pos);  // includes WHERE
-  if (trim_copy(where_clause).size() <= 5) return false;
-  if (find_top_level_word(trimmed, where_pos, "limit") != std::string::npos ||
-      find_top_level_word(trimmed, where_pos, "order") != std::string::npos) {
+      trimmed.substr(set_pos + 3, set_end - (set_pos + 3));
+  const std::string where_clause =
+      has_where ? trimmed.substr(where_pos) : std::string();
+  if (has_where && trim_copy(where_clause).size() <= 5) return false;
+  const std::size_t clause_check = has_where ? where_pos : set_pos + 3;
+  if (find_top_level_word(trimmed, clause_check, "limit") != std::string::npos ||
+      find_top_level_word(trimmed, clause_check, "order") != std::string::npos) {
     return false;
   }
 
-  // Columns explicitly assigned by the application win; never overwrite them.
-  std::set<std::string> assigned;
+  // Parse SET assignments. Deterministic literals win; clock expressions
+  // (NOW()/CURRENT_TIMESTAMP) and unassigned ON UPDATE columns are read back
+  // from the primary so the replica gets the exact same value.
+  std::map<std::string, std::string> assigned_expr;
   std::vector<std::string> parts;
   split_top_level(set_clause, ',', &parts);
+  if (parts.empty()) return false;
   for (const std::string& part : parts) {
     std::size_t q = 0;
-    while (q < part.size() && std::isspace(static_cast<unsigned char>(part[q]))) ++q;
+    while (q < part.size() &&
+           std::isspace(static_cast<unsigned char>(part[q]))) {
+      ++q;
+    }
     std::string col;
-    if (read_identifier(part, &q, &col)) assigned.insert(lower_copy(col));
+    if (read_identifier(part, &q, &col)) {
+      assigned_expr[lower_copy(col)] = trim_copy(part.substr(q));
+    }
   }
 
   const std::string use_db =
@@ -291,30 +335,35 @@ bool build_on_update_update_sql(UpstreamConnection& primary, const Config& cfg,
     if (err != nullptr) *err = "SHOW COLUMNS failed: " + cols.error_message;
     return false;
   }
-  std::vector<std::string> on_update;
+  std::vector<std::string> targets;
   for (const Row& row : cols.rows) {
     if (row.cells.size() < 6) continue;
     const std::string field = row.cells[0].value;
     const std::string type = lower_copy(row.cells[1].value);
     const std::string extra = lower_copy(row.cells[5].value);
-    if (extra.find("on update") == std::string::npos) continue;
-    if (type.find("timestamp") == std::string::npos &&
-        type.find("datetime") == std::string::npos) {
+    const bool time_type =
+        type.find("timestamp") != std::string::npos ||
+        type.find("datetime") != std::string::npos;
+    if (!time_type) continue;
+    const auto it = assigned_expr.find(lower_copy(field));
+    if (it != assigned_expr.end()) {
+      if (is_current_time_expr(it->second)) targets.push_back(field);
       continue;
     }
-    if (assigned.count(lower_copy(field)) != 0) continue;
-    on_update.push_back(field);
+    if (extra.find("on update") != std::string::npos) targets.push_back(field);
   }
-  if (on_update.empty()) return false;
+  if (targets.empty()) return false;
 
-  // MySQL assigns one statement timestamp to all changed rows. Read one
-  // updated row's values from the primary; no row means no rewrite.
+  // Read the primary's resulting value for every target column. No row means
+  // the statement did not touch a row (caller already checks affected_rows).
   std::string select = "SELECT ";
-  for (std::size_t i = 0; i < on_update.size(); ++i) {
+  for (std::size_t i = 0; i < targets.size(); ++i) {
     if (i) select += ",";
-    select += quote_ident(on_update[i]);
+    select += quote_ident(targets[i]);
   }
-  select += " FROM " + quote_ident(table) + " " + where_clause + " LIMIT 1";
+  select += " FROM " + quote_ident(table);
+  if (has_where) select += " " + where_clause;
+  select += " LIMIT 1";
   QueryResult vals = primary.run_query(select, use_db, nullptr);
   if (!vals.ok || vals.rows.empty()) {
     if (err != nullptr && !vals.ok) {
@@ -323,21 +372,43 @@ bool build_on_update_update_sql(UpstreamConnection& primary, const Config& cfg,
     return false;
   }
   const Row& row = vals.rows[0];
-  if (row.cells.size() < on_update.size()) return false;
+  if (row.cells.size() < targets.size()) return false;
 
-  std::string out = trimmed.substr(0, where_pos);
-  while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
-    out.pop_back();
-  }
-  for (std::size_t i = 0; i < on_update.size(); ++i) {
-    out += ", " + quote_ident(on_update[i]) + "=";
-    if (row.cells[i].is_null) {
-      out += "NULL";
-    } else {
-      out += "'" + primary.escape_string(row.cells[i].value) + "'";
+  std::map<std::string, std::string> literals;
+  for (std::size_t i = 0; i < targets.size(); ++i) {
+    std::string literal = "NULL";
+    if (!row.cells[i].is_null) {
+      literal = "'" + primary.escape_string(row.cells[i].value) + "'";
     }
+    literals[lower_copy(targets[i])] = literal;
   }
-  out += " " + trimmed.substr(where_pos);
+
+  std::string new_set;
+  std::set<std::string> replaced;
+  for (const std::string& part : parts) {
+    std::string out_part = trim_copy(part);
+    std::size_t q = 0;
+    std::string col;
+    if (read_identifier(part, &q, &col)) {
+      const std::string key = lower_copy(col);
+      const auto it = literals.find(key);
+      if (it != literals.end()) {
+        out_part = quote_ident(col) + "=" + it->second;
+        replaced.insert(key);
+      }
+    }
+    if (!new_set.empty()) new_set += ", ";
+    new_set += out_part;
+  }
+  for (std::size_t i = 0; i < targets.size(); ++i) {
+    const std::string key = lower_copy(targets[i]);
+    if (replaced.count(key) != 0) continue;
+    if (!new_set.empty()) new_set += ", ";
+    new_set += quote_ident(targets[i]) + "=" + literals[key];
+  }
+
+  std::string out = trimmed.substr(0, set_pos + 3) + " " + new_set;
+  if (has_where) out += " " + where_clause;
   if (rewritten != nullptr) *rewritten = std::move(out);
   return true;
 }

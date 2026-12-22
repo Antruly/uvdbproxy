@@ -992,6 +992,63 @@ void test_sql_served_by_store() {
   rmdir(dir.c_str());
 }
 
+void test_sql_analysis_per_template() {
+  const std::string a = SqlStore::sql_fingerprint(
+      "SELECT * FROM t WHERE id = 1 AND name = 'alice'");
+  const std::string b = SqlStore::sql_fingerprint(
+      "select  *\nfrom t where id=42 and name = 'bob' -- comment");
+  CHECK_EQ(a, b);
+  CHECK(SqlStore::sql_fingerprint(
+            "SELECT * FROM t WHERE id = ?") ==
+        SqlStore::sql_fingerprint("SELECT * FROM t WHERE id=99"));
+  CHECK(SqlStore::sql_fingerprint("SELECT * FROM t WHERE other = 1") != a);
+  CHECK_EQ(SqlStore::sql_fingerprint("UPDATE t SET v=1.5e2 WHERE id=0x10"),
+           SqlStore::sql_fingerprint("UPDATE t SET v=3 WHERE id=16"));
+
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    for (int i = 0; i < 7; ++i) {
+      SqlRecord r;
+      r.ts = "2026-12-15T00:00:0" + std::to_string(i) + ".000Z";
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.table_count = 1;
+      r.status = "success";
+      r.sql = i < 5
+                  ? ("SELECT * FROM t WHERE id=" + std::to_string(i))
+                  : ("SELECT * FROM u WHERE id=" + std::to_string(i));
+      r.mysql_ms = 10 + static_cast<uint64_t>(i);
+      r.replica_ms = 100 + static_cast<uint64_t>(i) * 10;
+      store.enqueue(r);
+    }
+    store.flush();
+    SqlCompareFilter f;
+    f.range = "all";
+    SqlComparePage page;
+    CHECK(store.compare_query(f, 0, 0, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(7));
+    f.per_sql_limit = 3;
+    CHECK(store.compare_query(f, 0, 0, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(5));
+    CHECK_EQ(page.rows.size(), static_cast<std::size_t>(5));
+    SqlAnalysis a_limited;
+    CHECK(store.analyze("all", &a_limited, &err, 3));
+    CHECK_EQ(a_limited.top_slow.size(), static_cast<std::size_t>(5));
+    SqlAnalysis a_all;
+    CHECK(store.analyze("all", &a_all, &err, 0));
+    CHECK_EQ(a_all.top_slow.size(), static_cast<std::size_t>(7));
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1012,6 +1069,7 @@ int main() {
   test_sql_backlog_store();
   test_sql_pending_cutoff();
   test_sql_served_by_store();
+  test_sql_analysis_per_template();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

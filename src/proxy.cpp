@@ -295,7 +295,7 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
             }
           }
           if (it->rewrite_insert && it->result.ok &&
-              it->result.last_insert_id > 0 && it->result.affected_rows > 0) {
+              it->result.affected_rows > 0) {
             std::string rewritten;
             std::string rewrite_err;
             if (build_auto_increment_insert_sql(*it->conn, it->config, it->sql,

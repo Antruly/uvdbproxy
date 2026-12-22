@@ -112,6 +112,7 @@ struct SqlCompareFilter {
   uint64_t max_ms = 0;      // latency basis upper bound (0 = unset)
   std::string faster;       // "" | "primary" (primary faster) | "replica"
   std::string latency_basis;  // "slow" | "fast" | "primary" | "replica"
+  int per_sql_limit = 0;      // 0 = unlimited; else max rows per SQL fingerprint
   std::vector<int64_t> ids;   // optional explicit record ids
   int limit = 100;
   int offset = 0;
@@ -212,7 +213,8 @@ class SqlStore {
 
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
              std::string* err);
-  bool analyze(const std::string& range, SqlAnalysis* out, std::string* err);
+  bool analyze(const std::string& range, SqlAnalysis* out, std::string* err,
+               int per_sql_limit = 0);
   int64_t max_record_id();
   // Comparison rows where both primary and replica executed and timings are
   // positive. `after_id` is used by incremental UI caches.
@@ -283,6 +285,10 @@ class SqlStore {
   static std::string classify_kind(const std::string& sql);
   static int count_tables(const std::string& sql);
   static std::vector<std::string> table_names(const std::string& sql);
+  // Normalizes a statement into a SQL-template fingerprint (literals -> ?,
+  // whitespace/comments collapsed, keywords/identifiers lower-cased) so the
+  // analytics UI can cap repeated statements with different query values.
+  static std::string sql_fingerprint(const std::string& sql);
   // Masks quoted credentials after IDENTIFIED ... BY / PASSWORD = / PASSWORD(...).
   static std::string sanitize_sql(const std::string& sql);
   // Truncates without splitting a UTF-8 code point.
@@ -293,7 +299,7 @@ class SqlStore {
   void write_batch(const std::vector<SqlRecord>& batch);
   bool ensure_schema(sqlite3* db, std::string* err);
   bool analyze_locked(const std::string& range, SqlAnalysis* out,
-                      std::string* err);
+                      std::string* err, int per_sql_limit = 0);
 
   std::string path_;
   sqlite3* write_db_ = nullptr;

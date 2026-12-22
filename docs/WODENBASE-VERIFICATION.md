@@ -122,11 +122,8 @@ after fix:  updated_at/updated_dt: MySQL=2026-12-16 03:23:28
             显式更新时间:        MySQL/Wodenbase 都是 2020-01-01 00:00:00
 ```
 
-当前实现只改写**带 WHERE 的单表 UPDATE**；`ON UPDATE` 列如果在 SET 中已显式赋值则不覆盖。
-`UPDATE` 无 WHERE、带 ORDER BY/LIMIT、别名/多表 UPDATE 仍未改写。另一个独立观察：
-INSERT 的 `DEFAULT CURRENT_TIMESTAMP` 如果跨秒执行，两边仍可能相差 1 秒（本次实测 insert 时
-看到 `updated_at` 26 vs 27）；这不属于 ON UPDATE 改写路径，后续需要在写入后统一回填或采用
-其他机制。
+当前实现覆盖**单表 UPDATE**（带或不带 WHERE；`ON UPDATE` 列未赋值，或显式赋值为 `NOW()` / `CURRENT_TIMESTAMP` 等时钟表达式时，回读主库结果并改写为字面量；显式字面量赋值保持原样）以及**单行普通 INSERT**（省略的 `DEFAULT CURRENT_TIMESTAMP` / `ON UPDATE` 时间列或显式 `DEFAULT` / 时钟表达式，按主库自增 ID 或主键回读主库值并显式写入镜像 SQL）。
+仍有限制：多行 INSERT、`INSERT ... ON DUPLICATE KEY UPDATE` 更新已有行、`REPLACE`、带 ORDER BY/LIMIT 的 UPDATE、别名/多表 UPDATE、`INSERT ... SET` 不保证同步时间；这类语句如果跨秒执行，两边时间字段仍可能相差 1 秒。实时测试（2026-12-22）已覆盖 UPDATE 显式 `NOW()`、UPDATE 自动 ON UPDATE、省略时间列的单行 INSERT 默认时间、显式 `NOW()` INSERT，均与 MySQL 一致。
 
 ## 其他未覆盖项实测结果
 

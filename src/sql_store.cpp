@@ -366,6 +366,182 @@ std::string SqlStore::classify_kind(const std::string& sql) {
   return "OTHER";
 }
 
+std::string SqlStore::sql_fingerprint(const std::string& sql) {
+  std::string out;
+  out.reserve(sql.size());
+  auto is_ident = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+  };
+  auto push_space = [&]() {
+    if (!out.empty() && out.back() != ' ') out.push_back(' ');
+  };
+  const std::size_t n = sql.size();
+  std::size_t i = 0;
+  while (i < n) {
+    const char c = sql[i];
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      push_space();
+      ++i;
+      continue;
+    }
+    if (c == '-' && i + 1 < n && sql[i + 1] == '-' &&
+        (i + 2 >= n || std::isspace(static_cast<unsigned char>(sql[i + 2])))) {
+      while (i < n && sql[i] != '\n') ++i;
+      push_space();
+      continue;
+    }
+    if (c == '#') {
+      while (i < n && sql[i] != '\n') ++i;
+      push_space();
+      continue;
+    }
+    if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+      const std::size_t end = sql.find("*/", i + 2);
+      i = end == std::string::npos ? n : end + 2;
+      push_space();
+      continue;
+    }
+    if (c == '\'' || c == '"') {
+      const char quote = c;
+      ++i;
+      while (i < n) {
+        if (sql[i] == '\\' && quote == '\'') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] == quote) {
+          if (i + 1 < n && sql[i + 1] == quote) {
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        ++i;
+      }
+      out.push_back('?');
+      continue;
+    }
+    if (c == '`') {
+      ++i;
+      out.push_back('`');
+      while (i < n) {
+        if (sql[i] == '`') {
+          if (i + 1 < n && sql[i + 1] == '`') {
+            out += "``";
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        out.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(sql[i]))));
+        ++i;
+      }
+      out.push_back('`');
+      continue;
+    }
+    if (c == '?') {
+      out.push_back('?');
+      ++i;
+      continue;
+    }
+    if (std::isdigit(static_cast<unsigned char>(c)) ||
+        (c == '.' && i + 1 < n &&
+         std::isdigit(static_cast<unsigned char>(sql[i + 1])))) {
+      if (c == '0' && i + 1 < n &&
+          (sql[i + 1] == 'x' || sql[i + 1] == 'X' || sql[i + 1] == 'b' ||
+           sql[i + 1] == 'B')) {
+        i += 2;
+        while (i < n && (std::isxdigit(static_cast<unsigned char>(sql[i])) ||
+                         sql[i] == '_')) {
+          ++i;
+        }
+      } else {
+        while (i < n &&
+               (std::isdigit(static_cast<unsigned char>(sql[i])) ||
+                sql[i] == '_')) {
+          ++i;
+        }
+        if (i < n && sql[i] == '.') {
+          ++i;
+          while (i < n &&
+                 (std::isdigit(static_cast<unsigned char>(sql[i])) ||
+                  sql[i] == '_')) {
+            ++i;
+          }
+        }
+        if (i < n && (sql[i] == 'e' || sql[i] == 'E')) {
+          std::size_t j = i + 1;
+          if (j < n && (sql[j] == '+' || sql[j] == '-')) ++j;
+          if (j < n && std::isdigit(static_cast<unsigned char>(sql[j]))) {
+            i = j + 1;
+            while (i < n &&
+                   std::isdigit(static_cast<unsigned char>(sql[i]))) {
+              ++i;
+            }
+          }
+        }
+      }
+      out.push_back('?');
+      continue;
+    }
+    if (is_ident(c)) {
+      while (i < n && is_ident(sql[i])) {
+        out.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(sql[i]))));
+        ++i;
+      }
+      continue;
+    }
+    out.push_back(c);
+    ++i;
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  auto is_punct = [](char c) {
+    return c == '(' || c == ')' || c == ',' || c == '=' || c == '<' ||
+           c == '>' || c == '!' || c == '+' || c == '-' || c == '*' ||
+           c == '/' || c == '%' || c == '.' || c == ';' || c == '?';
+  };
+  std::string compact;
+  compact.reserve(out.size());
+  for (std::size_t k = 0; k < out.size(); ++k) {
+    if (out[k] != ' ') {
+      compact.push_back(out[k]);
+      continue;
+    }
+    std::size_t j = k + 1;
+    while (j < out.size() && out[j] == ' ') ++j;
+    const char prev = compact.empty() ? '\0' : compact.back();
+    const char next = j < out.size() ? out[j] : '\0';
+    if (prev != '\0' && next != '\0' && !is_punct(prev) && !is_punct(next)) {
+      compact.push_back(' ');
+    }
+    k = j - 1;
+  }
+  return compact;
+}
+
+namespace {
+void sql_fingerprint_sqlite(sqlite3_context* ctx, int argc,
+                            sqlite3_value** argv) {
+  if (argc < 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  const unsigned char* text = sqlite3_value_text(argv[0]);
+  const int bytes = sqlite3_value_bytes(argv[0]);
+  const std::string sql =
+      text == nullptr ? std::string()
+                      : std::string(reinterpret_cast<const char*>(text),
+                                    static_cast<std::size_t>(bytes));
+  const std::string fp = SqlStore::sql_fingerprint(sql);
+  sqlite3_result_text(ctx, fp.data(), static_cast<int>(fp.size()),
+                      SQLITE_TRANSIENT);
+}
+}  // namespace
+
 namespace {
 std::set<std::string> extract_table_set(const std::string& sql) {
   const std::vector<LeanToken> tokens = lex_sql(sql);
@@ -597,6 +773,15 @@ bool SqlStore::open(const std::string& path, std::string* err) {
     return false;
   }
   sqlite3_busy_timeout(rdb, 3000);
+  if (sqlite3_create_function(
+          rdb, "uvdb_sql_fingerprint", 1,
+          SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
+          sql_fingerprint_sqlite, nullptr, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(rdb);
+    sqlite3_close(rdb);
+    sqlite3_close(db);
+    return false;
+  }
   path_ = path;
   write_db_ = db;
   read_db_ = rdb;
@@ -1491,7 +1676,7 @@ bool SqlStore::update_record_outcome(int64_t id, const std::string& status,
 }
 
 bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
-                              std::string* err) {
+                              std::string* err, int per_sql_limit) {
   if (read_db_ == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
@@ -1619,13 +1804,30 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
   result.replica_p95_ms =
       percentile_for(95, "replica_ms", "idx_sql_records_replica_ms_id_ts");
 
-  // Top slow statements.
+  // Top slow statements. With per_sql_limit > 0, cap each normalized SQL
+  // template so repeated queries with different literal values do not fill
+  // the whole ranking.
   auto top_slow_for = [&](const std::string& metric, const std::string& index_name,
                           std::vector<SqlRecordRow>* dst) {
-    const std::string sql = std::string("SELECT ") + kSelectColumns +
-                            " FROM sql_records INDEXED BY " + index_name +
-                            (where.sql.empty() ? "" : " WHERE " + where.sql) +
-                            " ORDER BY " + metric + " DESC, id DESC LIMIT 10";
+    const std::string base =
+        std::string("SELECT ") + kSelectColumns +
+        " FROM sql_records INDEXED BY " + index_name +
+        (where.sql.empty() ? "" : " WHERE " + where.sql);
+    std::string sql;
+    if (per_sql_limit > 0) {
+      const std::string inner =
+          std::string("SELECT ") + kSelectColumns +
+          ", ROW_NUMBER() OVER (PARTITION BY uvdb_sql_fingerprint(sql)"
+          " ORDER BY " +
+          metric + " DESC, id DESC) AS uvdb_rn FROM sql_records INDEXED BY " +
+          index_name + (where.sql.empty() ? "" : " WHERE " + where.sql);
+      sql = std::string("SELECT ") + kSelectColumns + " FROM (" + inner +
+            ") AS uvdb_grouped WHERE uvdb_rn <= " +
+            std::to_string(per_sql_limit) + " ORDER BY " + metric +
+            " DESC, id DESC LIMIT 10";
+    } else {
+      sql = base + " ORDER BY " + metric + " DESC, id DESC LIMIT 10";
+    }
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) ==
         SQLITE_OK) {
@@ -1650,13 +1852,13 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
 }
 
 bool SqlStore::analyze(const std::string& range, SqlAnalysis* out,
-                       std::string* err) {
+                       std::string* err, int per_sql_limit) {
   std::lock_guard<std::mutex> lock(read_mu_);
   if (read_db_ == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
-  return analyze_locked(range, out, err);
+  return analyze_locked(range, out, err, per_sql_limit);
 }
 
 bool SqlStore::set_table_state(const std::string& table,
@@ -1821,10 +2023,21 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
   }
   if (where.sql.empty()) where.sql = "1=1";
 
+  int per_sql_limit = filter.per_sql_limit;
+  if (per_sql_limit < 0) per_sql_limit = 0;
+  if (per_sql_limit > 100) per_sql_limit = 100;
   auto run_count = [&]() -> int64_t {
     sqlite3_stmt* st = nullptr;
     int64_t total = 0;
-    const std::string sql = "SELECT COUNT(*) FROM sql_records WHERE " + where.sql;
+    std::string sql = "SELECT COUNT(*) FROM sql_records WHERE " + where.sql;
+    if (per_sql_limit > 0) {
+      sql = "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER "
+            "(PARTITION BY uvdb_sql_fingerprint(sql) ORDER BY "
+            "ABS(mysql_ms - replica_ms) DESC, id DESC) AS uvdb_rn "
+            "FROM sql_records WHERE " +
+            where.sql + ") WHERE uvdb_rn <= " +
+            std::to_string(per_sql_limit);
+    }
     if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
       return -1;
     }
@@ -1853,10 +2066,22 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
     if (max_rows > 0 && limit > max_rows) limit = max_rows;
     if (offset < 0) offset = 0;
   }
-  const std::string sql =
-      std::string("SELECT ") + kSelectColumns + " FROM sql_records WHERE " +
-      where.sql + " ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC LIMIT " +
-      std::to_string(limit) + " OFFSET " + std::to_string(offset);
+  std::string sql;
+  if (per_sql_limit > 0) {
+    sql = std::string("SELECT ") + kSelectColumns +
+          " FROM (SELECT " + kSelectColumns +
+          ", ROW_NUMBER() OVER (PARTITION BY uvdb_sql_fingerprint(sql) "
+          "ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC) AS uvdb_rn "
+          "FROM sql_records WHERE " +
+          where.sql + ") AS uvdb_grouped WHERE uvdb_rn <= " +
+          std::to_string(per_sql_limit) +
+          " ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC LIMIT " +
+          std::to_string(limit) + " OFFSET " + std::to_string(offset);
+  } else {
+    sql = std::string("SELECT ") + kSelectColumns + " FROM sql_records WHERE " +
+          where.sql + " ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC LIMIT " +
+          std::to_string(limit) + " OFFSET " + std::to_string(offset);
+  }
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
     if (err != nullptr) *err = sqlite3_errmsg(read_db_);
