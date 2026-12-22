@@ -626,7 +626,8 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "replica_engine TEXT NOT NULL DEFAULT '',"
       "db TEXT NOT NULL DEFAULT '',"
       "manual_skip INTEGER NOT NULL DEFAULT 0,"
-      "tables TEXT NOT NULL DEFAULT ''"
+      "tables TEXT NOT NULL DEFAULT '',"
+      "served_by TEXT NOT NULL DEFAULT ''"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_ts ON sql_records(ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_status "
@@ -706,6 +707,11 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
   alter_msg = nullptr;
   sqlite3_exec(db,
                "ALTER TABLE sql_records ADD COLUMN tables TEXT NOT NULL DEFAULT ''",
+               nullptr, nullptr, &alter_msg);
+  if (alter_msg != nullptr) sqlite3_free(alter_msg);
+  alter_msg = nullptr;
+  sqlite3_exec(db,
+               "ALTER TABLE sql_records ADD COLUMN served_by TEXT NOT NULL DEFAULT ''",
                nullptr, nullptr, &alter_msg);
   if (alter_msg != nullptr) sqlite3_free(alter_msg);
   return true;
@@ -799,7 +805,7 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
   static const char* kInsert =
       "INSERT INTO sql_records (ts, connection_id, kind, sql, table_count, "
       "status, mysql_ms, replica_ms, affected_rows, error, replica_engine, db, "
-      "tables) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "tables, served_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db, kInsert, -1, &stmt, nullptr) != SQLITE_OK) {
     exec_sql(db, "ROLLBACK", nullptr);
@@ -831,6 +837,7 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
     bind_text(stmt, 11, r.replica_engine);
     bind_text(stmt, 12, r.db);
     bind_text(stmt, 13, r.tables);
+    bind_text(stmt, 14, r.served_by);
     if (sqlite3_step(stmt) != SQLITE_DONE) {
       ok = false;
       break;
@@ -936,6 +943,7 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
       add("ts >= ?", filter_bound);
     }
     if (!filter.kind.empty()) add("kind = ?", filter.kind);
+    if (!filter.served_by.empty()) add("served_by = ?", filter.served_by);
     if (!filter.status.empty()) {
       if (filter.status == "manual_skip" || filter.status == "skip") {
         // 筛选“跳过”：手动标记跳过 / 忽略的 SQL（保留在历史记录中，不参与重试）
@@ -1002,7 +1010,8 @@ bool prepare_where(sqlite3* db, const std::string& base,
 
 const char* const kSelectColumns =
     "id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-    "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables";
+    "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables, "
+    "served_by";
 
 }  // namespace
 
@@ -1025,6 +1034,7 @@ SqlRecord read_record_from(sqlite3_stmt* stmt, int base) {
   r.db = column_text(stmt, base + 11);
   r.manual_skip = sqlite3_column_int(stmt, base + 12) != 0 ? 1 : 0;
   r.tables = column_text(stmt, base + 13);
+  r.served_by = column_text(stmt, base + 14);
   return r;
 }
 }  // namespace
@@ -1108,8 +1118,8 @@ bool SqlStore::list_skipped_page(int64_t after_id, int limit,
   sqlite3_stmt* st = nullptr;
   std::string query =
       "SELECT id, ts, connection_id, kind, sql, table_count, status, mysql_ms, "
-      "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables "
-      "FROM sql_records WHERE status='skipped' AND manual_skip=0 AND id > ?";
+      "replica_ms, affected_rows, error, replica_engine, db, manual_skip, tables, "
+      "served_by FROM sql_records WHERE status='skipped' AND manual_skip=0 AND id > ?";
   if (!cutoff_ts.empty()) {
     query += " AND (ts > ? OR (ts = ? AND id > ?))";
   }

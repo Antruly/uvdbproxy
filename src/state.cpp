@@ -175,7 +175,7 @@ bool FailureState::clear(std::string* err) {
 bool FailureState::write_locked(std::string* err) {
   std::string body = "{\"failed\":";
   body += failed_ ? "true" : "false";
-  body += ",\"proxy\":\"uvdbproxy 0.2.40\"";
+  body += ",\"proxy\":\"uvdbproxy 0.2.41\"";
   body += ",\"stopped_at\":";
   body += stopped_at_.empty() ? "null" : json_quote(stopped_at_);
   body += ",\"reason\":";

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.40.
+"""Integration tests for uvdbproxy 0.2.41.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -162,8 +162,9 @@ class FlakyForwarder:
     still latch the replica.
     """
 
-    def __init__(self, target_port):
+    def __init__(self, target_port, delay_ms=0):
         self.target_port = target_port
+        self.delay_ms = delay_ms
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -210,12 +211,14 @@ class FlakyForwarder:
             client.close()
             return
 
-        def pump(src, dst):
+        def pump(src, dst, delay_ms=0):
             try:
                 while True:
                     chunk = src.recv(65536)
                     if not chunk:
                         break
+                    if delay_ms > 0:
+                        time.sleep(delay_ms / 1000.0)
                     dst.sendall(chunk)
             except OSError:
                 pass
@@ -225,8 +228,9 @@ class FlakyForwarder:
                 except OSError:
                     pass
 
-        t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
-        t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        t1 = threading.Thread(target=pump, args=(client, upstream, 0), daemon=True)
+        t2 = threading.Thread(
+            target=pump, args=(upstream, client, self.delay_ms), daemon=True)
         t1.start()
         t2.start()
         t1.join()
@@ -797,7 +801,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.40" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.41" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -2176,6 +2180,577 @@ def test_replica_connection_retry(binary, tmp, args):
             runner("DROP TABLE IF EXISTS `%s`.conn_retry_probe" % target)
 
 
+def test_read_mode_routing(binary, tmp, args):
+    if not args.mysql_port or not args.replica_port or \
+            args.replica_port == args.mysql_port:
+        print("SKIP read-mode routing tests (need distinct --mysql-port and --replica-port)")
+        return
+    pdb = args.mysql_db
+    rdb = args.replica_db or args.mysql_db
+    state_db = "uvdbproxy_rm_state"
+
+    def direct_primary(sql):
+        return mysql_query(args.mysql_port, args.mysql_user,
+                           args.mysql_password, sql)
+
+    def direct_replica(sql):
+        return mysql_query(args.replica_port, args.replica_user,
+                           args.replica_password, sql)
+
+    # Seed deterministic data and deliberate primary/replica differences.
+    for runner, target in ((direct_primary, pdb), (direct_replica, rdb)):
+        for tbl in ("read_mode_probe", "read_mode_write",
+                    "read_mode_only_primary", "read_mode_only_replica"):
+            runner("DROP TABLE IF EXISTS `%s`.%s" % (target, tbl))
+    for runner, target in ((direct_primary, pdb), (direct_replica, rdb)):
+        ok, res = runner(
+            "CREATE TABLE `%s`.read_mode_probe "
+            "(id INT PRIMARY KEY, v VARCHAR(32))" % target)
+        check(ok, "create read_mode_probe in %s (%s)" % (target, res))
+        ok, res = runner(
+            "CREATE TABLE `%s`.read_mode_write "
+            "(id INT PRIMARY KEY, v VARCHAR(32))" % target)
+        check(ok, "create read_mode_write in %s (%s)" % (target, res))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.read_mode_probe VALUES (1, 'from_primary')" % pdb)
+    check(ok, "seed primary read_mode_probe (%s)" % (res,))
+    ok, res = direct_replica(
+        "INSERT INTO `%s`.read_mode_probe VALUES (1, 'from_replica')" % rdb)
+    check(ok, "seed replica read_mode_probe (%s)" % (res,))
+    ok, res = direct_primary(
+        "CREATE TABLE `%s`.read_mode_only_primary "
+        "(id INT PRIMARY KEY, v VARCHAR(32))" % pdb)
+    check(ok, "create read_mode_only_primary (%s)" % (res,))
+    ok, res = direct_primary(
+        "INSERT INTO `%s`.read_mode_only_primary VALUES (1, 'only_primary')" % pdb)
+    check(ok, "seed read_mode_only_primary (%s)" % (res,))
+    ok, res = direct_replica(
+        "CREATE TABLE `%s`.read_mode_only_replica "
+        "(id INT PRIMARY KEY, v VARCHAR(32))" % rdb)
+    check(ok, "create read_mode_only_replica (%s)" % (res,))
+    ok, res = direct_replica(
+        "INSERT INTO `%s`.read_mode_only_replica VALUES (1, 'only_replica')" % rdb)
+    check(ok, "seed read_mode_only_replica (%s)" % (res,))
+    direct_primary("DROP DATABASE IF EXISTS %s" % state_db)
+    ok, res = direct_primary(
+        "CREATE DATABASE %s CHARACTER SET utf8mb4" % state_db)
+    check(ok, "create state-preservation database (%s)" % (res,))
+
+    def base_env(primary_port=None, mirror_port=None, read_mode=None):
+        env = {
+            "PROXY_PRIMARY_HOST": "127.0.0.1",
+            "PROXY_PRIMARY_PORT": str(primary_port or args.mysql_port),
+            "PROXY_PRIMARY_USER": args.mysql_user,
+            "PROXY_PRIMARY_PASSWORD": args.mysql_password,
+            "PROXY_PRIMARY_DB": pdb,
+            "PROXY_TARGET_DB": pdb,
+            "PROXY_MIRROR_HOST": "127.0.0.1",
+            "PROXY_MIRROR_PORT": str(mirror_port or args.replica_port),
+            "PROXY_MIRROR_USER": args.replica_user,
+            "PROXY_MIRROR_PASSWORD": args.replica_password,
+            "PROXY_MIRROR_DB": rdb,
+        }
+        if read_mode:
+            env["PROXY_READ_MODE"] = read_mode
+        return env
+
+    def start_proxy(name, env, label):
+        data = os.path.join(tmp, name)
+        p = Proxy(binary, data, env=env)
+        check(p.start(), "%s proxy starts" % label)
+        st, _, body = p.setup()
+        check(st == 200, "%s setup succeeds (%s)" % (label, body[:120]))
+        p.stop()
+        p = Proxy(binary, data, env=env)
+        check(p.start(), "%s proxy restarts with auth" % label)
+        if not p.proc:
+            return None, None
+        st, headers, _ = p.login()
+        check(st == 200, "%s admin login succeeds" % label)
+        return p, p.cookie_from(headers)
+
+    def wait_record(proxy, cookie, needle, predicate=None, timeout=10.0):
+        pred = predicate or (lambda r: True)
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            st, _, body = proxy.http(
+                "GET", "/api/sql?range=all&limit=500", cookie=cookie)
+            if st == 200:
+                last = json.loads(body)
+                matches = [r for r in last.get("records", [])
+                           if needle in r.get("sql", "") and pred(r)]
+                if matches:
+                    return matches[0], last
+            time.sleep(0.1)
+        return None, last
+
+    def records_with(proxy, cookie, needle):
+        st, _, body = proxy.http(
+            "GET", "/api/sql?range=all&limit=500", cookie=cookie)
+        if st != 200:
+            return []
+        return [r for r in json.loads(body).get("records", [])
+                if needle in r.get("sql", "")]
+
+    def put_read_mode(proxy, cookie, mode, label):
+        st, _, body = proxy.http(
+            "PUT", "/api/config", {"fields": {"read_mode": mode}},
+            cookie=cookie)
+        data = json.loads(body) if body else {}
+        check(st == 200 and data.get("ok") is True and
+              data.get("applied_live") is True and
+              data.get("restart_required") is False,
+              "%s: live read_mode=%s PUT succeeds (%s %s)" %
+              (label, mode, st, body[:160]))
+        return st, data
+
+    # ------------------------------------------------------------------
+    # 1. primary mode (legacy behavior) + runtime switch to replica/race
+    # ------------------------------------------------------------------
+    p, cookie = start_proxy("read_mode_main", base_env(), "read-mode main")
+    if p is None:
+        return
+    try:
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("read_mode") == "primary" and
+              status.get("effective_read_mode") == "primary",
+              "status reports read_mode/effective_read_mode primary (%s)" % status)
+        st, _, body = p.http("GET", "/api/config", cookie=cookie)
+        cfg_json = json.loads(body)
+        check(cfg_json.get("fields", {}).get("read_mode", {}).get("value") ==
+              "primary" and
+              "source" in cfg_json.get("fields", {}).get("read_mode", {}),
+              "config GET exposes read_mode with source")
+
+        ok, rows = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT v FROM read_mode_probe WHERE id=1 /* rm-primary-read */")
+        check(ok and rows == [["from_primary"]],
+              "primary mode returns primary result (%s)" % (rows,))
+        rec, _ = wait_record(p, cookie, "rm-primary-read",
+                             lambda r: r.get("served_by") == "primary")
+        check(rec is not None and rec.get("served_by") == "primary" and
+              rec.get("status") in ("success", "inconsistent"),
+              "primary mode records served_by=primary (%s)" % (rec,))
+
+        ok, r = mysql_query(p.port, "app", "proxypass1",
+                            "INSERT INTO read_mode_write VALUES (1, 'w1')")
+        check(ok, "primary mode write succeeds (%s)" % (r,))
+        ok_p, rows_p = direct_primary(
+            "SELECT v FROM `%s`.read_mode_write WHERE id=1" % pdb)
+        ok_r, rows_r = direct_replica(
+            "SELECT v FROM `%s`.read_mode_write WHERE id=1" % rdb)
+        check(ok_p and rows_p == [["w1"]] and ok_r and rows_r == [["w1"]],
+              "primary mode write is double-written (%s / %s)" %
+              (rows_p, rows_r))
+
+        # Persistent connection state must survive a read_mode-only switch.
+        conn_state = MySQLConn(p.port, "app", "proxypass1")
+        try:
+            ok, r = conn_state.query("SET @rm_probe = 42")
+            check(ok, "set session variable before switch (%s)" % (r,))
+            ok, r = conn_state.query("USE %s" % state_db)
+            check(ok, "USE state database before switch (%s)" % (r,))
+            ok, r = conn_state.query("BEGIN")
+            check(ok, "BEGIN before switch (%s)" % (r,))
+            put_read_mode(p, cookie, "replica", "runtime")
+            st, _, body = p.http("GET", "/api/status", cookie=cookie)
+            status = json.loads(body)
+            check(status.get("read_mode") == "replica" and
+                  status.get("effective_read_mode") == "replica",
+                  "status reflects live read_mode=replica (%s)" % status)
+            ini = os.path.join(p.data_dir, "proxy.ini")
+            ini_text = open(ini, encoding="utf-8").read()
+            check("PROXY_READ_MODE=replica" in ini_text,
+                  "read_mode persisted to proxy.ini (%s)" % ini_text[-120:])
+            ok, rows = conn_state.query("SELECT @rm_probe, DATABASE()")
+            check(ok and rows == [["42", state_db]],
+                  "read_mode switch keeps connection vars/current_db/tx (%s)" %
+                  (rows,))
+            ok, r = conn_state.query("ROLLBACK")
+            check(ok, "ROLLBACK after switch (%s)" % (r,))
+            ok, r = conn_state.query("USE %s" % pdb)
+            check(ok, "USE target db on same connection (%s)" % (r,))
+
+            ok, rows = conn_state.query(
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-replica-read */")
+            check(ok and rows == [["from_replica"]],
+                  "replica mode read returns replica result (%s)" % (rows,))
+            rec, _ = wait_record(p, cookie, "rm-replica-read",
+                                 lambda r: r.get("served_by") == "replica")
+            check(rec is not None and rec.get("served_by") == "replica" and
+                  rec.get("mysql_ms") == 0,
+                  "replica mode records served_by=replica/mysql_ms=0 (%s)" % (rec,))
+            ok, r = conn_state.query(
+                "INSERT INTO read_mode_write VALUES (2, 'w2')")
+            check(ok, "replica mode write succeeds (%s)" % (r,))
+            ok_p, rows_p = direct_primary(
+                "SELECT v FROM `%s`.read_mode_write WHERE id=2" % pdb)
+            ok_r, rows_r = direct_replica(
+                "SELECT v FROM `%s`.read_mode_write WHERE id=2" % rdb)
+            check(ok_p and rows_p == [["w2"]] and ok_r and rows_r == [["w2"]],
+                  "replica mode write is still double-written (%s / %s)" %
+                  (rows_p, rows_r))
+        finally:
+            conn_state.close()
+
+        # Invalid read_mode is rejected and does not change the live value.
+        st, _, body = p.http("PUT", "/api/config",
+                             {"fields": {"read_mode": "bogus"}}, cookie=cookie)
+        check(st == 400, "invalid read_mode PUT is rejected (%s %s)" % (st, body))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        check(json.loads(body).get("read_mode") == "replica",
+              "invalid read_mode leaves current value unchanged")
+
+        # Race mode basics + failure-side-does-not-win tests.
+        put_read_mode(p, cookie, "race", "runtime")
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("read_mode") == "race" and
+              status.get("effective_read_mode") == "race",
+              "status reflects live read_mode=race (%s)" % status)
+        ok, rows = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT v FROM read_mode_probe WHERE id=1 /* rm-race-basic */")
+        check(ok and rows in ([["from_primary"]], [["from_replica"]]),
+              "race mode returns a complete result (%s)" % (rows,))
+        want_side = "primary" if rows == [["from_primary"]] else "replica"
+        rec, _ = wait_record(p, cookie, "rm-race-basic",
+                             lambda r: r.get("served_by") == want_side)
+        check(rec is not None and rec.get("served_by") == want_side,
+              "race mode records served_by matching the returned side (%s)" % (rec,))
+
+        # Replica fails (missing table) while primary succeeds: replica error
+        # must not be returned; primary result wins.
+        ok, rows = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT v FROM read_mode_only_primary WHERE id=1 /* rm-race-p-ok */")
+        check(ok and rows == [["only_primary"]],
+              "race ignores fast replica SQL error and returns primary (%s)" %
+              (rows,))
+        rec, _ = wait_record(p, cookie, "rm-race-p-ok",
+                             lambda r: r.get("served_by") == "primary")
+        check(rec is not None and rec.get("served_by") == "primary" and
+              rec.get("status") == "success",
+              "race primary success records served_by=primary (%s)" % (rec,))
+
+        # Primary fails (missing table) while replica succeeds: replica result
+        # is returned and primary error does not win.
+        ok, rows = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT v FROM read_mode_only_replica WHERE id=1 /* rm-race-r-ok */")
+        check(ok and rows == [["only_replica"]],
+              "race returns replica success when primary errors (%s)" % (rows,))
+        rec, _ = wait_record(p, cookie, "rm-race-r-ok",
+                             lambda r: r.get("served_by") == "replica")
+        check(rec is not None and rec.get("served_by") == "replica" and
+              rec.get("mysql_ms") == 0,
+              "race replica success records served_by=replica (%s)" % (rec,))
+
+        # Both sides fail: primary error is authoritative, served_by=primary.
+        ok, rows = mysql_query(
+            p.port, "app", "proxypass1",
+            "SELECT v FROM read_mode_missing_both WHERE id=1 /* rm-race-both-fail */")
+        check(not ok and "1146" in str(rows),
+              "race both-fail returns primary error (%s)" % (rows,))
+        rec, _ = wait_record(p, cookie, "rm-race-both-fail",
+                             lambda r: r.get("served_by") == "primary")
+        check(rec is not None and rec.get("served_by") == "primary" and
+              rec.get("status") == "error",
+              "race both-fail records primary error/served_by=primary (%s)" % (rec,))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("failed") is False and
+              status.get("replica_locked") is False,
+              "race read failures never latch replica (%s)" % status)
+
+        # Filtering, detail JSON, CSV export, and static UI markers.
+        st, _, body = p.http(
+            "GET", "/api/sql?range=all&served_by=replica&limit=200",
+            cookie=cookie)
+        rep_page = json.loads(body)
+        rep_recs = rep_page.get("records", [])
+        check(st == 200 and rep_recs and
+              all(r.get("served_by") == "replica" for r in rep_recs) and
+              any("rm-replica-read" in r.get("sql", "") for r in rep_recs),
+              "served_by=replica API filter works (%d records)" % len(rep_recs))
+        st, _, body = p.http(
+            "GET", "/api/sql?range=all&served_by=primary&limit=200",
+            cookie=cookie)
+        pri_page = json.loads(body)
+        pri_recs = pri_page.get("records", [])
+        check(st == 200 and pri_recs and
+              all(r.get("served_by") == "primary" for r in pri_recs) and
+              any("rm-primary-read" in r.get("sql", "") for r in pri_recs),
+              "served_by=primary API filter works (%d records)" % len(pri_recs))
+        st, _, body = p.http(
+            "GET", "/api/sql?range=all&served_by=replica&kind=SELECT"
+            "&status=success&q=rm-replica-read&limit=50", cookie=cookie)
+        combined = json.loads(body)
+        check(st == 200 and combined.get("total", 0) >= 1 and
+              all(r.get("served_by") == "replica" and
+                  r.get("kind") == "SELECT" and
+                  r.get("status") == "success" for r in
+                  combined.get("records", [])),
+              "served_by combines with existing filters")
+        st, _, body = p.http(
+            "GET", "/api/sql/export.csv?range=all&served_by=replica"
+            "&q=rm-replica-read", cookie=cookie)
+        csv_text = body.decode("utf-8", "replace")
+        check(st == 200 and "served_by" in csv_text.splitlines()[0] and
+              "rm-replica-read" in csv_text and '"replica"' in csv_text,
+              "CSV export includes served_by and keeps filters")
+        st, _, body = p.http("GET", "/", cookie=cookie)
+        html = body.decode("utf-8", "replace")
+        check(st == 200 and "servedByFilter" in html and
+              "主库返回" in html and "从库返回" in html and
+              "read_mode" in html and "readModeQuick" in html,
+              "console HTML exposes read_mode and served_by UI controls")
+
+        # Switch back to primary live.
+        put_read_mode(p, cookie, "primary", "runtime")
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        check(json.loads(body).get("effective_read_mode") == "primary",
+              "status effective_read_mode returns to primary")
+    finally:
+        p.stop()
+
+    # ------------------------------------------------------------------
+    # 2. replica read connection failure -> primary fallback; SQL error stays
+    # ------------------------------------------------------------------
+    fwd = FlakyForwarder(args.replica_port)
+    p2, cookie2 = start_proxy(
+        "read_mode_fail", base_env(mirror_port=fwd.port, read_mode="replica"),
+        "read-mode fallback")
+    try:
+        if p2 is not None:
+            fwd.set_fail(2)
+            failed_before = fwd.failed
+            ok, rows = mysql_query(
+                p2.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-fallback */")
+            check(ok and rows == [["from_primary"]],
+                  "replica connection failure falls back to primary (%s)" % (rows,))
+            rec, _ = wait_record(
+                p2, cookie2, "rm-fallback",
+                lambda r: r.get("served_by") == "primary")
+            check(rec is not None and rec.get("served_by") == "primary" and
+                  rec.get("status") == "success" and
+                  "回退主库" in rec.get("error", ""),
+                  "fallback records served_by=primary with fallback note (%s)" % (rec,))
+            check(fwd.failed - failed_before == 2,
+                  "read retry attempts twice before falling back (%d)" %
+                  (fwd.failed - failed_before))
+            st, _, body = p2.http("GET", "/api/status", cookie=cookie2)
+            status = json.loads(body)
+            check(status.get("failed") is False and
+                  status.get("replica_locked") is False,
+                  "replica read connection failure does not latch (%s)" % status)
+
+            fwd.set_fail(0)
+            ok, rows = mysql_query(
+                p2.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-recovered */")
+            check(ok and rows == [["from_replica"]],
+                  "replica read recovers after connection failure (%s)" % (rows,))
+            rec, _ = wait_record(
+                p2, cookie2, "rm-recovered",
+                lambda r: r.get("served_by") == "replica")
+            check(rec is not None and rec.get("served_by") == "replica",
+                  "recovered read records served_by=replica (%s)" % (rec,))
+
+            ok, rows = mysql_query(
+                p2.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_only_primary WHERE id=1 /* rm-sql-err */")
+            check(not ok and "1146" in str(rows),
+                  "replica SQL error is returned to client without fallback (%s)" %
+                  (rows,))
+            rec, _ = wait_record(
+                p2, cookie2, "rm-sql-err",
+                lambda r: r.get("served_by") == "replica")
+            check(rec is not None and rec.get("served_by") == "replica" and
+                  rec.get("status") == "error",
+                  "replica SQL error records status=error/served_by=replica (%s)" % (rec,))
+            st, _, body = p2.http("GET", "/api/status", cookie=cookie2)
+            check(json.loads(body).get("failed") is False,
+                  "replica SQL read error does not latch")
+    finally:
+        if p2 is not None:
+            p2.stop()
+        fwd.close()
+
+    # ------------------------------------------------------------------
+    # 3. replica locked: replica/race read primary; resume restores mode
+    # ------------------------------------------------------------------
+    fwd3 = FlakyForwarder(args.replica_port)
+    p3, cookie3 = start_proxy(
+        "read_mode_lock", base_env(mirror_port=fwd3.port, read_mode="replica"),
+        "read-mode lock")
+    try:
+        if p3 is not None:
+            fwd3.set_fail(2)
+            ok, r = mysql_query(
+                p3.port, "app", "proxypass1",
+                "INSERT INTO read_mode_write VALUES (3, 'lock-trigger')")
+            check(ok, "primary write before replica lock succeeds (%s)" % (r,))
+            st, _, body = p3.http("GET", "/api/status", cookie=cookie3)
+            status = json.loads(body)
+            check(status.get("failed") is True and
+                  status.get("replica_locked") is True,
+                  "write connection failures latch replica (%s)" % status)
+            check(status.get("read_mode") == "replica" and
+                  status.get("effective_read_mode") == "primary",
+                  "locked replica reports effective_read_mode=primary (%s)" % status)
+
+            ok, rows = mysql_query(
+                p3.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-lock-replica */")
+            check(ok and rows == [["from_primary"]],
+                  "locked replica mode reads primary (%s)" % (rows,))
+            rec, _ = wait_record(
+                p3, cookie3, "rm-lock-replica",
+                lambda r: r.get("served_by") == "primary")
+            check(rec is not None and rec.get("served_by") == "primary" and
+                  rec.get("status") == "skipped",
+                  "locked replica read records single skipped/primary row (%s)" % (rec,))
+            check(len(records_with(p3, cookie3, "rm-lock-replica")) == 1,
+                  "locked replica read emits exactly one SQL record")
+
+            put_read_mode(p3, cookie3, "race", "locked")
+            st, _, body = p3.http("GET", "/api/status", cookie=cookie3)
+            status = json.loads(body)
+            check(status.get("read_mode") == "race" and
+                  status.get("effective_read_mode") == "primary",
+                  "locked race reports effective_read_mode=primary (%s)" % status)
+            forwarded_before = fwd3.forwarded
+            ok, rows = mysql_query(
+                p3.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-lock-race */")
+            check(ok and rows == [["from_primary"]],
+                  "locked race mode reads primary (%s)" % (rows,))
+            rec, _ = wait_record(
+                p3, cookie3, "rm-lock-race",
+                lambda r: r.get("served_by") == "primary")
+            check(rec is not None and rec.get("served_by") == "primary" and
+                  rec.get("status") == "skipped",
+                  "locked race read records served_by=primary (%s)" % (rec,))
+            check(len(records_with(p3, cookie3, "rm-lock-race")) == 1,
+                  "locked race read emits exactly one SQL record")
+            check(fwd3.forwarded == forwarded_before,
+                  "locked race read does not start a replica connection")
+
+            fwd3.set_fail(0)
+            st, _, body = p3.http("POST", "/api/resume", {}, cookie=cookie3)
+            check(st == 200, "resume clears lock (%s %s)" % (st, body[:120]))
+            st, _, body = p3.http("GET", "/api/status", cookie=cookie3)
+            status = json.loads(body)
+            check(status.get("failed") is False and
+                  status.get("read_mode") == "race" and
+                  status.get("effective_read_mode") == "race",
+                  "effective_read_mode returns to configured race (%s)" % status)
+            before_forwarded = fwd3.forwarded
+            ok, rows = mysql_query(
+                p3.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-post-resume */")
+            check(ok and rows in ([["from_primary"]], [["from_replica"]]),
+                  "race read succeeds after resume (%s)" % (rows,))
+            want = "primary" if rows == [["from_primary"]] else "replica"
+            rec, _ = wait_record(p3, cookie3, "rm-post-resume",
+                                 lambda r: r.get("served_by") == want)
+            check(rec is not None and rec.get("served_by") == want,
+                  "race record served_by matches result after resume (%s)" % (rec,))
+            time.sleep(0.3)
+            check(fwd3.forwarded > before_forwarded,
+                  "race after resume actually issues a replica read")
+    finally:
+        if p3 is not None:
+            p3.stop()
+        fwd3.close()
+
+    # ------------------------------------------------------------------
+    # 4. deterministic race winners with a delayed replica/primary branch
+    # ------------------------------------------------------------------
+    fwd_slow_replica = FlakyForwarder(args.replica_port, delay_ms=350)
+    p4, cookie4 = start_proxy(
+        "read_mode_race_primary",
+        base_env(mirror_port=fwd_slow_replica.port, read_mode="race"),
+        "read-mode race primary-win")
+    try:
+        if p4 is not None:
+            ok, rows = mysql_query(
+                p4.port, "app", "proxypass1",
+                "SELECT v FROM read_mode_probe WHERE id=1 /* rm-race-pwin */")
+            check(ok and rows == [["from_primary"]],
+                  "slow replica lets primary win race (%s)" % (rows,))
+            rec, _ = wait_record(
+                p4, cookie4, "rm-race-pwin",
+                lambda r: r.get("served_by") == "primary")
+            check(rec is not None and rec.get("served_by") == "primary" and
+                  rec.get("mysql_ms") > 0,
+                  "primary race winner records served_by=primary (%s)" % (rec,))
+            time.sleep(1.5)  # allow abandoned background replica branch to finish
+            check(len(records_with(p4, cookie4, "rm-race-pwin")) == 1,
+                  "race primary winner emits no duplicate SQL record")
+            st, _, body = p4.http("GET", "/api/status", cookie=cookie4)
+            check(json.loads(body).get("failed") is False,
+                  "race primary winner does not latch")
+    finally:
+        if p4 is not None:
+            p4.stop()
+        fwd_slow_replica.close()
+
+    fwd_slow_primary = FlakyForwarder(args.mysql_port, delay_ms=300)
+    env5 = base_env(primary_port=fwd_slow_primary.port, read_mode="race")
+    # Avoid the replica connection's one-time primary sql_mode probe adding a
+    # second delayed primary connection to this deterministic race.
+    env5["PROXY_MIRROR_SQL_MODE"] = "NO_ENGINE_SUBSTITUTION"
+    p5, cookie5 = start_proxy(
+        "read_mode_race_replica", env5, "read-mode race replica-win")
+    try:
+        if p5 is not None:
+            conn = MySQLConn(p5.port, "app", "proxypass1")
+            try:
+                ok, rows = conn.query(
+                    "SELECT v FROM read_mode_probe WHERE id=1 /* rm-race-rwin */")
+                check(ok and rows == [["from_replica"]],
+                      "slow primary lets replica win race (%s)" % (rows,))
+                rec, _ = wait_record(
+                    p5, cookie5, "rm-race-rwin",
+                    lambda r: r.get("served_by") == "replica")
+                check(rec is not None and rec.get("served_by") == "replica" and
+                      rec.get("mysql_ms") == 0,
+                      "replica race winner records served_by=replica (%s)" % (rec,))
+                t0 = time.time()
+                ok2, rows2 = conn.query("SELECT 42 AS n")
+                elapsed = time.time() - t0
+                check(ok2 and rows2 == [["42"]],
+                      "next command after replica race win succeeds (%s)" % (rows2,))
+                check(elapsed >= 0.2,
+                      "next command waits for in-flight primary branch (%.3fs)" %
+                      elapsed)
+            finally:
+                conn.close()
+            time.sleep(1.2)
+            check(len(records_with(p5, cookie5, "rm-race-rwin")) == 1,
+                  "race replica winner emits no duplicate SQL record")
+            st, _, body = p5.http("GET", "/api/status", cookie=cookie5)
+            check(json.loads(body).get("failed") is False,
+                  "race replica winner does not latch")
+    finally:
+        if p5 is not None:
+            p5.stop()
+        fwd_slow_primary.close()
+
+    # Cleanup all test data.
+    for runner, target in ((direct_primary, pdb), (direct_replica, rdb)):
+        for tbl in ("read_mode_probe", "read_mode_write",
+                    "read_mode_only_primary", "read_mode_only_replica"):
+            runner("DROP TABLE IF EXISTS `%s`.%s" % (target, tbl))
+    direct_primary("DROP DATABASE IF EXISTS %s" % state_db)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -2202,6 +2777,7 @@ def main():
         test_sql_records(args.binary, tmp, args)
         test_replica_ops(args.binary, tmp, args)
         test_replica_connection_retry(args.binary, tmp, args)
+        test_read_mode_routing(args.binary, tmp, args)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

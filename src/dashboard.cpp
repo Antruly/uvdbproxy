@@ -840,7 +840,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.40 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.41 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -965,6 +965,11 @@ std::string Dashboard::build_status_json() {
   std::ostringstream os;
   os << "{\"ok\":true,\"proxy\":\"uvdbproxy\",\"online\":true";
   os << ",\"mode\":" << json_quote(cfg.mode);
+  os << ",\"read_mode\":" << json_quote(cfg.read_mode);
+  const std::string effective_read_mode =
+      (ctx_->replica_locked() || !ctx_->mirror_enabled()) ? "primary"
+                                                          : cfg.read_mode;
+  os << ",\"effective_read_mode\":" << json_quote(effective_read_mode);
   os << ",\"primary_engine\":" << json_quote(cfg.primary.engine);
   os << ",\"replica_engine\":" << json_quote(cfg.mirror.engine);
   os << ",\"primary_alias\":" << json_quote(cfg.primary.alias);
@@ -988,7 +993,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.40 console and any existing
+  // `mirror` is kept as an alias so the 0.2.41 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1076,6 +1081,7 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
   };
 
   add_str("mode", cfg.mode, lookup("mode"));
+  add_str("read_mode", cfg.read_mode, lookup("read_mode"));
   add_bool("allow_remote", cfg.allow_remote, lookup("allow_remote"));
   add_str("listen_host", cfg.listen_host, lookup("listen_host"));
   add_int("listen_port", cfg.listen_port, lookup("listen_port"));
@@ -1143,6 +1149,7 @@ bool map_config_field(const std::string& name, std::string* key,
     const char* key;
   } kMap[] = {
       {"mode", "PROXY_MODE"},
+      {"read_mode", "PROXY_READ_MODE"},
       {"listen_host", "PROXY_LISTEN_HOST"},
       {"listen_port", "PROXY_LISTEN_PORT"},
       {"web_host", "PROXY_WEB_HOST"},
@@ -1215,6 +1222,10 @@ void apply_config_field_values(Config* candidate, const Config& old_cfg,
     const std::string& f = kv.first;
     const std::string& v = kv.second;
     if (f == "mode") candidate->mode = v;
+    else if (f == "read_mode") {
+      candidate->read_mode = v;
+      candidate->field_sources["read_mode"] = "file";
+    }
     else if (f == "listen_host") candidate->listen_host = v;
     else if (f == "listen_port") candidate->listen_port = std::atoi(v.c_str());
     else if (f == "web_host") candidate->web_host = v;
@@ -1326,9 +1337,18 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.40 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.41 仅支持 mode=mirror_test\"}", "");
         return;
       }
+    } else if (member.first == "read_mode") {
+      std::string normalized;
+      if (!normalize_read_mode(value, &normalized, &err)) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":" + json_quote(err) + "}",
+                  "");
+        return;
+      }
+      value = normalized;
     } else if (member.first == "stop_on_read_mismatch") {
       if (value == "true" || value == "on") value = "1";
       else if (value == "false" || value == "off") value = "0";
@@ -1357,7 +1377,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.40 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.41 主库引擎只能是 mysql\"}", "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -2942,6 +2962,7 @@ std::string record_to_json(const SqlRecordRow& row) {
      << ",\"affected_rows\":" << row.record.affected_rows
      << ",\"error\":" << json_quote(row.record.error)
      << ",\"replica_engine\":" << json_quote(row.record.replica_engine)
+     << ",\"served_by\":" << json_quote(row.record.served_by)
      << ",\"db\":" << json_quote(row.record.db)
      << ",\"manual_skip\":" << (row.record.manual_skip != 0 ? "true" : "false")
      << ",\"read_only\":" << (ManualAnalysis::IsReadOnlySql(row.record.sql) ? "true" : "false")
@@ -3001,6 +3022,9 @@ std::string compare_log_line(const SqlCompareRow& row) {
      << " faster_side=" << row.faster_side
      << " affected_rows=" << row.record.affected_rows
      << " replica_engine=" << row.record.replica_engine;
+  if (!row.record.served_by.empty()) {
+    os << " served_by=" << row.record.served_by;
+  }
   if (!row.record.error.empty()) os << " error=" << row.record.error;
   os << " sql=" << row.record.sql;
   return os.str();
@@ -3154,6 +3178,7 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
   if (filter.offset < 0) filter.offset = 0;
   filter.kind = url_decode(query_value(req.url, "kind", ""));
   filter.status = url_decode(query_value(req.url, "status", ""));
+  filter.served_by = url_decode(query_value(req.url, "served_by", ""));
   filter.duration = url_decode(query_value(req.url, "duration", ""));
   filter.replica_duration =
       url_decode(query_value(req.url, "replica_duration", ""));
@@ -3365,7 +3390,7 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
       std::ostringstream os;
       os << "id,ts,connection_id,kind,db,table_count,status,mysql_ms,replica_ms,"
             "diff_ms,faster_side,pct_faster,slower_ms,affected_rows,"
-            "replica_engine,error,compare_log,sql\r\n";
+            "replica_engine,served_by,error,compare_log,sql\r\n";
       for (const SqlCompareRow& row : page.rows) {
         const SqlRecord& r = row.record;
         os << row.id << "," << csv_field(r.ts) << "," << r.connection_id << ","
@@ -3375,6 +3400,7 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
            << csv_field(row.faster_side) << "," << std::fixed
            << std::setprecision(2) << row.pct << "," << row.slower_ms << ","
            << r.affected_rows << "," << csv_field(r.replica_engine) << ","
+           << csv_field(r.served_by) << ","
            << csv_field(r.error) << "," << csv_field(compare_log_line(row))
            << "," << csv_field(r.sql) << "\r\n";
       }
@@ -3583,7 +3609,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 
   std::ostringstream os;
   os << "{\"format\":\"uvdbproxy-analysis-export\",\"format_version\":1"
-     << ",\"proxy_version\":\"0.2.40\""
+     << ",\"proxy_version\":\"0.2.41\""
      << ",\"generated_at\":" << json_quote(iso_buf)
      << ",\"range\":" << json_quote(range)
      << ",\"notes\":["
@@ -3610,9 +3636,10 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
                                                              : "false")
      << ",\"problem_status\":"
      << (rows.total_problem_status > top_limit ? "true" : "false") << "}"
-     << ",\"proxy\":{\"version\":\"0.2.40\",\"mode\":" << json_quote(cfg.mode)
+     << ",\"proxy\":{\"version\":\"0.2.41\",\"mode\":" << json_quote(cfg.mode)
      << ",\"target_db\":" << json_quote(cfg.target_db)
      << ",\"sql_mode\":" << json_quote(cfg.sql_mode)
+     << ",\"read_mode\":" << json_quote(cfg.read_mode)
      << ",\"read_join_ms\":" << cfg.read_join_ms
      << ",\"write_timeout_ms\":" << cfg.write_timeout_ms
      << ",\"stop_on_read_mismatch\":"
@@ -3962,6 +3989,7 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     filter.offset = 0;
     filter.kind = url_decode(query_value(req.url, "kind", ""));
     filter.status = url_decode(query_value(req.url, "status", ""));
+    filter.served_by = url_decode(query_value(req.url, "served_by", ""));
     filter.duration = url_decode(query_value(req.url, "duration", ""));
     filter.replica_duration =
         url_decode(query_value(req.url, "replica_duration", ""));
@@ -3974,14 +4002,15 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     if (store->query(filter, &page, &err)) {
       std::ostringstream os;
       os << "id,ts,connection_id,kind,sql,table_count,status,mysql_ms,"
-            "replica_ms,affected_rows,error,replica_engine\r\n";
+            "replica_ms,affected_rows,error,replica_engine,served_by\r\n";
       for (const auto& row : page.records) {
         const SqlRecord& r = row.record;
         os << row.id << "," << csv_field(r.ts) << "," << r.connection_id << ","
            << csv_field(r.kind) << "," << csv_field(r.sql) << ","
            << r.table_count << "," << csv_field(r.status) << "," << r.mysql_ms
            << "," << r.replica_ms << "," << r.affected_rows << ","
-           << csv_field(r.error) << "," << csv_field(r.replica_engine) << "\r\n";
+           << csv_field(r.error) << "," << csv_field(r.replica_engine) << ","
+           << csv_field(r.served_by) << "\r\n";
       }
       body = os.str();
     }

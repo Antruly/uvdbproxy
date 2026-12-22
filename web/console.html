@@ -817,6 +817,18 @@
               </div>
               <div class="setting-row"><div class="s-label">从库引擎</div><div class="s-value" id="ctrlReplicaEngine">-</div></div>
               <div class="setting-row"><div class="s-label">锁定原因</div><div class="s-value" id="ctrlReason">-</div></div>
+              <div class="setting-row"><div class="s-label">当前读策略</div><div class="s-value" id="ctrlReadMode">-</div></div>
+              <div class="setting-row"><div class="s-label">生效读策略</div><div class="s-value" id="ctrlEffectiveReadMode">-</div></div>
+              <div class="setting-row">
+                <div class="s-label">切换读策略<span>立即生效，无需重启；不会重置现有连接与当前事务</span></div>
+                <div class="s-value">
+                  <select class="filter" id="readModeQuick" aria-label="切换读策略">
+                    <option value="primary">主库读（主库返回 + 从库比对）</option>
+                    <option value="replica">从库读（查询走从库；连接失败/锁定自动回主库）</option>
+                    <option value="race">主从竞速（主从同时查，先成功返回者返回）</option>
+                  </select>
+                </div>
+              </div>
             </div>
           </article>
         </div>
@@ -893,6 +905,11 @@
             <option value="error">错误</option>
             <option value="skipped">从库未执行</option>
             <option value="manual_skip">跳过（手动跳过/忽略）</option>
+          </select>
+          <select class="filter" id="servedByFilter" aria-label="返回来源">
+            <option value="">全部来源</option>
+            <option value="primary">主库返回</option>
+            <option value="replica">从库返回</option>
           </select>
           <select class="filter" id="durationFilter" aria-label="主库耗时">
             <option value="">主库：全部耗时</option>
@@ -1417,6 +1434,24 @@
   function statusCn(s) {
     return ({ success: '成功', inconsistent: '不一致', row_order: '排序差异', tolerated: '行数差异', error: '执行失败', skipped: '从库未执行' })[s] || (s || '-');
   }
+  function readModeShort(m) {
+    return ({ primary: '主库读', replica: '从库读', race: '主从竞速' })[m] || (m || '-');
+  }
+  function readModeLabel(m) {
+    return ({
+      primary: '主库读（主库返回 + 从库比对）',
+      replica: '从库读（查询走从库；连接失败/锁定自动回主库；写仍双写）',
+      race: '主从竞速（主从同时查，先成功返回者返回；记录返回来源；锁定自动回主库）'
+    })[m] || (m || '-');
+  }
+  function servedByLabel(s) {
+    return ({ primary: '主库返回', replica: '从库返回' })[s] || '';
+  }
+  function servedByTag(s) {
+    if (s === 'primary') return '<span class="tag ok">主库返回</span>';
+    if (s === 'replica') return '<span class="tag info">从库返回</span>';
+    return '';
+  }
   function statusCls(s) {
     if (s === 'success') return 'ok';
     if (s === 'row_order' || s === 'skipped' || s === 'tolerated') return 'warn';
@@ -1803,7 +1838,10 @@
         title = '代理运行正常';
         const pName = s.primary_alias || s.primary_engine || '主库';
         const rName = s.replica_alias || s.replica_engine || '从库';
-        text = '模式 ' + (s.mode || '-') + ' · 主库 ' + pName +
+        const effMode = s.effective_read_mode || s.read_mode || 'primary';
+        text = '模式 ' + (s.mode || '-') + ' · 读策略 ' + readModeShort(s.read_mode || 'primary') +
+          (effMode !== (s.read_mode || 'primary') ? '（当前实际：' + readModeShort(effMode) + (s.failed ? '，从库已锁定' : '，代理已关闭') + '）' : '') +
+          ' · 主库 ' + pName +
           '（' + (s.primary_engine || '-') + '） · 从库 ' + rName +
           '（' + (s.replica_engine || '-') + '）' + (s.experimental ? '（实验性）' : '') +
           ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
@@ -1861,6 +1899,10 @@
     list.innerHTML = [
       infoRow('运行状态', '<span class="tag ' + info.tagCls + '">' + esc(info.label) + '</span>'),
       infoRow('模式', '<span class="mono">' + esc(s.mode || '-') + '</span>'),
+      infoRow('读策略', '<span class="mono">' + esc(readModeShort(s.read_mode || 'primary')) + '</span>' +
+        (s.effective_read_mode && s.effective_read_mode !== (s.read_mode || 'primary')
+          ? ' <span class="tag warn">实际 ' + esc(readModeShort(s.effective_read_mode)) + (s.failed ? ' · 从库已锁定' : ' · 代理已关闭') + '</span>'
+          : '')),
       infoRow('主库引擎', '<span class="mono">' + esc(s.primary_engine || '-') + '</span>'),
       infoRow('从库引擎', '<span class="mono">' + engine + '</span>'),
       infoRow('target_db', '<span class="mono">' + esc(s.target_db || '-') + '</span>'),
@@ -1914,6 +1956,15 @@
       $('ctrlMode').textContent = s.mode || '-';
       $('ctrlReplicaEngine').textContent = (s.replica_alias ? s.replica_alias + ' · ' : '') + (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '（已验证）');
       $('ctrlReason').textContent = s.failed ? reasonCn(s.reason) : '-';
+      const effRm = s.effective_read_mode || s.read_mode || 'primary';
+      $('ctrlReadMode').textContent = readModeLabel(s.read_mode || 'primary');
+      let effText = readModeLabel(effRm);
+      if (effRm !== (s.read_mode || 'primary')) {
+        effText += s.failed ? '（从库已锁定，实际走主库）' : '（代理已关闭，实际走主库）';
+      }
+      $('ctrlEffectiveReadMode').textContent = effText;
+      const quick = $('readModeQuick');
+      if (quick) { quick.value = s.read_mode || 'primary'; quick.disabled = actionBusy; }
       $('mirrorSwitch').setAttribute('aria-checked', String(s.mirror_enabled !== false));
       $('mirrorSwitch').disabled = actionBusy;
       $('mismatchSwitch').setAttribute('aria-checked', String(s.stop_on_mismatch !== false));
@@ -2083,6 +2134,35 @@
       await refreshStatusLogs();
     }
   }
+  async function switchReadMode(mode) {
+    if (actionBusy) return;
+    actionBusy = true;
+    renderStatusAll();
+    setActionMsg('正在切换读策略…', '');
+    try {
+      const r = await api('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { read_mode: mode } })
+      });
+      if (r && r.ok === false) throw new Error(r.error || '切换失败');
+      const msg = '读策略已切换为 ' + readModeShort(mode) + '（立即生效）';
+      setActionMsg(msg, 'ok');
+      toast(msg);
+      if (cfgData && cfgData.fields && cfgData.fields.read_mode) {
+        cfgData.fields.read_mode.value = mode;
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      const msg = '切换读策略失败：' + e.message;
+      setActionMsg(msg, 'err');
+      toast(msg);
+    } finally {
+      actionBusy = false;
+      await refreshStatusLogs();
+    }
+  }
+
   async function testMirror() {
     if (actionBusy) return;
     actionBusy = true;
@@ -2211,6 +2291,7 @@
     const kind = $('kindFilter').value;
     const tables = $('tableFilter').value;
     const status = $('statusFilter').value;
+    const servedBy = ($('servedByFilter') && $('servedByFilter').value) || '';
     const duration = $('durationFilter').value;
     const replicaDuration = $('replicaDurationFilter').value;
     const q = $('sqlSearch').value.trim();
@@ -2219,6 +2300,7 @@
     if (kind) p.set('kind', kind);
     if (tables) p.set('tables', tables);
     if (status) p.set('status', status);
+    if (servedBy) p.set('served_by', servedBy);
     if (duration) p.set('duration', duration);
     if (replicaDuration) p.set('replica_duration', replicaDuration);
     if (q) p.set('q', q);
@@ -2235,12 +2317,13 @@
   }
   function chipForCurrent() {
     const status = $('statusFilter').value;
+    const servedBy = ($('servedByFilter') && $('servedByFilter').value) || '';
     const duration = $('durationFilter').value;
     const replicaDuration = $('replicaDurationFilter').value;
     const tables = $('tableFilter').value;
     const kind = $('kindFilter').value;
     const q = $('sqlSearch').value.trim();
-    if (kind || q) return '';
+    if (kind || q || servedBy) return '';
     if (status === 'success') return 'success';
     if (status === 'error') return 'error';
     if (status === 'inconsistent') return 'diff';
@@ -2259,6 +2342,7 @@
     $('kindFilter').value = '';
     $('tableFilter').value = '';
     $('statusFilter').value = '';
+    if ($('servedByFilter')) $('servedByFilter').value = '';
     $('durationFilter').value = '';
     $('replicaDurationFilter').value = '';
     $('sqlSearch').value = '';
@@ -2287,14 +2371,15 @@
       tbody.innerHTML = '<tr><td colspan="8" class="empty-inline">没有匹配记录</td></tr>';
     } else {
       tbody.innerHTML = rows.map((r, i) => {
-        const err = r.error ? '<div class="row-sub" style="color:var(--danger)">' + esc(shortSql(r.error, 120)) + '</div>' : '';
+        const err = r.error ? '<div class="row-sub"' + (r.status === 'success' ? '' : ' style="color:var(--danger)"') + '>' + esc(shortSql(r.error, 120)) + '</div>' : '';
         const slow = Number(r.mysql_ms) >= 1000 ? ' style="color:var(--danger)"' : '';
         const tableLabel = Number(r.table_count) > 1 ? '多表' : '单表';
         return '<tr class="clickable-row" data-record-idx="' + i + '" tabindex="0">' +
           '<td class="mono muted">' + esc(formatTimeShort(r.ts)) + '</td>' +
           '<td>' + kindTag(r.kind) + '</td>' +
           '<td><div class="sql-cell">' + esc(shortSql(r.sql, 280)) + '</div>' + err +
-          '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + '</div></td>' +
+          '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) +
+          (r.served_by ? ' · ' + servedByTag(r.served_by) : '') + '</div></td>' +
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
           '<td class="num"' + (Number(r.replica_ms) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : ((r.error || '').indexOf('未镜像') === 0 ? '<span class="muted" title="' + esc(r.error) + '">未镜像</span>' : esc(formatMs(r.replica_ms)))))) + '</td>' +
@@ -2355,6 +2440,7 @@
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
         { label: '从库耗时', value: r.status === 'skipped' ? '—（待执行）' : formatMs(r.replica_ms) },
         { label: '影响行数', value: r.affected_rows },
+        { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
         { label: '状态', html: pendingStatusTag(r) }
       ],
       sql: r.sql || '',
@@ -2381,6 +2467,7 @@
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
         { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms)))) },
         { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)) },
+        { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
         { label: '影响行数', value: r.affected_rows }
       ],
       sql: r.sql || '',
@@ -3329,6 +3416,7 @@
   ];
   const CONFIG_FIELD_DEFS = [
     { name: 'mode', label: '运行模式 (mode)', type: 'select', options: ['mirror_test'] },
+    { name: 'read_mode', label: '读策略 (read_mode)', type: 'select', options: ['primary', 'replica', 'race'], optionLabels: { primary: '主库读（现有：主库返回 + 从库比对）', replica: '从库读（查询走从库；连接失败/锁定自动回主库；写仍双写）', race: '主从竞速（主从同时查，先成功返回者返回；记录返回来源；锁定自动回主库）' } },
     { name: 'listen_host', label: '代理监听地址 (listen_host)' },
     { name: 'listen_port', label: '代理监听端口 (listen_port)', type: 'number' },
     { name: 'web_host', label: '控制台监听地址 (web_host)' },
@@ -3359,7 +3447,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口与运行模式；0.2.40 仅支持 mirror_test（读写分离/容灾尚未实现）', fields: ['mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.41 运行模式仍仅支持 mirror_test，读策略可在代理运行中随时切换并立即生效', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
@@ -3418,8 +3506,9 @@
             '<input type="text" data-sqlmode-extra="1" placeholder="其他模式（逗号分隔，可选）" value="' + esc(extras.join(',')) + '" autocomplete="off" />' +
             '</div>';
         } else if (def.type === 'select') {
+          const optLabels = def.optionLabels || {};
           control = '<select data-field="' + esc(name) + '">' +
-            def.options.map(o => '<option value="' + esc(o) + '"' + (val === o ? ' selected' : '') + '>' + esc(o) + '</option>').join('') +
+            def.options.map(o => '<option value="' + esc(o) + '"' + (val === o ? ' selected' : '') + '>' + esc(optLabels[o] || o) + '</option>').join('') +
             '</select>';
         } else {
           const extra = def.writeOnly
@@ -4699,6 +4788,9 @@
   $('mirrorSwitch').addEventListener('click', toggleMirror);
   $('mismatchSwitch').addEventListener('click', toggleMismatch);
   $('testMirrorBtn').addEventListener('click', testMirror);
+  if ($('readModeQuick')) $('readModeQuick').addEventListener('change', () => {
+    switchReadMode($('readModeQuick').value);
+  });
 
   let qTimer = null;
   $('sqlSearch').addEventListener('input', () => {
@@ -4709,7 +4801,7 @@
       loadData();
     }, 250);
   });
-  ['kindFilter', 'tableFilter', 'statusFilter', 'durationFilter', 'replicaDurationFilter'].forEach(id => {
+  ['kindFilter', 'tableFilter', 'statusFilter', 'servedByFilter', 'durationFilter', 'replicaDurationFilter'].forEach(id => {
     $(id).addEventListener('change', () => {
       dataOffset = 0;
       setChipActive(chipForCurrent());

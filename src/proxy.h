@@ -259,6 +259,10 @@ struct PreparedStmt {
 // affected rows. At most one runs per session.
 struct MirrorJob {
   enum class Kind { kRead, kWrite } kind = Kind::kRead;
+  // Compare is the classic primary-mode read mirror. ReplicaRead/RaceReplica
+  // are read_mode direct replica reads; they never enter comparison/latch.
+  enum class Route { kCompare, kReplicaRead, kRaceReplica };
+  Route route = Route::kCompare;
 
   uint64_t token = 0;
   std::string sql;
@@ -350,6 +354,22 @@ class ClientSession {
   void on_write_mysql_done();
 
   void start_mirror(const std::shared_ptr<MirrorJob>& job);
+  void start_replica_read();
+  void start_race_replica_read();
+  void on_replica_read_done(const std::shared_ptr<MirrorJob>& job,
+                            const QueryResult& result, const std::string& note,
+                            bool connect_failed, uint64_t worker_ms);
+  void on_race_replica_done(const std::shared_ptr<MirrorJob>& job,
+                            const QueryResult& result, const std::string& note,
+                            bool connect_failed, uint64_t worker_ms);
+  void on_race_primary_done(const QueryResult& result, uint64_t elapsed_ms,
+                            bool connect_failed);
+  void start_primary_fallback(const std::string& note);
+  void finish_race_answer(const QueryResult& result,
+                          const std::string& served_by, uint64_t mysql_ms,
+                          uint64_t replica_ms, const std::string& note);
+  void abandon_direct_replica_route(const std::string& why);
+  void maybe_abandon_direct_on_lock();
   void start_tx_read_mirror();
   bool start_tx_control_mirror(const std::string& exec_sql, bool pre_begin,
                                bool close_after);
@@ -369,11 +389,13 @@ class ClientSession {
                        uint64_t mysql_ms, uint64_t replica_ms,
                        uint64_t affected_rows, const std::string& error,
                        const std::string& db_override = std::string(),
-                       bool force = false);
+                       bool force = false,
+                       const std::string& served_by = std::string("primary"));
   void emit_skipped_batch(const std::vector<std::string>& sqls);
   void emit_job_record(const std::shared_ptr<MirrorJob>& job,
                        const std::string& status, uint64_t replica_ms,
-                       const std::string& error);
+                       const std::string& error,
+                       const std::string& served_by = std::string("primary"));
   void schedule_background_timer();
   void retire_pending(const std::shared_ptr<MirrorJob>& job);
 
@@ -496,6 +518,30 @@ class ClientSession {
 
   QueryResult primary_result_;
   uint64_t primary_read_ms_ = 0;
+  // Commands are routed at start_command() using the current read_mode; in
+  // flight commands keep their route even if the config changes live.
+  enum class ReadRoute { kPrimary, kReplica, kRace };
+  ReadRoute read_route_ = ReadRoute::kPrimary;
+  std::shared_ptr<MirrorJob> replica_read_job_;
+  std::shared_ptr<MirrorJob> race_read_job_;
+  bool replica_fallback_ = false;
+  std::string replica_fallback_note_;
+  // Race state: both branches run independently. The first successful branch
+  // answers; failures wait for the other side. When the replica answers first,
+  // race_primary_inflight_ keeps the next queued command from starting until
+  // the primary WorkItem returns and reclaims primary_.conn.
+  bool race_primary_inflight_ = false;
+  bool race_primary_done_ = false;
+  bool race_primary_ok_ = false;
+  QueryResult race_primary_result_;
+  uint64_t race_primary_ms_ = 0;
+  uint64_t race_primary_token_ = 0;
+  bool race_replica_done_ = false;
+  bool race_replica_ok_ = false;
+  QueryResult race_replica_result_;
+  uint64_t race_replica_ms_ = 0;
+  std::string race_replica_error_;
+  bool race_answered_ = false;
   QueryResult write_primary_;
   uint64_t write_primary_ms_ = 0;
   // Set when the primary worker produced an ON UPDATE-rewritten mirror SQL.

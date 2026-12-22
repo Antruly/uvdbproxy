@@ -15,7 +15,7 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Database engine, chosen explicitly. 0.2.40 accepts mysql for the primary
+  // Database engine, chosen explicitly. 0.2.41 accepts mysql for the primary
   // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
   std::string engine = "mysql";
   // Optional session SQL mode applied immediately after connecting. 从库
@@ -31,6 +31,10 @@ struct Config {
   std::string config_file;  // file actually read, empty when env/defaults only
   std::string data_dir;     // auth.json and, by default, runtime state live here
   std::string mode = "mirror_test";
+  // Read routing policy: primary (default: primary returns, replica compares),
+  // replica (target-db reads from replica with primary fallback), or race
+  // (both sides read; first successful result returns).
+  std::string read_mode = "primary";
   // Non-loopback listen/web addresses need this explicit opt-in. Never
   // defaulted to true, and never inferred from the address itself.
   bool allow_remote = false;
@@ -92,11 +96,17 @@ struct ConfigOverrides {
   std::string mode;
   bool has_allow_remote = false;
   bool allow_remote = false;
+  bool has_read_mode = false;
+  std::string read_mode;
 };
 
 // Normalizes a comma-separated sql_mode list (trim, uppercase, dedupe).
 bool normalize_sql_mode_value(const std::string& in, std::string* out,
                               std::string* err);
+
+// Validates read_mode: only primary | replica | race (case-insensitive).
+bool normalize_read_mode(const std::string& in, std::string* out,
+                         std::string* err);
 
 // Loads an optional INI config file, then overlays PROXY_* environment
 // variables, then the command-line overrides. Returns false and fills *err on
@@ -124,7 +134,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready);
 bool has_remote_listen(const Config& cfg);
 std::string remote_warning(const Config& cfg);
 
-// True when the replica engine is not fully validated in 0.2.40.
+// True when the replica engine is not fully validated in 0.2.41.
 bool engine_is_experimental(const std::string& engine);
 
 // Applies flat PROXY_* key/value updates to the INI file at `path`, preserving

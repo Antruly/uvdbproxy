@@ -122,6 +122,18 @@ bool parse_mode(const std::string& value, std::string* out, std::string* err) {
   return false;
 }
 
+bool parse_read_mode(const std::string& value, std::string* out,
+                     std::string* err) {
+  const std::string v = lower(trim(value));
+  if (v == "primary" || v == "replica" || v == "race") {
+    *out = v;
+    return true;
+  }
+  *err = "invalid read_mode '" + value +
+         "': expected primary, replica or race";
+  return false;
+}
+
 bool parse_engine(const char* key, const std::string& value, std::string* out,
                   std::string* err) {
   const std::string v = lower(value);
@@ -359,6 +371,11 @@ bool normalize_sql_mode_value(const std::string& in, std::string* out,
   return normalize_sql_mode(in, out, err);
 }
 
+bool normalize_read_mode(const std::string& in, std::string* out,
+                         std::string* err) {
+  return parse_read_mode(in, out, err);
+}
+
 std::string canonical_host(std::string host) {
   host = trim(host);
   for (char& ch : host) {
@@ -494,6 +511,19 @@ bool load_config(Config* out, std::string* err, const char* config_path,
     c.field_sources["mode"] = source;
   }
 
+  // Read routing policy. Defaults to primary so existing behavior is unchanged.
+  {
+    const Sourced rm = env_or_sourced("PROXY_READ_MODE", "primary");
+    std::string value = rm.value;
+    const char* source = rm.source;
+    if (cli.has_read_mode) {
+      value = cli.read_mode;
+      source = "cli";
+    }
+    if (!parse_read_mode(value, &c.read_mode, err)) return finish(false);
+    c.field_sources["read_mode"] = source;
+  }
+
   // Remote opt-in. UVDBPROXY_ALLOW_REMOTE is the documented switch;
   // PROXY_ALLOW_REMOTE is accepted for symmetry with the other keys.
   {
@@ -553,9 +583,9 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.40. The replica may be experimental.
+  // primary.engine must be mysql in 0.2.41. The replica may be experimental.
   if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.40 (got '" + c.primary.engine +
+    *err = "primary_engine must be mysql in 0.2.41 (got '" + c.primary.engine +
            "')";
     return finish(false);
   }
@@ -675,6 +705,7 @@ std::string describe_config(const Config& cfg) {
   if (!cfg.config_file.empty()) os << "config=" << cfg.config_file << "\n";
   os << "data_dir=" << cfg.data_dir << "\n";
   os << "mode=" << cfg.mode << "\n";
+  os << "read_mode=" << cfg.read_mode << "\n";
   os << "proxy_enabled=" << (cfg.proxy_enabled ? "1" : "0") << "\n";
   os << "listen=" << cfg.listen_host << ":" << cfg.listen_port << "\n";
   os << "target_db=" << cfg.target_db << "\n";
@@ -731,11 +762,11 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.40";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.41";
   }
   if (cfg.primary.engine != "mysql") {
     return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.40; only mysql is accepted";
+           " is not supported in 0.2.41; only mysql is accepted";
   }
   if (engine_is_experimental(cfg.mirror.engine) == false &&
       cfg.mirror.engine != "mysql") {
@@ -756,6 +787,19 @@ std::string validate_startup(const Config& cfg, bool auth_ready) {
 bool update_config_file(const std::string& path,
                         const std::map<std::string, std::string>& flat_values,
                         std::string* err) {
+  // Reject invalid read_mode values even when called directly, not just
+  // through the HTTP config editor.
+  {
+    auto it = flat_values.find("PROXY_READ_MODE");
+    if (it != flat_values.end()) {
+      std::string normalized;
+      std::string rm_err;
+      if (!parse_read_mode(it->second, &normalized, &rm_err)) {
+        if (err != nullptr) *err = rm_err;
+        return false;
+      }
+    }
+  }
   // Read what is there so comments, sections and unrelated keys survive.
   std::vector<std::string> lines;
   {

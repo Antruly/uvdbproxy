@@ -27,6 +27,9 @@ struct SqlRecord {
   uint64_t affected_rows = 0;
   std::string error;
   std::string replica_engine;
+  // Which upstream actually returned the client result: "primary" or "replica"
+  // (empty for older rows / unset).
+  std::string served_by;
   std::string db;  // session current database when the statement ran
   int manual_skip = 0;  // 1 = operator marked this pending row skipped
   std::string tables;  // unit-separator joined table names (internal)
@@ -48,6 +51,8 @@ struct SqlRecordRow {
 struct SqlQueryFilter {
   std::string kind;
   std::string status;
+  // "" (all) | "primary" | "replica"
+  std::string served_by;
   // "" | "lt1" (<1s) | "1" | "2" | "3" | "4" | "5" | "10" (>=N s)
   std::string duration;
   // Same encoding as `duration`, but filters on replica_ms.

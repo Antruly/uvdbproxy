@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sqlite3.h>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -258,7 +259,7 @@ void clear_proxy_env() {
       "PROXY_MIRROR_USER","PROXY_MIRROR_DB",   "PROXY_MIRROR_ENGINE",
       "PROXY_REPLICA_ENGINE","PROXY_ALLOW_REMOTE","UVDBPROXY_ALLOW_REMOTE",
       "UVDBPROXY_DATA_DIR","PROXY_DATA_DIR",   "PROXY_TARGET_DB",
-      "PROXY_CONFIG"};
+      "PROXY_CONFIG", "PROXY_READ_MODE"};
   for (const char* k : keys) setenv_or_clear(k, nullptr);
 }
 
@@ -273,6 +274,9 @@ void test_config_guard() {
   cli.data_dir = dir;
   CHECK(mdp::load_config(&cfg, &err, nullptr, cli));
   CHECK_EQ(cfg.mode, std::string("mirror_test"));
+  CHECK_EQ(cfg.read_mode, std::string("primary"));
+  CHECK(mdp::describe_config(cfg).find("read_mode=primary") !=
+        std::string::npos);
   CHECK_EQ(cfg.primary.engine, std::string("mysql"));
   CHECK_EQ(cfg.mirror.engine, std::string("mysql"));
   CHECK(cfg.listen_host == "127.0.0.1");
@@ -286,7 +290,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.40") != std::string::npos);
+                       "in 0.2.41") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -372,15 +376,39 @@ void test_config_guard() {
   CHECK_EQ(cfg.field_sources.at("listen_port"), std::string("cli"));
   setenv_or_clear("PROXY_LISTEN_PORT", nullptr);
 
+  // read_mode: env/file parsing, validation, and persistence.
+  setenv("PROXY_READ_MODE", "replica", 1);
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.read_mode, std::string("replica"));
+  CHECK_EQ(cfg.field_sources.at("read_mode"), std::string("env"));
+  setenv("PROXY_READ_MODE", "race", 1);
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.read_mode, std::string("race"));
+  setenv("PROXY_READ_MODE", "replica_split", 1);
+  CHECK(!mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  setenv_or_clear("PROXY_READ_MODE", nullptr);
+  {
+    std::ofstream out(ini.c_str(), std::ios::app);
+    out << "[proxy]\nread_mode=race\n";
+  }
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
+  CHECK_EQ(cfg.read_mode, std::string("race"));
+  CHECK_EQ(cfg.field_sources.at("read_mode"), std::string("file"));
+
   // update_config_file preserves unrelated content and writes 0600.
   std::map<std::string, std::string> values;
   values["PROXY_LISTEN_PORT"] = "7777";
   values["PROXY_REPLICA_ENGINE"] = "wodenbase";
+  values["PROXY_READ_MODE"] = "replica";
   CHECK(mdp::update_config_file(ini, values, &err));
   CHECK_EQ(file_mode_bits(ini), 0600);
   CHECK(mdp::load_config(&cfg, &err, ini.c_str(), cli));
   CHECK_EQ(cfg.listen_port, 7777);
   CHECK_EQ(cfg.mirror.engine, std::string("wodenbase"));
+  CHECK_EQ(cfg.read_mode, std::string("replica"));
+  std::map<std::string, std::string> bad_rm;
+  bad_rm["PROXY_READ_MODE"] = "bogus";
+  CHECK(!mdp::update_config_file(ini, bad_rm, &err));
   std::string text;
   CHECK(read_file(ini, &text, &err));
   CHECK(text.find("[primary]") != std::string::npos);  // section kept
@@ -878,6 +906,92 @@ void test_session_sql_mode_helpers() {
   CHECK_EQ(out, std::string(""));
 }
 
+void test_sql_served_by_store() {
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  // Build an old database without the served_by column and seed a legacy row.
+  sqlite3* raw = nullptr;
+  CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+  if (raw != nullptr) {
+    const char* old_schema =
+        "CREATE TABLE sql_records ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "ts TEXT NOT NULL,"
+        "connection_id INTEGER NOT NULL,"
+        "kind TEXT NOT NULL,"
+        "sql TEXT NOT NULL,"
+        "table_count INTEGER NOT NULL DEFAULT 0,"
+        "status TEXT NOT NULL,"
+        "mysql_ms INTEGER NOT NULL DEFAULT 0,"
+        "replica_ms INTEGER NOT NULL DEFAULT 0,"
+        "affected_rows INTEGER NOT NULL DEFAULT 0,"
+        "error TEXT NOT NULL DEFAULT '',"
+        "replica_engine TEXT NOT NULL DEFAULT ''"
+        ");"
+        "INSERT INTO sql_records (ts, connection_id, kind, sql, table_count, "
+        "status, mysql_ms, replica_ms, affected_rows, error, replica_engine) "
+        "VALUES ('2026-12-20T00:00:00.000Z', 1, 'SELECT', 'SELECT old', 1, "
+        "'success', 10, 0, 1, '', 'mysql');";
+    CHECK(sqlite3_exec(raw, old_schema, nullptr, nullptr, nullptr) ==
+          SQLITE_OK);
+    sqlite3_close(raw);
+  }
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    SqlQueryFilter filter;
+    filter.range = "all";
+    SqlQueryPage page;
+    CHECK(store.query(filter, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(1));
+    CHECK(page.records[0].record.served_by.empty());
+    SqlRecord p = page.records[0].record;
+    p.sql = "SELECT via_primary";
+    p.served_by = "primary";
+    store.enqueue(p);
+    SqlRecord r = p;
+    r.sql = "SELECT via_replica";
+    r.served_by = "replica";
+    store.enqueue(r);
+    SqlRecord skipped = r;
+    skipped.sql = "SELECT pending";
+    skipped.status = "skipped";
+    skipped.served_by = "primary";
+    store.enqueue(skipped);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    store.close();
+  }
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    SqlQueryFilter filter;
+    filter.range = "all";
+    filter.served_by = "replica";
+    SqlQueryPage page;
+    CHECK(store.query(filter, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(1));
+    CHECK_EQ(page.records[0].record.sql, std::string("SELECT via_replica"));
+    CHECK_EQ(page.records[0].record.served_by, std::string("replica"));
+    filter.served_by = "primary";
+    CHECK(store.query(filter, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(2));
+    filter.served_by.clear();
+    CHECK(store.query(filter, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(4));
+    std::vector<SqlRecordRow> rows;
+    CHECK(store.list_skipped(&rows, &err));
+    CHECK_EQ(rows.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(rows[0].record.served_by, std::string("primary"));
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -897,6 +1011,7 @@ int main() {
   test_write_affected_rows_policy();
   test_sql_backlog_store();
   test_sql_pending_cutoff();
+  test_sql_served_by_store();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
