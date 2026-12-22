@@ -46,6 +46,13 @@ struct TableSyncState {
 struct SqlRecordRow {
   int64_t id = 0;
   SqlRecord record;
+  // Populated when group_sql is enabled: total rows in this SQL template
+  // group and the normalized template fingerprint used to expand it.
+  uint64_t group_count = 0;
+  std::string group_key;
+  uint64_t group_min_ms = 0;
+  uint64_t group_max_ms = 0;
+  uint64_t group_avg_ms = 0;
 };
 
 struct SqlQueryFilter {
@@ -58,6 +65,10 @@ struct SqlQueryFilter {
   // Same encoding as `duration`, but filters on replica_ms.
   std::string replica_duration;
   std::string q;  // substring match on SQL
+  // Exact SQL template fingerprint (used to expand a grouped row).
+  std::string group_key;
+  // Collapse rows with the same SQL template into one group row.
+  bool group_sql = false;
   // "" (all) | "single" (0/1 table) | "multi" (>1 table)
   std::string table_scope;
   // Time window: today | 24h | 7d | 30d | 365d | all (empty = no time filter)
@@ -70,6 +81,7 @@ struct SqlQueryPage {
   int64_t total = 0;
   int limit = 50;
   int offset = 0;
+  bool group_sql = false;
   std::vector<SqlRecordRow> records;
 };
 
@@ -113,6 +125,8 @@ struct SqlCompareFilter {
   std::string faster;       // "" | "primary" (primary faster) | "replica"
   std::string latency_basis;  // "slow" | "fast" | "primary" | "replica"
   int per_sql_limit = 0;      // 0 = unlimited; else max rows per SQL fingerprint
+  bool group_sql = false;     // collapse matching rows into one row per fingerprint
+  std::string group_key;      // expand exactly this fingerprint (with group_sql=false)
   std::vector<int64_t> ids;   // optional explicit record ids
   int limit = 100;
   int offset = 0;
@@ -126,6 +140,11 @@ struct SqlCompareRow {
   uint64_t slower_ms = 0;
   double pct = 0.0;
   std::string faster_side;  // primary | replica
+  // Populated when grouping is enabled.
+  uint64_t group_count = 0;
+  std::string group_key;
+  uint64_t group_max_diff_ms = 0;
+  double group_avg_diff_ms = 0.0;
 };
 
 struct SqlComparePage {
@@ -214,7 +233,7 @@ class SqlStore {
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err,
-               int per_sql_limit = 0);
+               int per_sql_limit = 0, bool group_sql = false);
   int64_t max_record_id();
   // Comparison rows where both primary and replica executed and timings are
   // positive. `after_id` is used by incremental UI caches.
@@ -299,7 +318,8 @@ class SqlStore {
   void write_batch(const std::vector<SqlRecord>& batch);
   bool ensure_schema(sqlite3* db, std::string* err);
   bool analyze_locked(const std::string& range, SqlAnalysis* out,
-                      std::string* err, int per_sql_limit = 0);
+                      std::string* err, int per_sql_limit = 0,
+                      bool group_sql = false);
 
   std::string path_;
   sqlite3* write_db_ = nullptr;

@@ -1041,6 +1041,72 @@ void test_sql_analysis_per_template() {
     SqlAnalysis a_all;
     CHECK(store.analyze("all", &a_all, &err, 0));
     CHECK_EQ(a_all.top_slow.size(), static_cast<std::size_t>(7));
+
+    // Group repeated SQL templates by fingerprint (different literal values
+    // collapse into one row with a group count and expansion key).
+    const std::string fp_t =
+        SqlStore::sql_fingerprint("SELECT * FROM t WHERE id=0");
+    const std::string fp_u =
+        SqlStore::sql_fingerprint("SELECT * FROM u WHERE id=0");
+    SqlQueryFilter gf;
+    gf.range = "all";
+    gf.group_sql = true;
+    SqlQueryPage gp;
+    CHECK(store.query(gf, &gp, &err));
+    CHECK(gp.group_sql);
+    CHECK_EQ(gp.total, static_cast<int64_t>(2));
+    CHECK_EQ(gp.records.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(gp.records[0].group_count, static_cast<uint64_t>(2));
+    CHECK_EQ(gp.records[0].group_key, fp_u);
+    CHECK_EQ(gp.records[1].group_count, static_cast<uint64_t>(5));
+    CHECK_EQ(gp.records[1].group_key, fp_t);
+    gf.group_sql = false;
+    gf.group_key = fp_t;
+    SqlQueryPage expanded;
+    CHECK(store.query(gf, &expanded, &err));
+    CHECK_EQ(expanded.total, static_cast<int64_t>(5));
+    CHECK_EQ(expanded.records.size(), static_cast<std::size_t>(5));
+
+    SqlAnalysis a_grouped;
+    CHECK(store.analyze("all", &a_grouped, &err, 0, true));
+    CHECK_EQ(a_grouped.top_slow.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(a_grouped.top_slow[0].group_count, static_cast<uint64_t>(2));
+    CHECK_EQ(a_grouped.top_slow[0].group_key, fp_u);
+    CHECK_EQ(a_grouped.top_slow[0].group_min_ms, static_cast<uint64_t>(15));
+    CHECK_EQ(a_grouped.top_slow[0].group_max_ms, static_cast<uint64_t>(16));
+    CHECK_EQ(a_grouped.top_slow[0].group_avg_ms, static_cast<uint64_t>(16));
+    CHECK_EQ(a_grouped.top_slow[1].group_count, static_cast<uint64_t>(5));
+    CHECK_EQ(a_grouped.top_slow[1].group_key, fp_t);
+    CHECK_EQ(a_grouped.top_slow[1].group_min_ms, static_cast<uint64_t>(10));
+    CHECK_EQ(a_grouped.top_slow[1].group_max_ms, static_cast<uint64_t>(14));
+    CHECK_EQ(a_grouped.top_slow[1].group_avg_ms, static_cast<uint64_t>(12));
+
+    SqlCompareFilter cf;
+    cf.range = "all";
+    cf.group_sql = true;
+    SqlComparePage cg;
+    CHECK(store.compare_query(cf, 0, 0, &cg, &err));
+    CHECK_EQ(cg.total, static_cast<int64_t>(2));
+    CHECK_EQ(cg.rows.size(), static_cast<std::size_t>(2));
+    for (const auto& row : cg.rows) {
+      if (row.group_key == fp_t) {
+        CHECK_EQ(row.group_count, static_cast<uint64_t>(5));
+        CHECK_EQ(row.group_max_diff_ms, static_cast<uint64_t>(126));
+        CHECK(std::abs(row.group_avg_diff_ms - 108.0) < 0.01);
+      } else if (row.group_key == fp_u) {
+        CHECK_EQ(row.group_count, static_cast<uint64_t>(2));
+        CHECK_EQ(row.group_max_diff_ms, static_cast<uint64_t>(144));
+        CHECK(std::abs(row.group_avg_diff_ms - 139.5) < 0.01);
+      } else {
+        CHECK(false);
+      }
+    }
+    cf.group_sql = false;
+    cf.group_key = fp_t;
+    SqlComparePage cexpanded;
+    CHECK(store.compare_query(cf, 0, 0, &cexpanded, &err));
+    CHECK_EQ(cexpanded.total, static_cast<int64_t>(5));
+    CHECK_EQ(cexpanded.rows.size(), static_cast<std::size_t>(5));
     store.close();
   }
   std::remove(db_path.c_str());

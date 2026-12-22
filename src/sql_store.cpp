@@ -1172,6 +1172,9 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
     if (!filter.q.empty()) {
       add("instr(lower(sql), lower(?)) > 0", filter.q);
     }
+    if (!filter.group_key.empty()) {
+      add("uvdb_sql_fingerprint(sql) = ?", filter.group_key);
+    }
   }
   std::string range_bound;
   if (time_range_bound(range, &range_bound)) {
@@ -1240,22 +1243,46 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
   SqlQueryPage page;
   page.limit = limit;
   page.offset = offset;
+  page.group_sql = filter.group_sql;
   {
     sqlite3_stmt* stmt = nullptr;
-    if (!prepare_where(read_db_, "SELECT COUNT(*) FROM sql_records", where,
-                       &stmt)) {
+    const std::string count_sql =
+        filter.group_sql
+            ? "SELECT COUNT(*) FROM (SELECT 1 FROM sql_records" +
+                  (where.sql.empty() ? std::string() : " WHERE " + where.sql) +
+                  " GROUP BY uvdb_sql_fingerprint(sql))"
+            : "SELECT COUNT(*) FROM sql_records" +
+                  (where.sql.empty() ? std::string() : " WHERE " + where.sql);
+    if (sqlite3_prepare_v2(read_db_, count_sql.c_str(), -1, &stmt, nullptr) !=
+        SQLITE_OK) {
       if (err != nullptr) *err = sqlite3_errmsg(read_db_);
       return false;
+    }
+    for (std::size_t i = 0; i < where.args.size(); ++i) {
+      bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
     }
     if (sqlite3_step(stmt) == SQLITE_ROW) {
       page.total = sqlite3_column_int64(stmt, 0);
     }
     sqlite3_finalize(stmt);
   }
-  const std::string sql = std::string("SELECT ") + kSelectColumns +
-                          " FROM sql_records" +
-                          (where.sql.empty() ? "" : " WHERE " + where.sql) +
-                          " ORDER BY id DESC LIMIT ? OFFSET ?";
+  std::string sql;
+  if (filter.group_sql) {
+    // One representative row per SQL template (the newest record), plus the
+    // total number of rows collapsed into that group.
+    sql = std::string("SELECT ") + kSelectColumns +
+          ", uvdb_g.uvdb_gcount FROM sql_records JOIN (SELECT "
+          "uvdb_sql_fingerprint(sql) AS uvdb_fp, COUNT(*) AS uvdb_gcount, "
+          "MAX(id) AS uvdb_maxid FROM sql_records" +
+          (where.sql.empty() ? std::string() : " WHERE " + where.sql) +
+          " GROUP BY uvdb_fp ORDER BY uvdb_maxid DESC LIMIT ? OFFSET ?) "
+          "AS uvdb_g ON sql_records.id = uvdb_g.uvdb_maxid ORDER BY "
+          "uvdb_g.uvdb_maxid DESC";
+  } else {
+    sql = std::string("SELECT ") + kSelectColumns + " FROM sql_records" +
+          (where.sql.empty() ? "" : " WHERE " + where.sql) +
+          " ORDER BY id DESC LIMIT ? OFFSET ?";
+  }
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) !=
       SQLITE_OK) {
@@ -1272,6 +1299,10 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
     SqlRecordRow row;
     row.id = sqlite3_column_int64(stmt, 0);
     row.record = read_record_from(stmt, 1);
+    if (filter.group_sql) {
+      row.group_count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 16));
+      row.group_key = SqlStore::sql_fingerprint(row.record.sql);
+    }
     page.records.push_back(std::move(row));
   }
   sqlite3_finalize(stmt);
@@ -1676,7 +1707,8 @@ bool SqlStore::update_record_outcome(int64_t id, const std::string& status,
 }
 
 bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
-                              std::string* err, int per_sql_limit) {
+                              std::string* err, int per_sql_limit,
+                              bool group_sql) {
   if (read_db_ == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
@@ -1804,9 +1836,11 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
   result.replica_p95_ms =
       percentile_for(95, "replica_ms", "idx_sql_records_replica_ms_id_ts");
 
-  // Top slow statements. With per_sql_limit > 0, cap each normalized SQL
-  // template so repeated queries with different literal values do not fill
-  // the whole ranking.
+  // Top slow statements. With group_sql, collapse each normalized SQL
+  // template into one group row (representative = slowest occurrence) and
+  // keep its occurrence count/min/avg/max latency. Otherwise, with
+  // per_sql_limit > 0, cap each template so repeated queries with different
+  // literal values do not fill the whole ranking.
   auto top_slow_for = [&](const std::string& metric, const std::string& index_name,
                           std::vector<SqlRecordRow>* dst) {
     const std::string base =
@@ -1814,7 +1848,23 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         " FROM sql_records INDEXED BY " + index_name +
         (where.sql.empty() ? "" : " WHERE " + where.sql);
     std::string sql;
-    if (per_sql_limit > 0) {
+    if (group_sql) {
+      const std::string fp = "uvdb_sql_fingerprint(sql)";
+      const std::string inner =
+          std::string("SELECT ") + kSelectColumns +
+          ", COUNT(*) OVER (PARTITION BY " + fp + ") AS uvdb_gcount"
+          ", AVG(CAST(" + metric + " AS REAL)) OVER (PARTITION BY " + fp +
+          ") AS uvdb_gavg"
+          ", MIN(" + metric + ") OVER (PARTITION BY " + fp + ") AS uvdb_gmin"
+          ", MAX(" + metric + ") OVER (PARTITION BY " + fp + ") AS uvdb_gmax"
+          ", ROW_NUMBER() OVER (PARTITION BY " + fp + " ORDER BY " + metric +
+          " DESC, id DESC) AS uvdb_rn FROM sql_records INDEXED BY " +
+          index_name + (where.sql.empty() ? "" : " WHERE " + where.sql);
+      sql = std::string("SELECT ") + kSelectColumns +
+            ", uvdb_gcount, uvdb_gavg, uvdb_gmin, uvdb_gmax FROM (" + inner +
+            ") AS uvdb_grouped WHERE uvdb_rn = 1 ORDER BY " + metric +
+            " DESC, id DESC LIMIT 10";
+    } else if (per_sql_limit > 0) {
       const std::string inner =
           std::string("SELECT ") + kSelectColumns +
           ", ROW_NUMBER() OVER (PARTITION BY uvdb_sql_fingerprint(sql)"
@@ -1838,6 +1888,17 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         SqlRecordRow row;
         row.id = sqlite3_column_int64(stmt, 0);
         row.record = read_record_from(stmt, 1);
+        if (group_sql) {
+          row.group_count =
+              static_cast<uint64_t>(sqlite3_column_int64(stmt, 16));
+          row.group_avg_ms = static_cast<uint64_t>(
+              sqlite3_column_double(stmt, 17) + 0.5);
+          row.group_min_ms =
+              static_cast<uint64_t>(sqlite3_column_int64(stmt, 18));
+          row.group_max_ms =
+              static_cast<uint64_t>(sqlite3_column_int64(stmt, 19));
+          row.group_key = SqlStore::sql_fingerprint(row.record.sql);
+        }
         dst->push_back(std::move(row));
       }
       sqlite3_finalize(stmt);
@@ -1852,13 +1913,13 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
 }
 
 bool SqlStore::analyze(const std::string& range, SqlAnalysis* out,
-                       std::string* err, int per_sql_limit) {
+                       std::string* err, int per_sql_limit, bool group_sql) {
   std::lock_guard<std::mutex> lock(read_mu_);
   if (read_db_ == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
-  return analyze_locked(range, out, err, per_sql_limit);
+  return analyze_locked(range, out, err, per_sql_limit, group_sql);
 }
 
 bool SqlStore::set_table_state(const std::string& table,
@@ -1976,6 +2037,7 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
   qf.status = filter.status;
   qf.q = filter.q;
   qf.range = filter.range;
+  qf.group_key = filter.group_key;
   WhereClause where = build_where(qf, true, "");
   auto add = [&](const std::string& cond) {
     if (!where.sql.empty()) where.sql += " AND ";
@@ -2026,11 +2088,18 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
   int per_sql_limit = filter.per_sql_limit;
   if (per_sql_limit < 0) per_sql_limit = 0;
   if (per_sql_limit > 100) per_sql_limit = 100;
+  // A group_key request expands one group into its member rows; grouping
+  // takes precedence over per-template caps.
+  const bool grouped = filter.group_sql && filter.group_key.empty();
   auto run_count = [&]() -> int64_t {
     sqlite3_stmt* st = nullptr;
     int64_t total = 0;
     std::string sql = "SELECT COUNT(*) FROM sql_records WHERE " + where.sql;
-    if (per_sql_limit > 0) {
+    if (grouped) {
+      sql = "SELECT COUNT(DISTINCT uvdb_sql_fingerprint(sql)) FROM "
+            "sql_records WHERE " +
+            where.sql;
+    } else if (per_sql_limit > 0) {
       sql = "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER "
             "(PARTITION BY uvdb_sql_fingerprint(sql) ORDER BY "
             "ABS(mysql_ms - replica_ms) DESC, id DESC) AS uvdb_rn "
@@ -2067,7 +2136,24 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
     if (offset < 0) offset = 0;
   }
   std::string sql;
-  if (per_sql_limit > 0) {
+  if (grouped) {
+    const std::string fp = "uvdb_sql_fingerprint(sql)";
+    const std::string inner =
+        std::string("SELECT ") + kSelectColumns +
+        ", COUNT(*) OVER (PARTITION BY " + fp + ") AS uvdb_gcount"
+        ", MAX(ABS(mysql_ms - replica_ms)) OVER (PARTITION BY " + fp +
+        ") AS uvdb_gmaxdiff"
+        ", AVG(ABS(mysql_ms - replica_ms)) OVER (PARTITION BY " + fp +
+        ") AS uvdb_gavgdiff"
+        ", ROW_NUMBER() OVER (PARTITION BY " + fp +
+        " ORDER BY ABS(mysql_ms - replica_ms) DESC, id DESC) AS uvdb_rn "
+        "FROM sql_records WHERE " +
+        where.sql + ") AS uvdb_grouped WHERE uvdb_rn = 1 ORDER BY "
+        "ABS(mysql_ms - replica_ms) DESC, id DESC LIMIT " +
+        std::to_string(limit) + " OFFSET " + std::to_string(offset);
+    sql = std::string("SELECT ") + kSelectColumns +
+          ", uvdb_gcount, uvdb_gmaxdiff, uvdb_gavgdiff FROM (" + inner;
+  } else if (per_sql_limit > 0) {
     sql = std::string("SELECT ") + kSelectColumns +
           " FROM (SELECT " + kSelectColumns +
           ", ROW_NUMBER() OVER (PARTITION BY uvdb_sql_fingerprint(sql) "
@@ -2106,6 +2192,14 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
                   ? static_cast<double>(row.diff_ms) * 100.0 /
                         static_cast<double>(row.faster_ms)
                   : 0.0;
+    if (grouped) {
+      row.group_count =
+          static_cast<uint64_t>(sqlite3_column_int64(st, 16));
+      row.group_key = SqlStore::sql_fingerprint(row.record.sql);
+      row.group_max_diff_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(st, 17));
+      row.group_avg_diff_ms = sqlite3_column_double(st, 18);
+    }
     out->rows.push_back(std::move(row));
   }
   sqlite3_finalize(st);

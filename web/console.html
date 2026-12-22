@@ -601,6 +601,16 @@
   .chart-legend{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:6px;font-size:12px}
   .chart-legend span{display:inline-flex;align-items:center;gap:5px}
   .chart-legend i{display:inline-block;width:12px;height:3px;border-radius:2px}
+  .group-badge{margin-right:4px;white-space:nowrap}
+  .group-expand-row > td{padding:0 10px 10px;background:transparent}
+  .group-children{padding:8px 10px 10px;border-top:1px dashed var(--line-soft);background:var(--surface-2);border-radius:0 0 8px 8px}
+  .group-child-head{margin-bottom:6px;font-size:12px}
+  .group-child-table{width:100%;border-collapse:collapse;font-size:12px}
+  .group-child-table th{text-align:left;color:var(--muted);font-weight:600;padding:5px 8px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+  .group-child-table td{padding:5px 8px;border-bottom:1px dashed var(--line-soft);vertical-align:top}
+  .group-child-table tr.clickable-row{cursor:pointer}
+  .group-child-table tr.clickable-row:hover td{background:var(--surface-3)}
+  tr.group-row.is-expanded > td{background:var(--surface-3)}
 </style>
 </head>
 <body>
@@ -882,6 +892,10 @@
             <option value="365d">最近一年</option>
             <option value="all">全部时间</option>
           </select>
+          <select class="filter" id="dataGroupSql" aria-label="SQL 归类" title="按 SQL 模板归类：忽略字符串/数值字面量与空白，只差查询条件值的相同 SQL 合并为一行，显示同类条数；点击行可展开查看同类明细">
+            <option value="1" selected>按 SQL 归类</option>
+            <option value="0">逐条明细</option>
+          </select>
           <select class="filter" id="kindFilter" aria-label="SQL 类型">
             <option value="">全部类型</option>
             <option value="SELECT">SELECT</option>
@@ -982,7 +996,11 @@
               <option value="365d">最近一年</option>
               <option value="all">全部</option>
             </select>
-            <select class="filter" id="aPerSql" aria-label="同类 SQL 上限" title="按 SQL 模板归一（忽略字符串/数值字面量），同类最多展示指定条数，避免相同 SQL 不同查询值刷屏；适用于慢 SQL 排行与主从耗时比对">
+            <select class="filter" id="aGroupSql" aria-label="SQL 归类" title="按 SQL 模板归类：忽略字符串/数值字面量与空白，只差查询条件值的相同 SQL 合并为一行，慢 SQL 排行与主从耗时比对都按类展示；点击行可展开查看同类明细">
+              <option value="1" selected>按 SQL 归类</option>
+              <option value="0">逐条展开</option>
+            </select>
+            <select class="filter" id="aPerSql" aria-label="同类 SQL 上限" title="仅逐条模式下生效：按 SQL 模板归一（忽略字符串/数值字面量），同类最多展示指定条数，避免相同 SQL 不同查询值刷屏">
               <option value="3" selected>同类仅 3 条</option>
               <option value="1">同类仅 1 条</option>
               <option value="5">同类仅 5 条</option>
@@ -2289,7 +2307,7 @@
   let dataLimit = 50;
   let currentRecords = [];
 
-  function dataQuery(includePage) {
+  function dataQuery(includePage, includeGroup) {
     const p = new URLSearchParams();
     if (includePage) {
       p.set('limit', String(dataLimit));
@@ -2303,7 +2321,10 @@
     const replicaDuration = $('replicaDurationFilter').value;
     const q = $('sqlSearch').value.trim();
     const range = ($('dataRange') && $('dataRange').value) || 'today';
+    const groupEl = $('dataGroupSql');
+    const groupSql = (includeGroup !== false) && groupEl && groupEl.value === '1';
     p.set('range', range);
+    if (groupSql) p.set('group_sql', '1');
     if (kind) p.set('kind', kind);
     if (tables) p.set('tables', tables);
     if (status) p.set('status', status);
@@ -2368,9 +2389,83 @@
     dataOffset = 0;
     loadData();
   }
+  function renderSqlGroupChildren(container, data, title, onPick) {
+    const records = Array.isArray(data.records) ? data.records : [];
+    const total = Number(data.total) || records.length;
+    container.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'group-child-head muted';
+    head.textContent = title + ' · 共 ' + fmtNum(total) + ' 条' +
+      (records.length < total ? ' · 显示前 ' + fmtNum(records.length) + ' 条' : '') +
+      ' · 点击任意一行查看完整详情';
+    container.appendChild(head);
+    if (!records.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-inline';
+      empty.textContent = '暂无同类明细';
+      container.appendChild(empty);
+      return;
+    }
+    const table = document.createElement('table');
+    table.className = 'group-child-table';
+    table.innerHTML = '<thead><tr><th style="width:116px">时间</th><th style="width:72px">类型</th><th>SQL</th><th style="width:82px">MySQL</th><th style="width:82px">从库</th><th style="width:80px">状态</th></tr></thead><tbody></tbody>';
+    const tb = table.querySelector('tbody');
+    records.forEach(r => {
+      const tr = document.createElement('tr');
+      tr.className = 'clickable-row';
+      tr.innerHTML = '<td class="mono muted">' + esc(formatTimeShort(r.ts)) + '</td>' +
+        '<td>' + kindTag(r.kind) + '</td>' +
+        '<td><div class="sql-cell">' + esc(shortSql(r.sql, 220)) + '</div>' +
+        (r.error ? '<div class="row-sub"' + (r.status === 'success' ? '' : ' style="color:var(--danger)"') + '>' + esc(shortSql(r.error, 120)) + '</div>' : '') +
+        '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) + (r.served_by ? ' · ' + servedByTag(r.served_by) : '') + '</div></td>' +
+        '<td class="num">' + esc(formatMs(r.mysql_ms)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.replica_ms)) + '</td>' +
+        '<td>' + (r.manual_skip ? '<span class="tag warn">跳过</span>' : statusTag(r.status)) + '</td>';
+      tr.addEventListener('click', () => { if (onPick) onPick(r); });
+      tb.appendChild(tr);
+    });
+    container.appendChild(table);
+  }
+  async function loadSqlGroupChildren(container, groupKey, params, title, onPick) {
+    const p = new URLSearchParams(params || {});
+    p.delete('group_sql'); p.delete('group_key'); p.delete('limit'); p.delete('offset');
+    p.set('group_key', groupKey);
+    p.set('limit', '200');
+    p.set('offset', '0');
+    const d = await api('/api/sql?' + p.toString());
+    renderSqlGroupChildren(container, d, title || '同类 SQL 明细', onPick);
+  }
+  async function toggleDataGroupRow(row, idx) {
+    const rec = currentRecords[idx];
+    if (!rec || !rec.group_key) return;
+    const next = row.nextElementSibling;
+    if (next && next.classList.contains('group-expand-row')) {
+      next.remove();
+      row.classList.remove('is-expanded');
+      return;
+    }
+    const exp = document.createElement('tr');
+    exp.className = 'group-expand-row';
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    const box = document.createElement('div');
+    box.className = 'group-children';
+    box.innerHTML = '<div class="muted group-child-head">加载同类明细…</div>';
+    cell.appendChild(box);
+    exp.appendChild(cell);
+    row.parentNode.insertBefore(exp, row.nextSibling);
+    row.classList.add('is-expanded');
+    try {
+      await loadSqlGroupChildren(box, rec.group_key, dataQuery(false, false), '同类 SQL 明细', r => showRecordDetail(r));
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      box.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
   function renderDataTable(data) {
     const tbody = $('dataBody');
     const rows = data.records || [];
+    const grouped = !!data.group_sql;
     currentRecords = rows;
     if (data.store_unavailable) {
       tbody.innerHTML = '<tr><td colspan="8" class="empty-inline">SQLite 存储不可用</td></tr>';
@@ -2381,12 +2476,16 @@
         const err = r.error ? '<div class="row-sub"' + (r.status === 'success' ? '' : ' style="color:var(--danger)"') + '>' + esc(shortSql(r.error, 120)) + '</div>' : '';
         const slow = Number(r.mysql_ms) >= 1000 ? ' style="color:var(--danger)"' : '';
         const tableLabel = Number(r.table_count) > 1 ? '多表' : '单表';
-        return '<tr class="clickable-row" data-record-idx="' + i + '" tabindex="0">' +
+        const gc = Number(r.group_count) || 0;
+        const badge = grouped && gc > 1 ? '<span class="tag info group-badge" title="同类 SQL 共 ' + esc(fmtNum(gc)) + ' 条（忽略字面量值与空白）">同类 ×' + esc(fmtNum(gc)) + '</span> ' : '';
+        const expandable = grouped && gc > 1 && r.group_key;
+        const groupSub = grouped && gc > 1 ? (' · 同类 ' + fmtNum(gc) + ' 条' + (expandable ? '，点击展开' : '')) : '';
+        return '<tr class="clickable-row' + (expandable ? ' group-row' : '') + '" data-record-idx="' + i + '"' + (expandable ? ' data-group-expand="1"' : '') + ' tabindex="0">' +
           '<td class="mono muted">' + esc(formatTimeShort(r.ts)) + '</td>' +
           '<td>' + kindTag(r.kind) + '</td>' +
-          '<td><div class="sql-cell">' + esc(shortSql(r.sql, 280)) + '</div>' + err +
+          '<td><div class="sql-cell">' + badge + esc(shortSql(r.sql, 280)) + '</div>' + err +
           '<div class="row-sub">#' + esc(r.id) + ' · conn ' + esc(r.connection_id) +
-          (r.served_by ? ' · ' + servedByTag(r.served_by) : '') + '</div></td>' +
+          (r.served_by ? ' · ' + servedByTag(r.served_by) : '') + groupSub + '</div></td>' +
           '<td class="num">' + esc(tableLabel) + ' <span class="muted">(' + esc(r.table_count) + ')</span></td>' +
           '<td class="num"' + slow + '>' + esc(formatMs(r.mysql_ms)) + '</td>' +
           '<td class="num"' + (Number(r.replica_ms) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + (r.manual_skip ? '<span style="color:var(--warn)" title="' + esc(r.error || '手动跳过') + '">跳过</span>' : (r.status === 'error' ? '<span style="color:var(--danger)" title="' + esc(r.error || '从库执行失败') + '">执行失败</span>' : (r.status === 'skipped' ? '<span style="color:var(--warn)" title="' + esc(r.error || '从库未执行') + '">未执行</span>' : ((r.error || '').indexOf('未镜像') === 0 ? '<span class="muted" title="' + esc(r.error) + '">未镜像</span>' : esc(formatMs(r.replica_ms)))))) + '</td>' +
@@ -2395,8 +2494,13 @@
           '</tr>';
       }).join('');
       tbody.querySelectorAll('[data-record-idx]').forEach(row => {
+        const idx = Number(row.dataset.recordIdx);
         const open = () => {
-          const r = currentRecords[Number(row.dataset.recordIdx)];
+          if (row.dataset.groupExpand === '1') {
+            toggleDataGroupRow(row, idx);
+            return;
+          }
+          const r = currentRecords[idx];
           if (r) showRecordDetail(r);
         };
         row.addEventListener('click', open);
@@ -2405,18 +2509,20 @@
     }
     const from = dataTotal === 0 ? 0 : dataOffset + 1;
     const to = Math.min(dataOffset + rows.length, dataTotal);
-    $('dataPageInfo').textContent = '共 ' + fmtNum(dataTotal) + ' 条 · 当前显示第 ' + from + '–' + to + ' 条';
+    const unit = grouped ? ' 类' : ' 条';
+    $('dataPageInfo').textContent = '共 ' + fmtNum(dataTotal) + unit +
+      (grouped ? '（按 SQL 模板归并）' : '') + ' · 当前显示第 ' + from + '–' + to + unit;
     $('dataPageNum').textContent = String(Math.floor(dataOffset / Math.max(1, dataLimit)) + 1);
     $('dataPrev').disabled = dataOffset <= 0;
     $('dataNext').disabled = dataOffset + dataLimit >= dataTotal;
-    const qs = dataQuery(false);
+    const qs = dataQuery(false, false);
     $('exportCsv').href = '/api/sql/export.csv' + (qs ? '?' + qs : '');
     const badge = $('sqlNavBadge');
     if (badge) badge.textContent = data.store_unavailable ? '-' : compactCount(dataTotal);
   }
   async function loadData() {
     try {
-      const data = await api('/api/sql?' + dataQuery(true));
+      const data = await api('/api/sql?' + dataQuery(true, true));
       dataTotal = Number(data.total) || 0;
       dataLimit = Number(data.limit) || dataLimit || 50;
       renderDataTable(data);
@@ -2490,6 +2596,44 @@
 
   // ---------- analytics ----------
   let currentTopSlow = [];
+  function analyticsGrouped() {
+    const el = $('aGroupSql');
+    return !el || el.value !== '0';
+  }
+  function syncAnalyticsGroupControl() {
+    const grouped = analyticsGrouped();
+    const per = $('aPerSql');
+    if (per) {
+      per.disabled = grouped;
+      per.style.display = grouped ? 'none' : '';
+    }
+  }
+  async function toggleSlowGroup(tr, rec) {
+    const next = tr.nextElementSibling;
+    if (next && next.classList.contains('group-expand-row')) {
+      next.remove();
+      tr.classList.remove('is-expanded');
+      return;
+    }
+    const exp = document.createElement('tr');
+    exp.className = 'group-expand-row';
+    const cell = document.createElement('td');
+    cell.colSpan = 4;
+    const box = document.createElement('div');
+    box.className = 'group-children';
+    box.innerHTML = '<div class="muted group-child-head">加载同类明细…</div>';
+    cell.appendChild(box);
+    exp.appendChild(cell);
+    tr.parentNode.insertBefore(exp, tr.nextSibling);
+    tr.classList.add('is-expanded');
+    try {
+      const range = ($('aRange') && $('aRange').value) || 'today';
+      await loadSqlGroupChildren(box, rec.group_key, { range: range }, '同类 SQL 明细', r => showRecordDetail(r));
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      box.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
   function rangeLabel(range) {
     if (range === 'today') return '今天';
     if (range === '24h') return '最近 24 小时';
@@ -2538,9 +2682,11 @@
     $('aP50Label').textContent = 'P50 ' + sideName + '耗时';
     $('aP95Label').textContent = 'P95 ' + sideName + '耗时';
     $('aMaxLabel').textContent = '最大' + sideName + '耗时';
+    const grouped = !!a.group_sql;
     $('aSlowDesc').textContent = '按' + sideName + '执行耗时' +
-      (Number(src.per_sql_limit) > 0 ? ' · 同类每类≤' + src.per_sql_limit + '条' : '') +
-      ' · 点击行查看详情';
+      (grouped ? ' · 按 SQL 模板归类（同类合并）'
+               : (Number(src.per_sql_limit) > 0 ? ' · 同类每类≤' + src.per_sql_limit + '条' : '')) +
+      ' · ' + (grouped ? '点击行展开同类明细' : '点击行查看详情');
     $('aSlowSideHead').textContent = sideName;
     $('aP50').textContent = formatMs(src.p50_ms);
     $('aP95').textContent = formatMs(src.p95_ms);
@@ -2598,17 +2744,26 @@
       topBody.innerHTML = top.map((r, i) => {
         const heat = r.status === 'success' ? 'cool' : (r.status === 'row_order' ? 'warm' : 'hot');
         const dur = r[mkey];
-        return '<tr class="clickable-row" data-top-idx="' + i + '" tabindex="0">' +
-          '<td>' + kindTag(r.kind) + ' <span class="mono">' + esc(shortSql(r.sql, 90)) + '</span></td>' +
+        const gc = Number(r.group_count) || 0;
+        const badge = grouped && gc > 1 ? '<span class="tag info group-badge" title="同类 SQL 共 ' + esc(fmtNum(gc)) + ' 条（忽略字面量值与空白）">同类 ×' + esc(fmtNum(gc)) + '</span>' : '';
+        const expandable = grouped && gc > 1 && r.group_key;
+        return '<tr class="clickable-row' + (expandable ? ' group-row' : '') + '" data-top-idx="' + i + '"' + (expandable ? ' data-top-group="1"' : '') + ' tabindex="0">' +
+          '<td>' + kindTag(r.kind) + ' ' + badge + ' <span class="mono">' + esc(shortSql(r.sql, 90)) + '</span></td>' +
           '<td class="mono">' + esc(sqlTable(r.sql)) + '</td>' +
           '<td class="num"' + (Number(dur) >= 1000 ? ' style="color:var(--danger)"' : '') + '>' + esc(formatMs(dur)) + '</td>' +
           '<td><span class="heat ' + heat + '">' + esc(statusCn(r.status)) + '</span></td>' +
           '</tr>';
       }).join('');
       topBody.querySelectorAll('[data-top-idx]').forEach(row => {
+        const idx = Number(row.dataset.topIdx);
         const open = () => {
-          const r = currentTopSlow[Number(row.dataset.topIdx)];
-          if (r) showRecordDetail(r);
+          const r = currentTopSlow[idx];
+          if (!r) return;
+          if (row.dataset.topGroup === '1') {
+            toggleSlowGroup(row, r);
+            return;
+          }
+          showRecordDetail(r);
         };
         row.addEventListener('click', open);
         row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
@@ -2618,11 +2773,15 @@
   let currentAnalysis = null;
   async function loadAnalysis() {
     const range = $('aRange').value || 'today';
+    const grouped = analyticsGrouped();
     const perSqlEl = $('aPerSql');
     const perSql = perSqlEl ? String(perSqlEl.value || '0') : '0';
+    const p = new URLSearchParams();
+    p.set('range', range);
+    if (grouped) p.set('group_sql', '1');
+    else p.set('per_sql_limit', perSql);
     try {
-      const a = await api('/api/analysis?range=' + encodeURIComponent(range) +
-        '&per_sql_limit=' + encodeURIComponent(perSql));
+      const a = await api('/api/analysis?' + p.toString());
       currentAnalysis = a;
       renderAnalytics(a);
     } catch (e) {
@@ -2689,7 +2848,7 @@
       btn.textContent = oldLabel;
     }
   }
-  function compareFilterQuery() {
+  function compareFilterBase() {
     const p = new URLSearchParams();
     p.set('range', ($('aRange') && $('aRange').value) || 'today');
     const setIf = (id, key) => { const el = $(id); if (el && String(el.value).trim() !== '') p.set(key, String(el.value).trim()); };
@@ -2702,7 +2861,15 @@
     setIf('cmpMinMs', 'min_ms');
     setIf('cmpMaxMs', 'max_ms');
     setIf('cmpQ', 'q');
-    setIf('aPerSql', 'per_sql_limit');
+    return p.toString();
+  }
+  function compareFilterQuery() {
+    const p = new URLSearchParams(compareFilterBase());
+    if (analyticsGrouped()) p.set('group_sql', '1');
+    else {
+      const per = $('aPerSql');
+      if (per && String(per.value).trim() !== '') p.set('per_sql_limit', String(per.value).trim());
+    }
     p.set('limit', '200');
     return p.toString();
   }
@@ -2753,10 +2920,92 @@
     const btn = $('cmpReplayBtn');
     if (btn) btn.addEventListener('click', () => { closeDrawer(); replayReadOnlySql(r.sql || '', r.id, r.db || ''); });
   }
+  function renderCompareGroupTable(container, d, groupRec) {
+    const rows = Array.isArray(d.records) ? d.records : [];
+    const total = Number(d.total) || rows.length;
+    container.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'group-child-head muted';
+    head.textContent = '同类 SQL 明细 · 共 ' + fmtNum(total) + ' 条' +
+      (rows.length < total ? ' · 显示前 ' + fmtNum(rows.length) + ' 条' : '') +
+      ' · 点击任意一行查看比对详情';
+    container.appendChild(head);
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-inline';
+      empty.textContent = '暂无同类明细';
+      container.appendChild(empty);
+      return;
+    }
+    const table = document.createElement('table');
+    table.className = 'group-child-table';
+    table.innerHTML = '<thead><tr><th style="width:66px">#</th><th style="width:110px">时间</th><th>SQL</th><th style="width:78px">主库</th><th style="width:78px">从库</th><th style="width:72px">差值</th><th style="width:68px">快出%</th><th style="width:82px">状态</th></tr></thead><tbody></tbody>';
+    const tb = table.querySelector('tbody');
+    rows.forEach(r => {
+      const tr = document.createElement('tr');
+      tr.className = 'clickable-row';
+      const side = r.faster_side === 'replica' ? '从库' : '主库';
+      tr.innerHTML = '<td class="mono">#' + esc(r.id) + '</td>' +
+        '<td class="mono">' + esc(formatTime(r.ts)) + '</td>' +
+        '<td class="mono" title="' + esc(r.sql || '') + '">' + esc(shortSql(r.sql, 160)) +
+        (r.error ? '<div class="row-sub" style="color:var(--danger)">' + esc(shortSql(r.error, 100)) + '</div>' : '') + '</td>' +
+        '<td class="num">' + esc(formatMs(r.mysql_ms)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.replica_ms)) + '</td>' +
+        '<td class="num">' + esc(formatMs(r.diff_ms)) + '</td>' +
+        '<td class="num">' + (Number(r.pct) || 0).toFixed(1) + '%</td>' +
+        '<td>' + statusTag(r.status) + ' <span class="muted">' + esc(side) + '快</span></td>';
+      tr.addEventListener('click', () => showCompareDetail(r));
+      tb.appendChild(tr);
+    });
+    container.appendChild(table);
+  }
+  async function toggleCompareGroup(row, rec) {
+    const next = row.nextElementSibling;
+    if (next && next.classList.contains('group-expand-row')) {
+      next.remove();
+      row.classList.remove('is-expanded');
+      return;
+    }
+    const exp = document.createElement('tr');
+    exp.className = 'group-expand-row';
+    const cell = document.createElement('td');
+    cell.colSpan = 11;
+    const box = document.createElement('div');
+    box.className = 'group-children';
+    box.innerHTML = '<div class="muted group-child-head">加载同类明细…</div>';
+    cell.appendChild(box);
+    exp.appendChild(cell);
+    row.parentNode.insertBefore(exp, row.nextSibling);
+    row.classList.add('is-expanded');
+    try {
+      const p = new URLSearchParams(compareFilterBase());
+      p.set('group_sql', '0');
+      p.set('group_key', rec.group_key);
+      p.set('limit', '200');
+      p.set('offset', '0');
+      const d = await api('/api/analysis/compare?' + p.toString());
+      renderCompareGroupTable(box, d, rec);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      box.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
   function renderCompare(d) {
     compareRecords = Array.isArray(d.records) ? d.records : [];
+    const grouped = !!d.group_sql;
     const body = $('cmpBody');
-    $('cmpSummary').textContent = '共 ' + fmtNum(d.total || 0) + ' 条 · 本页 ' + compareRecords.length + ' 条' + (d.cache_hit ? ' · 缓存' : '');
+    $('cmpSummary').textContent = '共 ' + fmtNum(d.total || 0) + (grouped ? ' 类' : ' 条') +
+      ' · 本页 ' + compareRecords.length + (grouped ? ' 类' : ' 条') + (d.cache_hit ? ' · 缓存' : '');
+    const selAll = $('cmpSelectAll');
+    const exportSel = $('cmpExportSelected');
+    if (selAll) {
+      selAll.disabled = grouped;
+      selAll.checked = false;
+    }
+    if (exportSel) {
+      exportSel.disabled = grouped;
+      exportSel.title = grouped ? '归类模式请切到「逐条展开」后勾选导出' : '';
+    }
     if (!compareRecords.length) {
       body.innerHTML = '<tr><td colspan="11" class="empty-inline">没有符合筛选条件的比对记录</td></tr>';
       const note = $('cmpNote');
@@ -2767,12 +3016,18 @@
     body.innerHTML = compareRecords.map((r, i) => {
       const side = r.faster_side === 'replica' ? '从库' : '主库';
       const sideCls = r.faster_side === 'replica' ? 'warn' : 'info';
-      return '<tr class="clickable-row" data-cmp-idx="' + i + '" tabindex="0">' +
-        '<td><input type="checkbox" class="cmp-check" data-id="' + esc(r.id) + '" aria-label="选择"></td>' +
-        '<td class="mono">#' + esc(r.id) + '</td>' +
+      const gc = Number(r.group_count) || 0;
+      const badge = grouped && gc > 1 ? '<span class="tag info group-badge" title="同类 SQL 共 ' + esc(fmtNum(gc)) + ' 条（忽略字面量值与空白）">同类 ×' + esc(fmtNum(gc)) + '</span> ' : '';
+      const expandable = grouped && gc > 1 && r.group_key;
+      const check = grouped
+        ? '<input type="checkbox" class="cmp-check" disabled aria-label="归类模式请展开逐条后选择">'
+        : '<input type="checkbox" class="cmp-check" data-id="' + esc(r.id) + '" aria-label="选择">';
+      return '<tr class="clickable-row' + (expandable ? ' group-row' : '') + '" data-cmp-idx="' + i + '"' + (expandable ? ' data-cmp-group="1"' : '') + ' tabindex="0">' +
+        '<td>' + check + '</td>' +
+        '<td class="mono">#' + esc(r.id) + (grouped && gc > 1 ? ' <span class="muted">×' + esc(fmtNum(gc)) + '</span>' : '') + '</td>' +
         '<td class="mono">' + esc(formatTime(r.ts)) + '</td>' +
         '<td>' + kindTag(r.kind) + '</td>' +
-        '<td class="mono" title="' + esc(r.sql || '') + '">' + esc(shortSql(r.sql, 100)) + '</td>' +
+        '<td class="mono" title="' + esc(r.sql || '') + '">' + badge + esc(shortSql(r.sql, 100)) + '</td>' +
         '<td class="num">' + esc(formatMs(r.mysql_ms)) + '</td>' +
         '<td class="num">' + esc(formatMs(r.replica_ms)) + '</td>' +
         '<td class="num">' + esc(formatMs(r.diff_ms)) + '</td>' +
@@ -2782,7 +3037,16 @@
         '</tr>';
     }).join('');
     body.querySelectorAll('[data-cmp-idx]').forEach(row => {
-      const open = () => { const r = compareRecords[Number(row.dataset.cmpIdx)]; if (r) showCompareDetail(r); };
+      const idx = Number(row.dataset.cmpIdx);
+      const open = () => {
+        const r = compareRecords[idx];
+        if (!r) return;
+        if (row.dataset.cmpGroup === '1') {
+          toggleCompareGroup(row, r);
+          return;
+        }
+        showCompareDetail(r);
+      };
       row.addEventListener('click', ev => { if (ev.target && ev.target.closest && ev.target.closest('input[type="checkbox"]')) return; open(); });
       row.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); } });
     });
@@ -2790,7 +3054,9 @@
     const note = $('cmpNote');
     const basisText = ($('cmpBasis').selectedOptions[0] || {}).textContent || '较慢方';
     const perSqlCap = Number(d.per_sql_limit) || 0;
-    note.setAttribute('data-base', '当前阈值：快出 ≥ ' + ($('cmpMinPct').value || '0') + '% 且 差值 ≥ ' + ($('cmpMinDiff').value || '0') + ' ms；延时基准 ' + basisText + '；导出 CSV 含完整 SQL 与比对日志' + (perSqlCap > 0 ? '；同类 SQL 每类最多 ' + perSqlCap + ' 条' : ''));
+    note.setAttribute('data-base', '当前阈值：快出 ≥ ' + ($('cmpMinPct').value || '0') + '% 且 差值 ≥ ' + ($('cmpMinDiff').value || '0') + ' ms；延时基准 ' + basisText +
+      '；导出 CSV 为逐条明细（含完整 SQL 与比对日志）' +
+      (grouped ? '；当前按 SQL 模板归类展示' : (perSqlCap > 0 ? '；同类 SQL 每类最多 ' + perSqlCap + ' 条' : '')));
     updateCompareSelectionNote();
   }
   async function loadCompare() {
@@ -2804,7 +3070,17 @@
     }
   }
   function exportCompare(selectedOnly) {
-    let q = compareFilterQuery();
+    if (analyticsGrouped()) {
+      if (selectedOnly) {
+        toast('归类模式不支持勾选导出，请切换到「逐条展开」后勾选');
+        return;
+      }
+    }
+    let q = compareFilterBase();
+    if (!analyticsGrouped()) {
+      const per = $('aPerSql');
+      if (per && String(per.value).trim() !== '') q += '&per_sql_limit=' + encodeURIComponent(String(per.value).trim());
+    }
     if (selectedOnly) {
       const ids = selectedCompareIds();
       if (!ids.length) { toast('请先勾选要导出的比对记录'); return; }
@@ -4827,10 +5103,12 @@
   });
   $('dataReset').addEventListener('click', () => {
     if ($('dataRange')) $('dataRange').value = 'today';
+    if ($('dataGroupSql')) $('dataGroupSql').value = '1';
   if ($('chartMode')) { updateChartBucketOptions(); updateChartZoomLabel(); }
     applyQuickChip('all');
   });
   $('dataRange').addEventListener('change', () => { dataOffset = 0; loadData(); });
+  if ($('dataGroupSql')) $('dataGroupSql').addEventListener('change', () => { dataOffset = 0; loadData(); });
   $('dataRefresh').addEventListener('click', () => { dataOffset = 0; loadData(); });
   $('dataPrev').addEventListener('click', () => {
     dataOffset = Math.max(0, dataOffset - dataLimit);
@@ -4845,7 +5123,9 @@
 
   $('analysisRefresh').addEventListener('click', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
   $('aRange').addEventListener('change', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
+  if ($('aGroupSql')) $('aGroupSql').addEventListener('change', () => { syncAnalyticsGroupControl(); loadAnalysis(); loadCompare(); });
   if ($('aPerSql')) $('aPerSql').addEventListener('change', () => { loadAnalysis(); loadCompare(); });
+  syncAnalyticsGroupControl();
   if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis) renderAnalytics(currentAnalysis); });
   if ($('analysisExport')) $('analysisExport').addEventListener('click', exportAnalysisBundle);
   if ($('cmpApply')) $('cmpApply').addEventListener('click', loadCompare);

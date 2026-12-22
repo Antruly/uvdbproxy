@@ -2965,8 +2965,15 @@ std::string record_to_json(const SqlRecordRow& row) {
      << ",\"served_by\":" << json_quote(row.record.served_by)
      << ",\"db\":" << json_quote(row.record.db)
      << ",\"manual_skip\":" << (row.record.manual_skip != 0 ? "true" : "false")
-     << ",\"read_only\":" << (ManualAnalysis::IsReadOnlySql(row.record.sql) ? "true" : "false")
-     << "}";
+     << ",\"read_only\":" << (ManualAnalysis::IsReadOnlySql(row.record.sql) ? "true" : "false");
+  if (row.group_count > 0 || !row.group_key.empty()) {
+    os << ",\"group_count\":" << row.group_count
+       << ",\"group_key\":" << json_quote(row.group_key)
+       << ",\"group_min_ms\":" << row.group_min_ms
+       << ",\"group_max_ms\":" << row.group_max_ms
+       << ",\"group_avg_ms\":" << row.group_avg_ms;
+  }
+  os << "}";
   return os.str();
 }
 
@@ -3031,7 +3038,10 @@ std::string compare_log_line(const SqlCompareRow& row) {
 }
 
 std::string compare_row_to_json(const SqlCompareRow& row) {
-  std::string base = record_to_json({row.id, row.record});
+  SqlRecordRow base_row;
+  base_row.id = row.id;
+  base_row.record = row.record;
+  std::string base = record_to_json(base_row);
   if (!base.empty() && base.back() == '}') base.pop_back();
   std::ostringstream extra;
   extra.setf(std::ios::fixed);
@@ -3042,6 +3052,12 @@ std::string compare_row_to_json(const SqlCompareRow& row) {
         << ",\"faster_side\":" << json_quote(row.faster_side)
         << ",\"pct\":" << row.pct
         << ",\"compare_log\":" << json_quote(compare_log_line(row));
+  if (row.group_count > 0 || !row.group_key.empty()) {
+    extra << ",\"group_count\":" << row.group_count
+          << ",\"group_key\":" << json_quote(row.group_key)
+          << ",\"group_max_diff_ms\":" << row.group_max_diff_ms
+          << ",\"group_avg_diff_ms\":" << row.group_avg_diff_ms;
+  }
   return base + extra.str() + "}";
 }
 
@@ -3059,6 +3075,8 @@ SqlCompareFilter parse_compare_filter(const std::string& url) {
   }
   const uint64_t per_sql = query_u64(url, "per_sql_limit", 0);
   f.per_sql_limit = per_sql > 100 ? 100 : static_cast<int>(per_sql);
+  f.group_sql = query_u64(url, "group_sql", 0) != 0;
+  f.group_key = url_decode(query_value(url, "group_key", ""));
   f.min_pct = query_double(url, "min_pct", 0.0);
   f.min_diff_ms = query_u64(url, "min_diff_ms", 0);
   f.min_ms = query_u64(url, "min_ms", 0);
@@ -3090,7 +3108,8 @@ std::string compare_filter_key(const SqlCompareFilter& f) {
   os << f.range << "|" << f.kind << "|" << f.status << "|" << f.q << "|"
      << f.faster << "|" << f.latency_basis << "|" << f.min_pct << "|"
      << f.min_diff_ms << "|" << f.min_ms << "|" << f.max_ms << "|"
-     << f.per_sql_limit << "|" << f.limit << "|" << f.offset << "|";
+     << f.per_sql_limit << "|" << (f.group_sql ? "1" : "0") << "|"
+     << f.group_key << "|" << f.limit << "|" << f.offset << "|";
   for (int64_t id : f.ids) os << id << ",";
   return os.str();
 }
@@ -3186,6 +3205,8 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
       url_decode(query_value(req.url, "replica_duration", ""));
   filter.table_scope = url_decode(query_value(req.url, "tables", ""));
   filter.q = url_decode(query_value(req.url, "q", ""));
+  filter.group_sql = query_u64(req.url, "group_sql", 0) != 0;
+  filter.group_key = url_decode(query_value(req.url, "group_key", ""));
   filter.range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
 
@@ -3199,6 +3220,7 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
   std::ostringstream os;
   os << "{\"ok\":true,\"total\":" << page.total
      << ",\"limit\":" << page.limit << ",\"offset\":" << page.offset
+     << ",\"group_sql\":" << (page.group_sql ? "true" : "false")
      << ",\"records\":[";
   for (std::size_t i = 0; i < page.records.size(); ++i) {
     if (i) os << ",";
@@ -3215,8 +3237,10 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
       url_decode(query_value(req.url, "range", "today")), "today");
   const uint64_t per_sql_raw = query_u64(req.url, "per_sql_limit", 0);
   const int per_sql_limit = per_sql_raw > 100 ? 100 : static_cast<int>(per_sql_raw);
+  const bool group_sql = query_u64(req.url, "group_sql", 0) != 0;
   const std::string key =
-      "analysis|" + range + "|" + std::to_string(per_sql_limit);
+      "analysis|" + range + "|" + std::to_string(per_sql_limit) + "|" +
+      (group_sql ? "1" : "0");
   if (store != nullptr && store->is_open()) {
     const int64_t max_id = store->max_record_id();
     {
@@ -3230,7 +3254,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
     }
     SqlAnalysis a;
     std::string err;
-    if (!store->analyze(range, &a, &err, per_sql_limit)) {
+    if (!store->analyze(range, &a, &err, per_sql_limit, group_sql)) {
       send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
       return;
     }
@@ -3247,6 +3271,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
       const auto& top = replica ? a.replica_top_slow : a.top_slow;
       os << "{\"total\":" << total
          << ",\"per_sql_limit\":" << per_sql_limit
+         << ",\"group_sql\":" << (group_sql ? "true" : "false")
          << ",\"status_counts\":{\"success\":" << status[0]
          << ",\"inconsistent\":" << status[1]
          << ",\"row_order\":" << status[2]
@@ -3278,6 +3303,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
     std::ostringstream os;
     os << "{\"ok\":true,\"range\":" << json_quote(range)
        << ",\"per_sql_limit\":" << per_sql_limit
+       << ",\"group_sql\":" << (group_sql ? "true" : "false")
        << ",\"total\":" << a.total
        << ",\"status_counts\":{\"success\":" << a.status_counts[0]
        << ",\"inconsistent\":" << a.status_counts[1]
@@ -3319,21 +3345,12 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
     return;
   }
   std::ostringstream os;
-  os << "{\"ok\":true,\"range\":" << json_quote(range)
-     << ",\"per_sql_limit\":" << per_sql_limit
-     << ",\"total\":0,\"status_counts\":{\"success\":0,\"inconsistent\":0,"
-        "\"row_order\":0,\"error\":0,\"skipped\":0,\"tolerated\":0},"
-        "\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,\"INSERT\":0,\"DELETE\":0,"
-        "\"DDL\":0,\"OTHER\":0},\"single_table\":0,\"multi_table\":0,"
-        "\"duration_buckets\":{\"lt100ms\":0,\"ms100_1s\":0,\"s1_5\":0,"
-        "\"s5_10\":0,\"gte10s\":0},\"p50_ms\":0,\"p95_ms\":0,\"max_ms\":0,"
-        "\"dropped_queue\":0,\"top_slow\":[],\"replica\":{\"total\":0,"
-        "\"status_counts\":{\"success\":0,\"inconsistent\":0,\"row_order\":0,"
-        "\"error\":0,\"skipped\":0,\"tolerated\":0},\"kind_counts\":{\"SELECT\":0,\"UPDATE\":0,"
-        "\"INSERT\":0,\"DELETE\":0,\"DDL\":0,\"OTHER\":0},\"single_table\":0,"
-        "\"multi_table\":0,\"duration_buckets\":{\"lt100ms\":0,\"ms100_1s\":0,"
-        "\"s1_5\":0,\"s5_10\":0,\"gte10s\":0},\"p50_ms\":0,\"p95_ms\":0,"
-        "\"max_ms\":0,\"top_slow\":[]}}";
+  os << R"({"ok":true,"range":)" << json_quote(range)
+     << R"(,"per_sql_limit":)" << per_sql_limit
+     << R"(,"group_sql":)" << (group_sql ? "true" : "false")
+     << R"(,"total":0,"status_counts":{"success":0,"inconsistent":0,"row_order":0,"error":0,"skipped":0,"tolerated":0},"kind_counts":{"SELECT":0,"UPDATE":0,"INSERT":0,"DELETE":0,"DDL":0,"OTHER":0},"single_table":0,"multi_table":0,"duration_buckets":{"lt100ms":0,"ms100_1s":0,"s1_5":0,"s5_10":0,"gte10s":0},"p50_ms":0,"p95_ms":0,"max_ms":0,"dropped_queue":0,"top_slow":[],"replica":{"total":0,"per_sql_limit":)" << per_sql_limit
+     << R"(,"group_sql":)" << (group_sql ? "true" : "false")
+     << R"(,"status_counts":{"success":0,"inconsistent":0,"row_order":0,"error":0,"skipped":0,"tolerated":0},"kind_counts":{"SELECT":0,"UPDATE":0,"INSERT":0,"DELETE":0,"DDL":0,"OTHER":0},"single_table":0,"multi_table":0,"duration_buckets":{"lt100ms":0,"ms100_1s":0,"s1_5":0,"s5_10":0,"gte10s":0},"p50_ms":0,"p95_ms":0,"max_ms":0,"top_slow":[]}})";
   send_json(resp, 200, os.str(), "");
 }
 
@@ -3371,6 +3388,8 @@ void Dashboard::route_analysis_compare(uvcpp::uvcpp_http_request& req,
      << ",\"total\":" << page.total << ",\"limit\":" << filter.limit
      << ",\"offset\":" << filter.offset
      << ",\"per_sql_limit\":" << filter.per_sql_limit
+     << ",\"group_sql\":"
+     << ((filter.group_sql && filter.group_key.empty()) ? "true" : "false")
      << ",\"records\":[";
   for (std::size_t i = 0; i < page.rows.size(); ++i) {
     if (i) os << ",";
@@ -3394,6 +3413,11 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
     SqlCompareFilter filter = parse_compare_filter(req.url);
     filter.limit = 5000;
     filter.offset = 0;
+    // CSV export always writes per-record rows; a grouped view must not turn
+    // the export into a representative-only dump.
+    const bool was_grouped = filter.group_sql;
+    filter.group_sql = false;
+    if (was_grouped) filter.per_sql_limit = 0;
     SqlComparePage page;
     std::string err;
     if (store->compare_query(filter, 0, 5000, &page, &err)) {
@@ -4005,6 +4029,7 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
         url_decode(query_value(req.url, "replica_duration", ""));
     filter.table_scope = url_decode(query_value(req.url, "tables", ""));
     filter.q = url_decode(query_value(req.url, "q", ""));
+    filter.group_key = url_decode(query_value(req.url, "group_key", ""));
     filter.range = normalize_time_range(
         url_decode(query_value(req.url, "range", "today")), "today");
     SqlQueryPage page;
