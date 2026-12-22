@@ -2563,6 +2563,7 @@
   }
   function showRecordDetail(r) {
     const canReplay = r.read_only === true || (r.read_only === undefined && r.kind === 'SELECT');
+    const primaryErrOnly = r.status === 'error' && r.served_by !== 'replica' && Number(r.replica_ms) === 0;
     const extra = canReplay
       ? '<div class="detail-block" style="margin-top:10px"><button type="button" class="btn primary" id="drawerReplayBtn">再次执行并分析（只读回放）</button><span class="muted" style="margin-left:8px;font-size:12px">将在主库与从库分别执行，记录耗时、CPU/内存与结果比对</span></div>'
       : '';
@@ -2578,8 +2579,8 @@
         { label: '数据库', value: r.db || '-' },
         { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
         { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
-        { label: '从库耗时', value: r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms)))) },
-        { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)) },
+        { label: '从库耗时', value: primaryErrOnly ? '—（未执行）' : (r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms))))) },
+        { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : (primaryErrOnly ? '未执行（主库执行失败）' : (r.status === 'error' ? '从库执行失败' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)))) },
         { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
         { label: '影响行数', value: r.affected_rows }
       ],

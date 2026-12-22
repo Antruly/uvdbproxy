@@ -173,6 +173,23 @@ class ProxyContext {
   std::vector<std::shared_ptr<FailureCapture>> pending_captures_;
 };
 
+// Detailed per-attempt outcome for DML trace logging. Captures the failed
+// connection attempt before the single replica retry as well as the final
+// retry result, so logs can distinguish a real SQL error from a false failure.
+struct UpstreamAttemptTrace {
+  bool freshly_connected = false;
+  bool connect_failed = false;
+  std::string connect_error;
+  bool ok = true;
+  uint16_t error_code = 0;
+  std::string sqlstate;
+  std::string error_message;
+  uint64_t affected_rows = 0;
+  uint64_t last_insert_id = 0;
+  std::string info;
+  uint64_t elapsed_ms = 0;
+};
+
 // One unit of blocking work. The worker opens the connection itself when it is
 // not connected. The WorkItem is always deleted by its after-work callback;
 // nothing on the loop thread keeps a pointer to it, so a session may end while
@@ -183,6 +200,8 @@ class WorkItem {
 
   Op op = Op::kQuery;
   bool mirror = false;
+  bool trace_write = false;
+  std::vector<UpstreamAttemptTrace> attempt_traces;
   std::unique_ptr<UpstreamConnection> conn;
   BackendConfig backend;
   Config config;

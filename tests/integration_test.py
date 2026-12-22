@@ -2117,7 +2117,7 @@ def test_replica_connection_retry(binary, tmp, args):
         cookie = p.cookie_from(headers)
         check(st == 200, "login for connection-retry test")
 
-        def wait_record(needle, timeout=8.0):
+        def wait_record(needle, timeout=8.0, status=None):
             deadline = time.time() + timeout
             last = None
             while time.time() < deadline:
@@ -2125,10 +2125,26 @@ def test_replica_connection_retry(binary, tmp, args):
                 if st == 200:
                     last = json.loads(body)
                     for rec in last.get("records", []):
-                        if needle in rec.get("sql", ""):
+                        if needle in rec.get("sql", "") and (
+                                status is None or rec.get("status") == status):
                             return rec
                 time.sleep(0.1)
             return None
+
+        def read_write_traces(needle):
+            path = os.path.join(p.data_dir, "proxy-diff.jsonl")
+            out = []
+            if not os.path.exists(path):
+                return out
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if obj.get("kind") == "write_trace" and needle in obj.get("sql", ""):
+                        out.append(obj)
+            return out
 
         # First connection attempt dies before the handshake; the one retry
         # must succeed and the replica must not latch.
@@ -2151,6 +2167,44 @@ def test_replica_connection_retry(binary, tmp, args):
             "SELECT id, v FROM `%s`.conn_retry_probe WHERE id=1" % rep_db)
         check(ok and rows == [["1", "retry-ok"]],
               "retried INSERT reached the replica (%s)" % (rows,))
+        retry_traces = read_write_traces("'retry-ok'")
+        check(
+            any(o.get("stage") == "mirror_done" and
+                o.get("outcome") == "mirror_ok" and
+                o.get("mirror_retried") is True and
+                len(o.get("mirror_attempts", [])) == 2 and
+                o["mirror_attempts"][0].get("connect_failed") is True and
+                o["mirror_attempts"][1].get("status") == "ok" and
+                o["mirror_attempts"][1].get("affected_rows") == 1
+                for o in retry_traces),
+            "write trace records the failed connection attempt and successful retry (%s)"
+            % (retry_traces,))
+
+        # A duplicate INSERT later reaches MySQL first; the record must show a
+        # primary error (replica_ms=0, no mirror attempt) and must not latch.
+        ok_dup, res_dup = mysql_query(
+            p.port, "app", "proxypass1",
+            "INSERT INTO conn_retry_probe VALUES (1, 'retry-ok')")
+        check(not ok_dup and "1062" in str(res_dup),
+              "duplicate primary INSERT returns 1062 (%s)" % (res_dup,))
+        rec_dup = wait_record("'retry-ok'", status="error")
+        check(rec_dup is not None and rec_dup.get("replica_ms") == 0 and
+              "1062" in rec_dup.get("error", ""),
+              "duplicate INSERT is recorded as a primary error, not a replica failure (%s)"
+              % (rec_dup,))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status = json.loads(body)
+        check(status.get("failed") is False and status.get("replica_locked") is False,
+              "primary duplicate INSERT does not latch the replica (%s)" % (status,))
+        dup_traces = read_write_traces("'retry-ok'")
+        check(
+            any(o.get("stage") == "primary_done" and
+                o.get("outcome") == "primary_error" and
+                o.get("client_reply") == "error" and
+                o.get("mysql", {}).get("error_code") == 1062 and
+                not o.get("mirror_attempts")
+                for o in dup_traces),
+            "primary duplicate trace has no mirror attempt (%s)" % (dup_traces,))
 
         # Two consecutive connection failures exceed the single retry and
         # must latch the replica, leaving the write in the pending backlog.

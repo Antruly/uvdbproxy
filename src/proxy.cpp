@@ -183,6 +183,11 @@ bool mirror_connection_failure(const WorkItem& item) {
   return !item.result.ok && is_connection_failure_code(item.result.error_code);
 }
 
+bool is_traced_dml_keyword(const std::string& keyword) {
+  return keyword == "INSERT" || keyword == "UPDATE" ||
+         keyword == "DELETE" || keyword == "REPLACE";
+}
+
 void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
   uvcpp::uvcpp_work* w = new uvcpp::uvcpp_work();
   w->set_data(item);
@@ -208,6 +213,29 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
           return;
         }
         auto run_attempt = [&]() {
+          const uint64_t attempt_started = now_ms();
+          bool freshly_connected = false;
+          struct AttemptTraceGuard {
+            WorkItem* item;
+            uint64_t started;
+            const bool* fresh;
+            ~AttemptTraceGuard() {
+              if (!item->trace_write) return;
+              UpstreamAttemptTrace trace;
+              trace.freshly_connected = *fresh;
+              trace.connect_failed = item->connect_failed;
+              trace.connect_error = item->connect_error;
+              trace.ok = item->result.ok;
+              trace.error_code = item->result.error_code;
+              trace.sqlstate = item->result.sqlstate;
+              trace.error_message = item->result.error_message;
+              trace.affected_rows = item->result.affected_rows;
+              trace.last_insert_id = item->result.last_insert_id;
+              trace.info = item->result.info;
+              trace.elapsed_ms = now_ms() - started;
+              item->attempt_traces.push_back(std::move(trace));
+            }
+          } trace_guard{it, attempt_started, &freshly_connected};
           if (!it->conn) it->conn.reset(new UpstreamConnection());
           if (it->conn->connected() && it->multi_statements &&
               !it->conn->multi_enabled()) {
@@ -215,7 +243,6 @@ void enqueue_work(uvcpp::uvcpp_loop* loop, WorkItem* item) {
             // reconnect once so a batch can use one round trip.
             it->conn->disconnect();
           }
-          bool freshly_connected = false;
           if (!it->conn->connected()) {
             if (!it->conn->connect(it->backend, it->config, &it->connect_error,
                                    it->multi_statements)) {
@@ -529,6 +556,69 @@ std::string build_write_failed_record(uint64_t connection_id,
   return out;
 }
 
+std::string attempt_trace_array_json(
+    const std::vector<UpstreamAttemptTrace>& attempts) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < attempts.size(); ++i) {
+    const UpstreamAttemptTrace& a = attempts[i];
+    if (i) out += ",";
+    out += "{\"attempt\":" + std::to_string(i + 1);
+    out += ",\"freshly_connected\":";
+    out += a.freshly_connected ? "true" : "false";
+    out += ",\"connect_failed\":";
+    out += a.connect_failed ? "true" : "false";
+    out += ",\"connect_error\":" + json_quote(a.connect_error);
+    out += ",\"status\":";
+    out += a.ok ? "\"ok\"" : "\"error\"";
+    if (!a.ok) {
+      out += ",\"error_code\":" + std::to_string(a.error_code);
+      out += ",\"sqlstate\":" + json_quote(a.sqlstate);
+      out += ",\"error\":" + json_quote(a.error_message);
+    }
+    out += ",\"affected_rows\":" + std::to_string(a.affected_rows);
+    out += ",\"last_insert_id\":" + std::to_string(a.last_insert_id);
+    if (!a.info.empty()) out += ",\"info\":" + json_quote(a.info);
+    out += ",\"elapsed_ms\":" + std::to_string(a.elapsed_ms);
+    out += "}";
+  }
+  out += "]";
+  return out;
+}
+
+std::string build_write_trace_record(
+    const std::string& stage, uint64_t connection_id,
+    const std::string& sql_kind, const std::string& db,
+    const std::string& sql, const std::string& mirror_sql,
+    const QueryResult& primary, uint64_t primary_ms,
+    const std::vector<UpstreamAttemptTrace>& attempts,
+    const QueryResult* mirror, uint64_t mirror_ms,
+    const std::string& note, const std::string& outcome) {
+  std::string out = record_head("write_trace", connection_id, sql);
+  out += ",\"stage\":" + json_quote(stage);
+  out += ",\"sql_kind\":" + json_quote(sql_kind);
+  out += ",\"db\":" + json_quote(db);
+  if (!mirror_sql.empty() && mirror_sql != sql) {
+    out += ",\"mirror_sql\":" + json_quote(mirror_sql);
+  }
+  out += ",\"client_reply\":";
+  out += (stage == "primary_done" && outcome == "primary_error")
+             ? "\"error\""
+             : "\"ok\"";
+  out += ",\"mysql\":" + status_json(primary);
+  out += ",\"mysql_elapsed_ms\":" + std::to_string(primary_ms);
+  out += ",\"mirror_attempts\":" + attempt_trace_array_json(attempts);
+  out += ",\"mirror_retried\":";
+  out += attempts.size() > 1 ? "true" : "false";
+  if (mirror != nullptr) {
+    out += ",\"wodenbase\":" + status_json(*mirror);
+    out += ",\"wodenbase_elapsed_ms\":" + std::to_string(mirror_ms);
+  }
+  if (!note.empty()) out += ",\"note\":" + json_quote(note);
+  out += ",\"outcome\":" + json_quote(outcome);
+  out += "}";
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // ProxyContext
 // ---------------------------------------------------------------------------
@@ -816,6 +906,29 @@ void ClientSession::on_data(const char* data, size_t len) {
 
 void ClientSession::on_closed() {
   if (tore_down_) return;
+  if (authenticated_ && (in_command_ || write_in_flight_)) {
+    std::string body = "{\"ts\":";
+    body += json_quote(iso8601_now());
+    body += ",\"kind\":\"client_closed\"";
+    body += ",\"replica_engine\":";
+    body += json_quote(replica_engine_copy());
+    body += ",\"connection_id\":";
+    body += std::to_string(connection_id_);
+    body += ",\"sql_kind\":";
+    body += json_quote(SqlStore::classify_kind(cmd_.sql));
+    body += ",\"db\":";
+    body += json_quote(current_db_);
+    body += ",\"in_command\":";
+    body += in_command_ ? "true" : "false";
+    body += ",\"waiting_mysql\":";
+    body += waiting_mysql_ ? "true" : "false";
+    body += ",\"write_link_busy\":";
+    body += write_link_busy_ ? "true" : "false";
+    body += ",\"sql\":";
+    body += json_quote(cmd_.sql);
+    body += "}";
+    log_json(body);
+  }
   tore_down_ = true;
   closed_ = true;
   alive_->alive.store(false);
@@ -2140,6 +2253,12 @@ void ClientSession::on_write_mysql_done() {
         }
       }
     }
+    if (is_traced_dml_keyword(cmd_class_.first_keyword)) {
+      log_json(build_write_trace_record(
+          "primary_done", connection_id_, cmd_class_.first_keyword, current_db_,
+          cmd_.sql, std::string(), write_primary_, write_primary_ms_, {},
+          nullptr, 0, std::string(), "primary_error"));
+    }
     emit_sql_record(cmd_.sql, "error", write_primary_ms_, 0,
                     write_primary_.affected_rows,
                     query_error_text(write_primary_, "mysql error"));
@@ -2432,6 +2551,12 @@ void ClientSession::on_write_mysql_done() {
   if (!cmd_route_.dual) {
     ctx_->stats().primary_only++;
     log_primary_only(cmd_.sql, cmd_route_.reason);
+    if (is_traced_dml_keyword(out_kw)) {
+      log_json(build_write_trace_record(
+          "primary_done", connection_id_, out_kw, current_db_, cmd_.sql,
+          std::string(), write_primary_, write_primary_ms_, {}, nullptr, 0,
+          cmd_route_.reason, "primary_only"));
+    }
     emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
                     write_primary_.affected_rows,
                     "未镜像：仅主库执行" +
@@ -2445,6 +2570,13 @@ void ClientSession::on_write_mysql_done() {
     const std::string backlog_sql =
         pending_mirror_sql_.empty() ? cmd_.sql : pending_mirror_sql_;
     pending_mirror_sql_.clear();
+    if (is_traced_dml_keyword(out_kw)) {
+      log_json(build_write_trace_record(
+          "primary_done", connection_id_, out_kw, current_db_, backlog_sql,
+          std::string(), write_primary_, write_primary_ms_, {}, nullptr, 0,
+          std::string(), ctx_->replica_locked() ? "skipped_locked"
+                                                 : "mirror_disabled"));
+    }
     if (ctx_->replica_locked()) {
       emit_sql_record(backlog_sql, "skipped", write_primary_ms_, 0,
                       write_primary_.affected_rows,
@@ -2651,6 +2783,7 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
     if (mirror_.conn) item->conn = std::move(mirror_.conn);
     item->backend = mirror_.backend;
     item->config = ctx_->cfg();
+    item->trace_write = is_traced_dml_keyword(job->sql_kind);
     item->sql = job->exec_sql.empty() ? job->sql : job->exec_sql;
     item->pre_sql = job->pre_sql;
     item->db = current_db_;
@@ -2713,6 +2846,11 @@ void ClientSession::on_mirror_done(WorkItem* item) {
   const bool connect_failed = item->connect_failed;
   const uint64_t worker_ms = item->elapsed_ms;
   const bool pre_sql_ok = item->pre_sql_ok;
+  const bool trace_write = item->trace_write;
+  std::vector<UpstreamAttemptTrace> attempt_traces =
+      std::move(item->attempt_traces);
+  const std::string trace_sql = item->sql;
+  const std::string trace_db = item->db;
   const std::string note = item->cancel && item->cancel->requested()
                                ? "cancelled"
                                : (connect_failed ? "connect_failed" : "");
@@ -2733,6 +2871,18 @@ void ClientSession::on_mirror_done(WorkItem* item) {
       mirror_tx_open_ = false;
     }
     if (write_job_ && write_job_->token == token) {
+      if (trace_write) {
+        const std::string outcome =
+            !result.ok ? std::string("mirror_error")
+                       : (note.empty() ? std::string("mirror_ok")
+                                       : "mirror_" + note);
+        log_json(build_write_trace_record(
+            "mirror_done", connection_id_,
+            write_job_->sql_kind.empty() ? SqlStore::classify_kind(cmd_.sql)
+                                         : write_job_->sql_kind,
+            trace_db, cmd_.sql, trace_sql, write_primary_, write_primary_ms_,
+            attempt_traces, &result, worker_ms, note, outcome));
+      }
       write_job_->elapsed_ms = worker_ms;
       write_job_->pre_sql_ok = pre_sql_ok;
       if (pre_sql_ok) mirror_tx_open_ = true;
