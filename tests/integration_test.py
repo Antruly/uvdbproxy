@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.42.
+"""Integration tests for uvdbproxy 0.2.43.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -801,7 +801,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.42" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.43" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -2846,6 +2846,122 @@ def test_read_mode_routing(binary, tmp, args):
         if p5 is not None:
             p5.stop()
         fwd_slow_primary.close()
+
+    # 5. transactional reads honor read_mode=race/replica
+    fwd_tx_slow_replica = FlakyForwarder(args.replica_port, delay_ms=350)
+    p6, cookie6 = start_proxy(
+        "read_mode_tx_race_primary",
+        base_env(mirror_port=fwd_tx_slow_replica.port, read_mode="race"),
+        "read-mode tx race primary-win")
+    try:
+        if p6 is not None:
+            conn6 = MySQLConn(p6.port, "app", "proxypass1")
+            try:
+                check(conn6.query("SET autocommit=0")[0],
+                      "tx race primary-win: SET autocommit=0")
+                t0 = time.time()
+                ok, rows = conn6.query(
+                    "SELECT v FROM read_mode_probe WHERE id=1 /* rm-tx-race-pwin */")
+                client_s = time.time() - t0
+                check(ok and rows == [["from_primary"]],
+                      "tx race primary returns primary result (%s)" % (rows,))
+                check(client_s < 0.25,
+                      "tx race primary answers before slow replica (%.3fs)" % client_s)
+                rec, _ = wait_record(
+                    p6, cookie6, "rm-tx-race-pwin",
+                    lambda r: r.get("served_by") == "primary")
+                check(rec is not None and
+                      rec.get("served_by") == "primary" and
+                      rec.get("read_mode") == "race" and
+                      rec.get("error") == "主库先返回" and
+                      rec.get("mysql_ms") > 0 and
+                      rec.get("replica_ms") >= 200,
+                      "tx race primary record has both timings (%s)" % (rec,))
+                check(conn6.query("ROLLBACK")[0], "tx race primary ROLLBACK")
+            finally:
+                conn6.close()
+            time.sleep(1.0)
+            check(len(records_with(p6, cookie6, "rm-tx-race-pwin")) == 1,
+                  "tx race primary emits exactly one SQL record")
+    finally:
+        if p6 is not None:
+            p6.stop()
+        fwd_tx_slow_replica.close()
+
+    fwd_tx_slow_primary = FlakyForwarder(args.mysql_port, delay_ms=300)
+    env7 = base_env(primary_port=fwd_tx_slow_primary.port, read_mode="race")
+    env7["PROXY_MIRROR_SQL_MODE"] = "NO_ENGINE_SUBSTITUTION"
+    p7, cookie7 = start_proxy("read_mode_tx_race_replica", env7,
+                              "read-mode tx race replica-win")
+    try:
+        if p7 is not None:
+            conn7 = MySQLConn(p7.port, "app", "proxypass1")
+            try:
+                check(conn7.query("SET autocommit=0")[0],
+                      "tx race replica-win: SET autocommit=0")
+                t0 = time.time()
+                ok, rows = conn7.query(
+                    "SELECT v FROM read_mode_probe WHERE id=1 /* rm-tx-race-rwin */")
+                client_s = time.time() - t0
+                check(ok and rows == [["from_replica"]],
+                      "tx race replica returns replica result (%s)" % (rows,))
+                check(client_s < 0.2,
+                      "tx race replica answers before slow primary (%.3fs)" % client_s)
+                rec, _ = wait_record(
+                    p7, cookie7, "rm-tx-race-rwin",
+                    lambda r: r.get("served_by") == "replica")
+                check(rec is not None and
+                      rec.get("served_by") == "replica" and
+                      rec.get("read_mode") == "race" and
+                      rec.get("error") == "从库返回" and
+                      rec.get("mysql_ms") >= 200 and
+                      rec.get("replica_ms") > 0,
+                      "tx race replica record has both timings (%s)" % (rec,))
+                t1 = time.time()
+                ok2, rows2 = conn7.query("SELECT 42 AS n")
+                check(ok2 and rows2 == [["42"]],
+                      "command after tx race replica win succeeds (%s)" % (rows2,))
+                check(time.time() - t1 >= 0.15,
+                      "command after tx race replica win waits for primary branch")
+                check(conn7.query("ROLLBACK")[0], "tx race replica ROLLBACK")
+            finally:
+                conn7.close()
+            time.sleep(1.0)
+            check(len(records_with(p7, cookie7, "rm-tx-race-rwin")) == 1,
+                  "tx race replica emits exactly one SQL record")
+    finally:
+        if p7 is not None:
+            p7.stop()
+        fwd_tx_slow_primary.close()
+
+    p8, cookie8 = start_proxy(
+        "read_mode_tx_replica",
+        base_env(read_mode="replica"), "read-mode tx replica")
+    try:
+        if p8 is not None:
+            conn8 = MySQLConn(p8.port, "app", "proxypass1")
+            try:
+                check(conn8.query("SET autocommit=0")[0],
+                      "tx replica: SET autocommit=0")
+                ok, rows = conn8.query(
+                    "SELECT v FROM read_mode_probe WHERE id=1 /* rm-tx-replica */")
+                check(ok and rows == [["from_replica"]],
+                      "tx replica read returns replica result (%s)" % (rows,))
+                rec, _ = wait_record(
+                    p8, cookie8, "rm-tx-replica",
+                    lambda r: r.get("served_by") == "replica")
+                check(rec is not None and
+                      rec.get("served_by") == "replica" and
+                      rec.get("read_mode") == "replica" and
+                      rec.get("mysql_ms") == 0 and
+                      rec.get("error") == "从库返回",
+                      "tx replica record is served_by=replica (%s)" % (rec,))
+                check(conn8.query("ROLLBACK")[0], "tx replica ROLLBACK")
+            finally:
+                conn8.close()
+    finally:
+        if p8 is not None:
+            p8.stop()
 
     # Cleanup all test data.
     for runner, target in ((direct_primary, pdb), (direct_replica, rdb)):

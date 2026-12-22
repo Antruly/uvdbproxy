@@ -317,6 +317,8 @@ struct MirrorJob {
   // Live transaction mirroring: a statement executed on the same replica
   // write connection while the client transaction is open.
   bool tx_read = false;
+  bool tx_read_race = false;  // tx SELECT raced against primary in read_mode=race
+  bool tx_read_replica = false;  // tx SELECT served from replica transaction
   bool tx_control = false;
   bool primary_failed_reply = false;  // commit mirror tx after a failed
                                       // primary DDL implicitly committed it
@@ -424,6 +426,8 @@ class ClientSession {
   void abandon_direct_replica_route(const std::string& why);
   void maybe_abandon_direct_on_lock();
   void start_tx_read_mirror();
+  void start_tx_read_race_mirror();
+  void start_tx_read_replica_mirror();
   bool start_tx_control_mirror(const std::string& exec_sql, bool pre_begin,
                                bool close_after);
   bool start_tx_error_commit_mirror();
@@ -608,6 +612,8 @@ class ClientSession {
   std::string race_replica_first_error_;
   uint64_t race_replica_token_ = 0;
   bool race_answered_ = false;
+  bool tx_race_mirror_inflight_ = false;
+  bool tx_race_latch_pending_ = false;
   std::vector<PendingRaceRecord> pending_race_records_;
   QueryResult write_primary_;
   uint64_t write_primary_ms_ = 0;

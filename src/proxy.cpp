@@ -1209,7 +1209,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.42 only speaks mysql_native_password. A client that asks for another
+  // 0.2.43 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1318,7 +1318,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.42; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.43; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1430,7 +1430,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.42");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.43");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1443,7 +1443,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.42");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.43");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1454,7 +1454,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.42 "
+                "this command is not supported by uvdbproxy 0.2.43 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1482,6 +1482,10 @@ void ClientSession::pump() {
   // When a race was answered by the replica, keep the session's next command
   // queued until the in-flight primary branch completes and returns primary_.conn.
   if (race_primary_inflight_ && race_answered_) return;
+  // A transactional race uses the replica write connection for its replica
+  // branch; keep the next command queued until that branch returns the
+  // connection (even when the primary already answered the client).
+  if (tx_race_mirror_inflight_ || tx_race_latch_pending_) return;
   if (queue_.empty()) return;
   start_command();
 }
@@ -1564,6 +1568,8 @@ void ClientSession::start_command() {
   race_replica_first_error_.clear();
   race_replica_token_ = 0;
   race_answered_ = false;
+  tx_race_mirror_inflight_ = false;
+  tx_race_latch_pending_ = false;
 
   switch (cmd_.kind) {
     case QueuedCommand::Kind::kPing:
@@ -1672,7 +1678,9 @@ void ClientSession::start_command() {
   if (cmd_is_read_ && cmd_route_.dual &&
       (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
     // Reads inside a transaction are mirrored live on the replica write
-    // connection (same transaction snapshot), synchronously after MySQL.
+    // connection (same transaction snapshot). In read_mode=race the two
+    // branches run concurrently and the first successful one answers; the
+    // other branch stays in flight only to fill the deferred SQL record.
     cmd_is_tx_read_ = true;
   }
 
@@ -1688,7 +1696,18 @@ void ClientSession::start_command() {
     return;
   }
   if (cmd_is_read_) {
-    if (!cmd_is_tx_read_ && !ctx_->wodenbase_failed() && cmd_route_.dual) {
+    if (cmd_is_tx_read_) {
+      if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
+        if (cmd_read_mode_ == "race") {
+          read_route_ = ReadRoute::kRace;
+          start_tx_read_race_mirror();
+        } else if (cmd_read_mode_ == "replica") {
+          read_route_ = ReadRoute::kReplica;
+          start_tx_read_replica_mirror();
+          return;
+        }
+      }
+    } else if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
       // Only target-database reads are mirrored. SHOW DATABASES, SHOW
       // VARIABLES, SELECT 1 and other global statements are answered by MySQL.
       const std::string read_mode = ctx_->cfg().read_mode;
@@ -2242,7 +2261,7 @@ void ClientSession::on_read_mysql_done() {
                     std::string(), false, "primary",
                     replica_fallback_attempts_,
                     replica_fallback_success_attempt_,
-                    replica_fallback_first_error_);
+                    replica_fallback_first_error_, cmd_read_mode_);
     if (ok) {
       send_result(cmd_.seq, primary_result_);
     } else {
@@ -2791,6 +2810,49 @@ void ClientSession::start_tx_read_mirror() {
   start_mirror(write_job_);
 }
 
+void ClientSession::start_tx_read_race_mirror() {
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->tx_read = true;
+  write_job_->tx_read_race = true;
+  write_job_->token = ++token_seq_;
+  write_job_->sql = cmd_.sql;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+  write_job_->table_count = SqlStore::count_tables(cmd_.sql);
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  if (!mirror_tx_open_) write_job_->pre_sql = "BEGIN";
+  // Reuse the race bookkeeping: the replica branch is this write-link job,
+  // while the primary branch is started by the normal start_mysql() call.
+  race_read_job_ = write_job_;
+  race_replica_token_ = write_job_->token;
+  tx_race_mirror_inflight_ = true;
+  write_link_busy_ = true;
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+}
+
+void ClientSession::start_tx_read_replica_mirror() {
+  write_job_ = std::make_shared<MirrorJob>();
+  write_job_->kind = MirrorJob::Kind::kWrite;
+  write_job_->tx_read = true;
+  write_job_->tx_read_replica = true;
+  write_job_->token = ++token_seq_;
+  write_job_->sql = cmd_.sql;
+  write_job_->answer_seq = cmd_.seq;
+  write_job_->cancel = std::make_shared<CancelToken>();
+  write_job_->started_ms = now_ms();
+  write_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+  write_job_->table_count = SqlStore::count_tables(cmd_.sql);
+  write_job_->replica_engine = ctx_->cfg().mirror.engine;
+  if (!mirror_tx_open_) write_job_->pre_sql = "BEGIN";
+  write_link_busy_ = true;
+  arm_timer(2, static_cast<uint64_t>(ctx_->cfg().write_timeout_ms));
+  start_mirror(write_job_);
+}
+
 bool ClientSession::start_tx_control_mirror(const std::string& exec_sql,
                                             bool pre_begin, bool close_after) {
   if (!write_primary_.ok) return false;
@@ -3173,6 +3235,83 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
       mirror_tx_open_ = true;
     }
   };
+  if (write_job_->tx_read && write_job_->tx_read_race) {
+    write_job_->record_emitted = true;
+    tx_race_mirror_inflight_ = false;
+    const bool conn_failed =
+        note == "connect_failed" ||
+        (!result.ok && is_connection_failure_code(result.error_code));
+    if (conn_failed) {
+      // The replica transaction connection is gone. Mark the branch for
+      // latching, but defer begin_failure() until the race answer/pending
+      // record has been settled so abort_mirror() cannot cut it short.
+      mirror_tx_open_ = false;
+      tx_race_latch_pending_ = true;
+      QueryResult p = race_primary_done_ ? race_primary_result_ : QueryResult();
+      const uint64_t pms = race_primary_done_ ? race_primary_ms_ : 0;
+      log_json(build_write_failed_record(
+          connection_id_, cmd_.sql, p, pms, result, elapsed,
+          note.empty() ? "connect_failed" : note, std::string()));
+      ctx_->stats().writes_failed++;
+    }
+    on_race_replica_done(write_job_, result, note, conn_failed, elapsed);
+    if (tx_race_latch_pending_) {
+      tx_race_latch_pending_ = false;
+      latch("write_failed", cmd_.sql);
+    }
+    pump();
+    return;
+  }
+  if (write_job_->tx_read && write_job_->tx_read_replica) {
+    write_job_->record_emitted = true;
+    const bool conn_failed =
+        note == "connect_failed" ||
+        (!result.ok && is_connection_failure_code(result.error_code));
+    const bool timed_out = note == "cancelled";
+    auto fallback_to_primary = [&](const std::string& why) {
+      mirror_tx_open_ = false;
+      replica_fallback_ms_ = elapsed;
+      replica_fallback_attempts_ = write_job_->replica_attempts;
+      replica_fallback_success_attempt_ =
+          write_job_->replica_success_attempt;
+      replica_fallback_first_error_ =
+          write_job_->replica_first_error;
+      start_primary_fallback(why);
+    };
+    if (ctx_->wodenbase_failed()) {
+      mirror_.conn.reset(new UpstreamConnection());
+      fallback_to_primary("从库已锁定，已改为主库返回");
+      return;
+    }
+    if (result.ok && note.empty()) {
+      emit_sql_record(cmd_.sql, "success", 0, elapsed,
+                      result.affected_rows, "从库返回", current_db_, true,
+                      "replica", write_job_->replica_attempts,
+                      write_job_->replica_success_attempt,
+                      write_job_->replica_first_error, cmd_read_mode_);
+      send_result(cmd_.seq, result);
+      finish_command();
+      return;
+    }
+    if (conn_failed || timed_out) {
+      latch("write_failed", cmd_.sql);
+      fallback_to_primary("从库事务内读取失败，已改为主库返回");
+      return;
+    }
+    // SQL-level read error on the replica transaction: return it to the
+    // caller (mirror tx stays open; a failed SELECT does not abort it).
+    emit_sql_record(cmd_.sql, "error", 0, elapsed, 0,
+                    query_error_text(result, note.empty() ? "replica error"
+                                                          : note),
+                    current_db_, true, "replica",
+                    write_job_->replica_attempts,
+                    write_job_->replica_success_attempt,
+                    write_job_->replica_first_error, cmd_read_mode_);
+    write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
+              result.sqlstate, result.error_message);
+    finish_command();
+    return;
+  }
   if (write_job_->primary_only_reply) {
     write_job_->record_emitted = true;
     if (!result.ok || (!note.empty() && note != "cancelled")) {
@@ -3737,6 +3876,51 @@ void ClientSession::on_timer(const std::string& tag) {
     write_job_->abandoned = true;
     if (write_job_->cancel) write_job_->cancel->request();
     const uint64_t elapsed = now_ms() - write_job_->started_ms;
+    if (write_job_->tx_read && write_job_->tx_read_race) {
+      // The replica branch of a transactional race timed out. Settle the
+      // race (or leave the primary branch to answer if it is still running),
+      // then lock the replica branch because its transaction state is gone.
+      write_job_->record_emitted = true;
+      write_link_busy_ = false;
+      tx_race_mirror_inflight_ = false;
+      tx_race_latch_pending_ = true;
+      QueryResult timeout;
+      timeout.set_error(3024, "HY000",
+                        "从库事务内读取超时，已锁定从库");
+      mirror_tx_open_ = false;
+      QueryResult p = race_primary_done_ ? race_primary_result_ : QueryResult();
+      const uint64_t pms = race_primary_done_ ? race_primary_ms_ : 0;
+      log_json(build_write_failed_record(connection_id_, cmd_.sql, p, pms,
+                                         timeout, elapsed, "timeout",
+                                         std::string()));
+      ctx_->stats().writes_failed++;
+      on_race_replica_done(write_job_, timeout, "timeout", false, elapsed);
+      if (tx_race_latch_pending_) {
+        tx_race_latch_pending_ = false;
+        latch("write_failed", cmd_.sql);
+      }
+      pump();
+      return;
+    }
+    if (write_job_->tx_read && write_job_->tx_read_replica) {
+      // Replica-only transactional read timed out: drop the transaction
+      // connection, lock the replica and answer from the primary fallback.
+      write_job_->record_emitted = true;
+      write_link_busy_ = false;
+      QueryResult timeout;
+      timeout.set_error(3024, "HY000",
+                        "从库事务内读取超时，已锁定从库");
+      mirror_tx_open_ = false;
+      latch("write_failed", cmd_.sql);
+      replica_fallback_ms_ = elapsed;
+      replica_fallback_attempts_ = write_job_->replica_attempts;
+      replica_fallback_success_attempt_ =
+          write_job_->replica_success_attempt;
+      replica_fallback_first_error_ =
+          write_job_->replica_first_error;
+      start_primary_fallback("从库事务内读取超时，已改为主库返回");
+      return;
+    }
     emit_job_record(write_job_, "error", elapsed,
                     "replica write did not finish within "
                     "PROXY_WRITE_TIMEOUT_MS");
