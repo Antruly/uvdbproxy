@@ -1134,18 +1134,31 @@ bool update_affected_rows_equivalent(const QueryResult& primary,
                                      const std::string& sql) {
   if (sql.empty()) return false;
   if (!primary.ok || !mirror.ok) return false;
-  if (primary.affected_rows != 0 || mirror.affected_rows == 0) return false;
+  if (primary.affected_rows == mirror.affected_rows) return false;
   const ClassifiedStatement cls = classify_sql(sql);
   if (cls.first_keyword != "UPDATE") return false;
-  uint64_t matched = 0;
-  uint64_t changed = 0;
-  if (!parse_update_info_counts(primary.info, &matched, &changed)) {
-    return false;
+  uint64_t p_matched = 0, p_changed = 0;
+  uint64_t m_matched = 0, m_changed = 0;
+  const bool have_primary =
+      parse_update_info_counts(primary.info, &p_matched, &p_changed);
+  const bool have_mirror =
+      parse_update_info_counts(mirror.info, &m_matched, &m_changed);
+  // Classic idempotent UPDATE: MySQL reports matched-but-unchanged
+  // (affected_rows=0), while a stale replica applies the change (affected_rows>0).
+  if (have_primary && p_matched > 0 && p_changed == 0 &&
+      primary.affected_rows == 0 && mirror.affected_rows > 0) {
+    return true;
   }
-  // Only a row that actually matched on the primary but had unchanged values
-  // is a benign idempotent UPDATE. Rows matched: 0 means the primary did not
-  // touch the row, so a replica update would be a real divergence.
-  return matched > 0 && changed == 0;
+  // Symmetric case: MySQL changed the row, while the replica matched the same
+  // row but reported Changed:0 (its row already held the target values).
+  // Requiring both matched counts proves the replica row exists and matches
+  // the primary's matched row; a missing replica row (matched=0) still fails.
+  if (have_primary && have_mirror && p_matched > 0 &&
+      p_matched == m_matched && p_changed > 0 && primary.affected_rows > 0 &&
+      m_changed == 0 && mirror.affected_rows == 0) {
+    return true;
+  }
+  return false;
 }
 
 std::string compare_write(const QueryResult& primary,

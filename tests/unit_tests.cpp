@@ -290,7 +290,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.43") != std::string::npos);
+                       "in 0.2.44") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -834,14 +834,33 @@ void test_write_affected_rows_policy() {
   CHECK_EQ(compare_write(primary, mirror,
                          "INSERT INTO t (id) VALUES (1)"),
            std::string("affected_rows"));
-  // A primary change with zero replica rows is still a failure.
+  // A primary change with zero replica rows: tolerated when the replica
+  // matched the same row but reported Changed:0 (row already had target values).
   QueryResult primary_changed;
   primary_changed.affected_rows = 1;
   primary_changed.info = "Rows matched: 1  Changed: 1  Warnings: 0";
   QueryResult mirror_zero;
   mirror_zero.affected_rows = 0;
   mirror_zero.info = "Rows matched: 1 Changed: 0 Warnings: 0";
-  CHECK_EQ(compare_write(primary_changed, mirror_zero, upd),
+  CHECK(update_affected_rows_equivalent(primary_changed, mirror_zero, upd));
+  CHECK(compare_write(primary_changed, mirror_zero, upd).empty());
+  // A missing replica row (matched:0) must still latch even if affected_rows=0.
+  QueryResult mirror_missing;
+  mirror_missing.affected_rows = 0;
+  mirror_missing.info = "Rows matched: 0 Changed: 0 Warnings: 0";
+  CHECK(!update_affected_rows_equivalent(primary_changed, mirror_missing, upd));
+  CHECK_EQ(compare_write(primary_changed, mirror_missing, upd),
+           std::string("affected_rows"));
+  // Without replica info we cannot prove the matched row exists.
+  QueryResult mirror_zero_no_info;
+  mirror_zero_no_info.affected_rows = 0;
+  CHECK_EQ(compare_write(primary_changed, mirror_zero_no_info, upd),
+           std::string("affected_rows"));
+  // More matched rows on the replica than the primary is not equivalent.
+  QueryResult mirror_two_matched;
+  mirror_two_matched.affected_rows = 0;
+  mirror_two_matched.info = "Rows matched: 2 Changed: 0 Warnings: 0";
+  CHECK_EQ(compare_write(primary_changed, mirror_two_matched, upd),
            std::string("affected_rows"));
   // Without server info we cannot prove the primary matched unchanged rows.
   QueryResult no_info;

@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.2.44 — 2026-12-23
+
+- 修复 UPDATE 行数比对误锁从库：当主库 `affected_rows>0`（OK 包 `Rows matched: N  Changed: M`，M>0）而从库 Wodenbase 返回 `affected_rows=0`、但状态包信息为 `Rows matched: N  Changed: 0`（同一批行已存在且已是目标值）时，视为对称幂等 UPDATE，记为 `tolerated`（「行数差异（未锁库）」），不锁定从库、不进入待执行队列，后续 SQL 正常执行；原有 `mysql=0/wodenbase>0` 幂等方向保持。若从库 `Rows matched: 0`（缺行）或缺少 `Rows matched` 信息，仍按 `affected_rows` 不一致锁库，避免掩盖数据漂移。
+- 写结果不一致错误信息补齐两侧 `Rows matched/Changed` 原始信息，并把「从库首次执行失败」改为「从库执行成功但结果与主库不一致」，避免误判为连接失败或超时。
+- 补充单元测试与真实 MySQL 主从（以及 Wodenbase）集成验证：主库改 1 行、从库已持有目标值（matched=1/changed=0）不锁库并记录 `tolerated`；从库缺行（matched=0）仍锁库；版本号升级至 0.2.44。
+
 ## 0.2.43 — 2026-12-23
 
 - 修复事务内读（显式事务、`SET autocommit=0`、`tx_buffer_mode`）不遵循 `read_mode` 的问题：此前连接在事务中时即使 `read_mode=race`，SELECT 也会先执行主库、再串行在从库事务连接比对，最后固定返回主库（记录 `read_mode=race` 但 `served_by=primary`、`error` 为空，客户端等待主库耗时）。
@@ -7,7 +13,7 @@
   - `read_mode=replica`：事务内 SELECT 直接在从库当前镜像事务连接执行并返回（`mysql_ms=0`、`served_by=replica`），不再先执行主库；从库连接不可用/超时可回退主库执行并记录 `replica_ms` 与回退原因；从库 SQL 级错误按从库错误返回且不破坏从库事务。
   - `read_mode=primary`：事务内读保持原有主库执行 + 从库事务连接串行比对行为。
   - 补充真实 MySQL 主从集成测试：事务内竞速慢从库（主库先返回）、慢主库（从库先返回）、下一条命令等待另一分支、`read_mode=replica` 事务内直接走从库及记录字段。
-  - 版本号升级至 0.2.43。
+  - 版本号升级至 0.2.44。
 
 ## 0.2.42 — 2026-12-23
 
@@ -23,7 +29,7 @@
 - 竞速读（`read_mode=race`）SQL 记录延迟到主从两个分支都结束后再写入（客户端仍先收到先成功侧的数据），`mysql_ms` 和 `replica_ms` 都记录真实耗时，不再出现先返回一侧已记录、另一侧为 0/旧值的情况；从库回退主库保留从库耗时，主库错误记录真实耗时。
 - 系统库查询（`INFORMATION_SCHEMA` / `PERFORMANCE_SCHEMA` / `mysql` / `sys`）继续仅主库执行，并在记录中明确说明原因（元数据/会话状态不参与主从数据同步），不再笼统显示其他 schema 引用。
 - SQL 记录新增 `read_mode` 字段（命令开始时的读策略 `primary`/`replica`/`race`，旧记录为空），详情/API/CSV/导出均可查看；用于确认读语句为何走主库（如 `primary` 模式固定主库返回，事务/`autocommit=0` 内读走主库路径）。
-- 版本号升级至 0.2.43，补充单元测试与真实 MySQL 主从集成测试（读策略切换、连接失败回退、锁定/恢复、竞速先后与失败不抢答、来源过滤/导出/迁移）。
+- 版本号升级至 0.2.44，补充单元测试与真实 MySQL 主从集成测试（读策略切换、连接失败回退、锁定/恢复、竞速先后与失败不抢答、来源过滤/导出/迁移）。
 - 数据分析新增「同类仅 3 条」筛选（`/api/analysis` 与 `/api/analysis/compare` 的 `per_sql_limit=3/1/5/10/0`，默认页面 3、接口 0 兼容）：`SqlStore::sql_fingerprint` 将字符串/数值字面量归一为 `?`、忽略空白/注释/大小写差异，按 SQL 模板对慢 SQL 排行和主从耗时比对每类最多返回指定条数；比对分页 `total`、缓存键、CSV 导出同步支持，页面顶部新增下拉框并在摘要/备注显示当前每类上限。
 - 数据列表与数据分析新增「按 SQL 归类」视图（默认开启，接口 `group_sql=1` 显式开启，关闭时保持原逐条行为）：同一 SQL 模板（仅查询条件字面量/空白/大小写不同）归并为一类，只显示一条代表记录和同类条数 `group_count`，避免重复 SQL 刷屏；慢 SQL 排行和主从耗时比对返回同类聚合（最小/最大/平均耗时或差值）并支持点击展开同类明细（`group_key` 精确筛选）；数据列表分页 `total` 按类计数，导出 CSV 仍输出逐条明细；归类模式与原有 `per_sql_limit` 兼容，关闭归类后按原上限逐条展示。
 - 写入时间字段同步加强：单表 `UPDATE` 的 `update_time=NOW()` / `CURRENT_TIMESTAMP` 显式时钟赋值及无 WHERE 的 UPDATE 也会在主库执行后回读主库实际值并改写镜像 SQL；单行 `INSERT` 的省略 `DEFAULT CURRENT_TIMESTAMP` / `ON UPDATE` 列、显式 `DEFAULT` / `NOW()` 时间值同样回读主库结果并写入镜像 SQL（按主库自增 ID 或主键定位），避免两库各自执行时钟跨秒导致 1 秒差异。多行 INSERT、ODKU 更新/多表 UPDATE 仍保持原 SQL，待后续扩展。

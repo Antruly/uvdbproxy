@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.43.
+"""Integration tests for uvdbproxy 0.2.44.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -801,7 +801,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.43" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.44" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1549,6 +1549,41 @@ def test_sql_records(binary, tmp, args):
             "SELECT name FROM %s.rec_probe WHERE id=2" % rep_db)
         check(ok and r == [["after-idempotent"]],
               "replica row synced after tolerated UPDATE (%s)" % (r,))
+
+        # Symmetric idempotent UPDATE: primary changes 1 row while replica
+        # already holds the target value (Rows matched:1 Changed:0). Must not
+        # latch, and must be recorded as tolerated.
+        ok, r = direct(
+            "UPDATE %s.rec_probe SET name='stale-primary' WHERE id=2" % db)
+        check(ok, "direct primary stale row update (%s)" % (r,))
+        ok, r = mysql_query(
+            p.port, "app", "proxypass1",
+            "UPDATE rec_probe SET name='after-idempotent' WHERE id=2")
+        check(ok, "symmetric idempotent UPDATE succeeds (%s)" % (r,))
+        st, _, body = p.http("GET", "/api/status", cookie=cookie)
+        status_after_sym = json.loads(body)
+        check(st == 200 and status_after_sym.get("failed") is False,
+              "affected_rows (mysql=1, replica=0 matched) does not latch replica")
+        st, _, body = p.http(
+            "GET", "/api/sql?range=today&status=tolerated&limit=50",
+            cookie=cookie)
+        sym_page = json.loads(body)
+        sym_rec = next(
+            (x for x in sym_page.get("records", [])
+             if "rec_probe SET name='after-idempotent'" in x.get("sql", "") and
+             x.get("mysql_ms", 0) >= 0), None)
+        check(st == 200 and sym_rec is not None and
+              sym_rec.get("status") == "tolerated",
+              "symmetric idempotent UPDATE recorded tolerated (%s)" % (sym_rec,))
+        ok, r = mysql_query(
+            p.port, "app", "proxypass1",
+            "UPDATE rec_probe SET name='after-symmetric' WHERE id=2")
+        check(ok, "follow-up write after symmetric tolerated UPDATE succeeds (%s)" %
+              (r,))
+        ok, r = direct_replica(
+            "SELECT name FROM %s.rec_probe WHERE id=2" % rep_db)
+        check(ok and r == [["after-symmetric"]],
+              "replica row synced after symmetric tolerated UPDATE (%s)" % (r,))
 
         # Analytics export bundle: structured JSON containing analysis for
         # both sides, slow/diagnostic SQL candidates, timings and schemas.

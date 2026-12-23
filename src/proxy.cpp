@@ -1209,7 +1209,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.43 only speaks mysql_native_password. A client that asks for another
+  // 0.2.44 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1318,7 +1318,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.43; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.44; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1430,7 +1430,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.43");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.44");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1443,7 +1443,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.43");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.44");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1454,7 +1454,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.43 "
+                "this command is not supported by uvdbproxy 0.2.44 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -3591,6 +3591,8 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   if (why == "affected_rows") {
     detail += " (mysql=" + std::to_string(write_primary_.affected_rows) +
               ", wodenbase=" + std::to_string(result.affected_rows) + ")";
+    if (!write_primary_.info.empty()) detail += "；主库 " + write_primary_.info;
+    if (!result.info.empty()) detail += "；从库 " + result.info;
   }
   if (ignored_non_data_write(
           "非写入数据操作 SQL 在从库结果不一致，不影响数据，已忽略: " + detail)) {
@@ -3601,7 +3603,7 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
   emit_prior_skipped();
   emit_write_record(write_job_->sql, "skipped", elapsed, 0,
                     write_primary_.affected_rows,
-                    "从库首次执行失败，已进入待执行队列，等待恢复重试：" + detail,
+                    "从库执行成功但结果与主库不一致，已进入待执行队列，等待恢复重试：" + detail,
                     std::string(), true);
   latch("write_failed", cmd_.sql);
   send_result(cmd_.seq, write_primary_);

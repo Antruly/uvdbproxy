@@ -15,7 +15,7 @@ struct BackendConfig {
   std::string user;
   std::string password;
   std::string db;
-  // Database engine, chosen explicitly. 0.2.43 accepts mysql for the primary
+  // Database engine, chosen explicitly. 0.2.44 accepts mysql for the primary
   // and mysql/mariadb/wodenbase for the replica; nothing is inferred.
   std::string engine = "mysql";
   // Optional session SQL mode applied immediately after connecting. 从库
@@ -134,7 +134,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready);
 bool has_remote_listen(const Config& cfg);
 std::string remote_warning(const Config& cfg);
 
-// True when the replica engine is not fully validated in 0.2.43.
+// True when the replica engine is not fully validated in 0.2.44.
 bool engine_is_experimental(const std::string& engine);
 
 // Applies flat PROXY_* key/value updates to the INI file at `path`, preserving
