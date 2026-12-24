@@ -2,6 +2,12 @@
 
 ## 0.2.45 — 2026-12-24
 
+- 新增 `binlog_test` 主从 binlog 复制监控、控制与同步日志（Wodenbase 主库 + MySQL 8 从库）：
+  - 后台监控线程默认每 2000 ms（`binlog_monitor_interval_ms` 500..60000）短连接扫描主库连接/`SELECT 1`/binlog 位点与从库连接/`SHOW REPLICA STATUS`/IO/SQL 线程/延迟/`Last_*_Errno/Error`；并行 applier 时读取 `performance_schema.replication_applier_status_by_worker/by_coordinator` 返回真实 worker 错误与失败 GTID；无通道、主库未开 binlog（明确提示 `主库未开启 binlog/无法获取 binlog 位点`）、线程停止、错误码或延迟超 `binlog_delay_alert_s`（默认 10s）产生告警；`manual_stop` 区分手动停止与失败。快照写入 `GET /api/binlog/status` 与 `/api/status` 的 `binlog_sync`（随 WebSocket 推送）。
+  - 控制接口（管理员会话 + 来源校验）：`POST /api/binlog/start`、`/stop`、`/skip_error`（GTID 模式 `GTID_NEXT` 注入空事务，非 GTID 用 `SQL_SLAVE_SKIP_COUNTER`；无 SQL 错误/仅 IO 错误明确拒绝并恢复线程状态）、`/ignore_same_error`（归一化错误签名自动跳过相同错误，每扫描周期最多 1 次，连续 20 次未恢复暂停并告警；内存规则）、`/clear_ignore`、`/fetch_primary`。
+  - 同步源配置：新增 `binlog_source_user/password/log_file/log_pos`、`binlog_monitor_interval_ms`、`binlog_delay_alert_s`（`PROXY_BINLOG_*` / INI，GET 配置密码掩码、不落日志）；`POST|PUT /api/binlog/config` 校验参数，检测从库 `gtid_mode=OFF` 给出可操作错误；从库执行 `STOP REPLICA`/`CHANGE REPLICATION SOURCE TO ... GET_SOURCE_PUBLIC_KEY=1`（1064 回退 `CHANGE MASTER TO`）/`START REPLICA`，成功才保存 `proxy.ini`，启动即失败时保留配置并返回精确 IO/SQL 错误。
+  - 持久化同步日志 `binlog-logs.sqlite3`（异步有界队列/WAL/重启保留）：每次扫描、告警/恢复、连接失败、复制异常、控制/配置/自动跳过与暂停事件；`GET /api/binlog/logs`（range/level/kind/thread/errno/q/page/page_size）与 `/api/binlog/logs/export.csv`；控制台新增独立侧边栏「Binlog 同步」页（告警横幅、状态卡片、启停/跳过/忽略控制、同步源设置与从主库获取位点、带筛选分页详情抽屉复制的同步日志与 CSV 导出），概览页显示 binlog 告警摘要。
+  - 补充单元测试（配置解析/校验、错误签名归一化、GTID 解析、持久化日志存储）与真实 Wodenbase→MySQL 8 复制探针（复制验证、配置应用/gtid_mode=OFF 拒绝/错误密码、停止/开始、1062 跳过错误、忽略相同错误自动跳过、日志筛选与导出一致性）。
 - 新增运行模式 `mode=binlog_test`（binlog 计时模式），用于 Wodenbase 主库 + MySQL 8 binlog 从库拓扑：
   - 配置校验要求 `primary_engine=wodenbase`、`replica_engine=mysql`，其他组合在启动与控制台保存时明确拒绝；`mirror_test` 保持原规则；`read_write_split`/`failover` 仍返回未实现；`/api/status` 报 `mode`/`primary_engine`/`replica_engine`，`effective_read_mode` 固定为 `primary`。
   - 客户端所有写语句（DML/DDL/SET/USE/事务控制/存储过程与管理语句）只发送主库，绝不写从库、不建立镜像从库事务、不写 outbox/backlog、不锁定；记录 `status=success/error`、`mysql_ms`=主库真实耗时、`replica_ms=0`、`served_by=primary`、`read_mode=primary`，`error` 说明 `binlog_test 模式不写从库（仅主库执行）`（代理关闭时为仅主库直连说明）。

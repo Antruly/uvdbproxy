@@ -61,6 +61,16 @@ struct Config {
   int read_join_ms = 200;         // wait this long for the mirror before answering
   int read_background_ms = 30000; // give up on / report a missing mirror read here
   int write_timeout_ms = 30000;   // mirror write deadline after MySQL succeeded
+
+  // binlog_test replication monitoring and source configuration. The source
+  // host/port are the primary backend's host/port; only the replication
+  // account and starting file/position are configured separately.
+  std::string binlog_source_user;
+  std::string binlog_source_password;
+  std::string binlog_source_log_file;
+  long long binlog_source_log_pos = 4;
+  int binlog_monitor_interval_ms = 2000;  // 500..60000
+  int binlog_delay_alert_s = 10;          // 0 disables delay alert; 0..86400
   // 差异时停止：默认关闭；关闭时读差异只记录不锁从库支路，开启后才因读差异锁定。
   bool stop_on_read_mismatch = false;
   // Persisted main-page 开始代理/关闭代理 state. First install defaults off so
@@ -104,6 +114,11 @@ struct ConfigOverrides {
 // Normalizes a comma-separated sql_mode list (trim, uppercase, dedupe).
 bool normalize_sql_mode_value(const std::string& in, std::string* out,
                               std::string* err);
+
+// binlog_test replication source helpers. The file name must be non-empty and
+// contain only [A-Za-z0-9._-] (never a path). Password values are never
+// included in errors or describe_config().
+bool valid_binlog_source_log_file(const std::string& file);
 
 // Validates read_mode: only primary | replica | race (case-insensitive).
 bool normalize_read_mode(const std::string& in, std::string* out,

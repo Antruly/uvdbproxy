@@ -1,5 +1,7 @@
 #include "proxy.h"
 
+#include "binlog_sync.h"
+
 #include <handle/uvcpp_loop.h>
 #include <handle/uvcpp_timer.h>
 #include <net/uvcpp_net_read.h>
@@ -668,6 +670,9 @@ void ProxyContext::apply_config(const Config& cfg) {
                      cfg_.read_mode != cfg.read_mode;
     cfg_ = cfg;
   }
+  // Keep the binlog sync monitor on the same upstream/settings snapshot when
+  // configuration is applied live, not only at process startup.
+  if (binlog_sync_ != nullptr) binlog_sync_->update_config(cfg);
   stop_on_mismatch_.store(cfg.stop_on_read_mismatch);
   set_replica_engine(cfg.mirror.engine);
   // A read_mode-only switch is picked up by each command from cfg(); it must

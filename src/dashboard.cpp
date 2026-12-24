@@ -1,6 +1,7 @@
 #include "dashboard.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +15,8 @@
 #include <string>
 
 #include "auth_pages.h"
+#include "binlog_log.h"
+#include "binlog_sync.h"
 #include "console_html.h"
 #include "compare.h"
 #include "crypto.h"
@@ -560,6 +563,28 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_sql_export(req, resp);
   });
+  server_->get("/api/binlog/status", [this](uvcpp::uvcpp_http_request& req,
+                                             uvcpp::uvcpp_http_response& resp,
+                                             uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_binlog_status(req, resp);
+  });
+  server_->get("/api/binlog/logs", [this](uvcpp::uvcpp_http_request& req,
+                                          uvcpp::uvcpp_http_response& resp,
+                                          uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_binlog_logs(req, resp, false);
+  });
+  server_->get("/api/binlog/logs/export.csv", [this](
+                                                 uvcpp::uvcpp_http_request& req,
+                                                 uvcpp::uvcpp_http_response& resp,
+                                                 uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_binlog_logs(req, resp, true);
+  });
   server_->get("/api/failure", [this](uvcpp::uvcpp_http_request& req,
                                      uvcpp::uvcpp_http_response& resp,
                                      uvcpp::uvcpp_tcp_client*) {
@@ -578,6 +603,62 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     }
     return true;
   };
+  server_->post("/api/binlog/start", [this, post_guard](
+                                           uvcpp::uvcpp_http_request& req,
+                                           uvcpp::uvcpp_http_response& resp,
+                                           uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_start(req, resp);
+  });
+  server_->post("/api/binlog/stop", [this, post_guard](
+                                          uvcpp::uvcpp_http_request& req,
+                                          uvcpp::uvcpp_http_response& resp,
+                                          uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_stop(req, resp);
+  });
+  server_->post("/api/binlog/skip_error", [this, post_guard](
+                                                uvcpp::uvcpp_http_request& req,
+                                                uvcpp::uvcpp_http_response& resp,
+                                                uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_skip_error(req, resp);
+  });
+  server_->post("/api/binlog/ignore_same_error", [this, post_guard](
+                                                       uvcpp::uvcpp_http_request& req,
+                                                       uvcpp::uvcpp_http_response& resp,
+                                                       uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_ignore(req, resp);
+  });
+  server_->post("/api/binlog/clear_ignore", [this, post_guard](
+                                                  uvcpp::uvcpp_http_request& req,
+                                                  uvcpp::uvcpp_http_response& resp,
+                                                  uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_clear_ignore(req, resp);
+  });
+  server_->post("/api/binlog/fetch_primary", [this, post_guard](
+                                                   uvcpp::uvcpp_http_request& req,
+                                                   uvcpp::uvcpp_http_response& resp,
+                                                   uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_fetch_primary(req, resp);
+  });
+  server_->post("/api/binlog/config", [this, post_guard](
+                                            uvcpp::uvcpp_http_request& req,
+                                            uvcpp::uvcpp_http_response& resp,
+                                            uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_config(req, resp);
+  });
+  server_->put("/api/binlog/config", [this, post_guard](
+                                           uvcpp::uvcpp_http_request& req,
+                                           uvcpp::uvcpp_http_response& resp,
+                                           uvcpp::uvcpp_tcp_client*) {
+    if (!post_guard(req, resp)) return;
+    route_binlog_config(req, resp);
+  });
   server_->post("/api/analysis/manual/start", [this, post_guard](
                                                       uvcpp::uvcpp_http_request& req,
                                                       uvcpp::uvcpp_http_response& resp,
@@ -1041,7 +1122,15 @@ std::string Dashboard::build_status_json() {
      << ",\"writes_equal\":" << stats.writes_equal
      << ",\"writes_failed\":" << stats.writes_failed
      << ",\"primary_only\":" << stats.primary_only
-     << ",\"unsupported\":" << stats.unsupported << "}}";
+     << ",\"unsupported\":" << stats.unsupported << "}";
+  if (ctx_->binlog_sync() != nullptr) {
+    os << ",\"binlog_sync\":" << ctx_->binlog_sync()->snapshot_json();
+  } else {
+    os << ",\"binlog_sync\":{\"ok\":true,\"enabled\":"
+       << bool_json(binlog_test) << ",\"mode\":" << json_quote(cfg.mode)
+       << ",\"alert\":false,\"alert_reasons\":[]}";
+  }
+  os << "}";
   return os.str();
 }
 
@@ -1121,6 +1210,22 @@ void add_config_fields(std::ostringstream& os, const Config& cfg) {
           lookup("stop_on_read_mismatch"));
   add_int("read_join_ms", cfg.read_join_ms, lookup("read_join_ms"));
   add_int("write_timeout_ms", cfg.write_timeout_ms, lookup("write_timeout_ms"));
+  add_str("binlog_source_user", cfg.binlog_source_user,
+          lookup("binlog_source_user"));
+  add_str("binlog_source_password",
+          cfg.binlog_source_password.empty() ? "" : "********",
+          lookup("binlog_source_password"));
+  add_str("binlog_source_log_file", cfg.binlog_source_log_file,
+          lookup("binlog_source_log_file"));
+  add_int("binlog_source_log_pos",
+          static_cast<int>(cfg.binlog_source_log_pos),
+          lookup("binlog_source_log_pos"));
+  add_int("binlog_monitor_interval_ms", cfg.binlog_monitor_interval_ms,
+          lookup("binlog_monitor_interval_ms"));
+  add_int("binlog_delay_alert_s", cfg.binlog_delay_alert_s,
+          lookup("binlog_delay_alert_s"));
+  add_str("binlog_source_host", cfg.primary.host, "derived");
+  add_int("binlog_source_port", cfg.primary.port, "derived");
 }
 
 }  // namespace
@@ -1185,6 +1290,12 @@ bool map_config_field(const std::string& name, std::string* key,
       {"stop_on_read_mismatch", "PROXY_STOP_ON_READ_MISMATCH"},
       {"read_join_ms", "PROXY_READ_JOIN_MS"},
       {"write_timeout_ms", "PROXY_WRITE_TIMEOUT_MS"},
+      {"binlog_source_user", "PROXY_BINLOG_SOURCE_USER"},
+      {"binlog_source_password", "PROXY_BINLOG_SOURCE_PASSWORD"},
+      {"binlog_source_log_file", "PROXY_BINLOG_SOURCE_LOG_FILE"},
+      {"binlog_source_log_pos", "PROXY_BINLOG_SOURCE_LOG_POS"},
+      {"binlog_monitor_interval_ms", "PROXY_BINLOG_MONITOR_INTERVAL_MS"},
+      {"binlog_delay_alert_s", "PROXY_BINLOG_DELAY_ALERT_S"},
   };
   for (const auto& m : kMap) {
     if (name == m.field) {
@@ -1204,7 +1315,10 @@ bool map_config_field(const std::string& name, std::string* key,
 bool is_int_field(const std::string& field) {
   return field == "listen_port" || field == "web_port" ||
          field == "primary_port" || field == "replica_port" ||
-         field == "read_join_ms" || field == "write_timeout_ms";
+         field == "read_join_ms" || field == "write_timeout_ms" ||
+         field == "binlog_source_log_pos" ||
+         field == "binlog_monitor_interval_ms" ||
+         field == "binlog_delay_alert_s";
 }
 
 bool numeric_in_range(const std::string& field, long v, std::string* err) {
@@ -1212,6 +1326,9 @@ bool numeric_in_range(const std::string& field, long v, std::string* err) {
   if (field == "web_port") lo = 0;
   if (field == "read_join_ms") { lo = 0; hi = 3600000; }
   if (field == "write_timeout_ms") { lo = 1; hi = 86400000; }
+  if (field == "binlog_source_log_pos") { lo = 4; hi = 2147483647; }
+  if (field == "binlog_monitor_interval_ms") { lo = 500; hi = 60000; }
+  if (field == "binlog_delay_alert_s") { lo = 0; hi = 86400; }
   if (v < lo || v > hi) {
     *err = field + " 超出范围";
     return false;
@@ -1261,6 +1378,12 @@ void apply_config_field_values(Config* candidate, const Config& old_cfg,
     else if (f == "replica_tls") candidate->mirror.tls_mode = v;
     else if (f == "replica_tls_ca") candidate->mirror.tls_ca = v;
     else if (f == "replica_sql_mode") candidate->mirror.session_sql_mode = v;
+    else if (f == "binlog_source_user") candidate->binlog_source_user = v;
+    else if (f == "binlog_source_password") candidate->binlog_source_password = v;
+    else if (f == "binlog_source_log_file") candidate->binlog_source_log_file = v;
+    else if (f == "binlog_source_log_pos") candidate->binlog_source_log_pos = std::atoll(v.c_str());
+    else if (f == "binlog_monitor_interval_ms") candidate->binlog_monitor_interval_ms = std::atoi(v.c_str());
+    else if (f == "binlog_delay_alert_s") candidate->binlog_delay_alert_s = std::atoi(v.c_str());
   }
   // target_db follows a primary/mirror db edit when it previously pointed at
   // the old primary or mirror database (or was empty).
@@ -1321,6 +1444,20 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
         send_json(resp, 400,
                   "{\"ok\":false,\"error\":\"密码过长\"}", "");
         return;
+      }
+      patch.flat[key] = value;
+      field_values[member.first] = value;
+      continue;
+    }
+    if (member.first == "binlog_source_password") {
+      if (value.size() > 4096) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"密码过长\"}", "");
+        return;
+      }
+      // Masked value / blank keeps the stored replication password.
+      if (value.empty() || value == "********") {
+        continue;
       }
       patch.flat[key] = value;
       field_values[member.first] = value;
@@ -1400,6 +1537,13 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
       if (value.empty()) {
         send_json(resp, 400,
                   "{\"ok\":false,\"error\":\"监听地址不能为空\"}", "");
+        return;
+      }
+    } else if (member.first == "binlog_source_log_file") {
+      if (!value.empty() && !valid_binlog_source_log_file(value)) {
+        send_json(resp, 400,
+                  "{\"ok\":false,\"error\":\"binlog_source_log_file 只能包含字母、数字、点、下划线和连字符\"}",
+                  "");
         return;
       }
     }
@@ -4091,6 +4235,507 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
                        "text/csv; charset=utf-8", headers);
   resp.set_header("cache-control", "no-store");
   resp.set_header("x-content-type-options", "nosniff");
+}
+
+
+// ---------------------------------------------------------------------------
+// Binlog replication monitoring / control / persistent logs
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool parse_optional_json_object(uvcpp::uvcpp_http_request& req, JsonValue* out,
+                                std::string* err) {
+  const std::string body = req.body.to_string();
+  bool only_ws = true;
+  for (char c : body) {
+    if (!std::isspace(static_cast<unsigned char>(c))) {
+      only_ws = false;
+      break;
+    }
+  }
+  if (only_ws) {
+    *out = JsonValue();
+    out->type = JsonValue::Type::kObject;
+    return true;
+  }
+  if (!json_parse(body, out, err) || !out->is_object()) {
+    if (err != nullptr && err->empty()) *err = "请求格式无效";
+    return false;
+  }
+  return true;
+}
+
+bool parse_strict_int_text(const std::string& raw, long long lo, long long hi,
+                           long long* out) {
+  const std::string s = [&raw]() {
+    std::size_t b = 0;
+    while (b < raw.size() && std::isspace(static_cast<unsigned char>(raw[b])))
+      ++b;
+    std::size_t e = raw.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  }();
+  if (s.empty()) return false;
+  errno = 0;
+  char* end = nullptr;
+  const long long v = std::strtoll(s.c_str(), &end, 10);
+  if (errno != 0 || end == s.c_str() || *end != '\0' || v < lo || v > hi) {
+    return false;
+  }
+  *out = v;
+  return true;
+}
+
+bool json_to_ll(const JsonValue* v, long long* out) {
+  if (v == nullptr) return false;
+  if (v->is_number()) {
+    if (!std::isfinite(v->number) || std::floor(v->number) != v->number) {
+      return false;
+    }
+    if (v->number < -9.2e18 || v->number > 9.2e18) return false;
+    *out = static_cast<long long>(v->number);
+    return true;
+  }
+  if (v->is_string()) {
+    return parse_strict_int_text(v->text, -9223372036854775807LL,
+                                 9223372036854775807LL, out);
+  }
+  return false;
+}
+
+std::string binlog_filters_json(const BinlogLogFilter& f) {
+  std::ostringstream os;
+  os << "{\"range\":" << json_quote(f.range)
+     << ",\"level\":" << json_quote(f.level)
+     << ",\"kind\":" << json_quote(f.kind)
+     << ",\"thread\":" << json_quote(f.thread);
+  if (f.has_errno) {
+    os << ",\"errno\":" << f.errno_code;
+  } else {
+    os << ",\"errno\":null";
+  }
+  os << ",\"q\":" << json_quote(f.q)
+     << ",\"page\":" << f.page
+     << ",\"page_size\":" << f.page_size << "}";
+  return os.str();
+}
+
+std::string build_binlog_status_fallback(const Config& cfg) {
+  std::ostringstream os;
+  os << "{\"ok\":true,\"mode\":" << json_quote(cfg.mode)
+     << ",\"enabled\":" << bool_json(cfg.mode == "binlog_test")
+     << ",\"alert\":false,\"alert_reasons\":[],\"manual_stop\":false"
+     << ",\"status\":" << json_quote(cfg.mode == "binlog_test"
+                                          ? "pending"
+                                          : "disabled")
+     << ",\"reason\":\"binlog 同步监控未初始化\""
+     << ",\"summary\":\"binlog 同步监控未初始化\""
+     << ",\"source_log_file\":" << json_quote(cfg.binlog_source_log_file)
+     << ",\"source_log_pos\":" << cfg.binlog_source_log_pos
+     << ",\"config\":{\"source_user\":"
+     << json_quote(cfg.binlog_source_user)
+     << ",\"source_host\":" << json_quote(cfg.primary.host)
+     << ",\"source_port\":" << cfg.primary.port
+     << ",\"source_log_file\":" << json_quote(cfg.binlog_source_log_file)
+     << ",\"source_log_pos\":" << cfg.binlog_source_log_pos
+     << ",\"source_password\":"
+     << json_quote(cfg.binlog_source_password.empty() ? "" : "********")
+     << ",\"source_password_set\":"
+     << bool_json(!cfg.binlog_source_password.empty())
+     << ",\"monitor_interval_ms\":" << cfg.binlog_monitor_interval_ms
+     << ",\"delay_alert_s\":" << cfg.binlog_delay_alert_s << "}}";
+  return os.str();
+}
+
+}  // namespace
+
+bool Dashboard::parse_binlog_log_filter(uvcpp::uvcpp_http_request& req,
+                                        BinlogLogFilter* filter,
+                                        std::string* err) {
+  BinlogLogFilter f;
+  std::string range = url_decode(query_value(req.url, "range", "today"));
+  if (range.empty()) range = "today";
+  if (range == "week") range = "7d";
+  else if (range == "month") range = "30d";
+  else if (range == "year" || range == "1y") range = "365d";
+  if (range != "today" && range != "24h" && range != "7d" &&
+      range != "30d" && range != "365d" && range != "all") {
+    *err = "range 参数无效，支持 today|24h|7d|30d|365d|all";
+    return false;
+  }
+  f.range = range;
+  f.level = url_decode(query_value(req.url, "level", ""));
+  if (!f.level.empty() && f.level != "info" && f.level != "warn" &&
+      f.level != "error") {
+    *err = "level 参数无效，支持 info|warn|error";
+    return false;
+  }
+  f.kind = url_decode(query_value(req.url, "kind", ""));
+  if (!f.kind.empty() && f.kind != "monitor" && f.kind != "alert" &&
+      f.kind != "recovery" && f.kind != "action" &&
+      f.kind != "connection" && f.kind != "replication" &&
+      f.kind != "config") {
+    *err = "kind 参数无效，支持 monitor|alert|recovery|action|connection|replication|config";
+    return false;
+  }
+  f.thread = url_decode(query_value(req.url, "thread", ""));
+  if (!f.thread.empty() && f.thread != "primary" &&
+      f.thread != "replica" && f.thread != "sql" && f.thread != "io" &&
+      f.thread != "control") {
+    *err = "thread 参数无效，支持 primary|replica|sql|io|control";
+    return false;
+  }
+  const std::string errno_raw =
+      url_decode(query_value(req.url, "errno", ""));
+  if (!errno_raw.empty()) {
+    long long ev = 0;
+    if (!parse_strict_int_text(errno_raw, 0, 2147483647LL, &ev)) {
+      *err = "errno 参数无效，必须是非负整数";
+      return false;
+    }
+    f.has_errno = true;
+    f.errno_code = static_cast<int>(ev);
+  }
+  const std::string page_raw = url_decode(query_value(req.url, "page", "1"));
+  long long page_v = 1;
+  if (!parse_strict_int_text(page_raw, 1, 100000000LL, &page_v)) {
+    *err = "page 参数无效，必须是正整数";
+    return false;
+  }
+  f.page = static_cast<int>(page_v);
+  const std::string ps_raw =
+      url_decode(query_value(req.url, "page_size", "50"));
+  long long ps_v = 50;
+  if (!parse_strict_int_text(ps_raw, 1, 2147483647LL, &ps_v)) {
+    *err = "page_size 参数无效，必须是正整数";
+    return false;
+  }
+  if (ps_v > 500) ps_v = 500;
+  f.page_size = static_cast<int>(ps_v);
+  f.q = url_decode(query_value(req.url, "q", ""));
+  if (f.q.size() > 512) f.q.resize(512);
+  *filter = f;
+  return true;
+}
+
+void Dashboard::route_binlog_status(
+    uvcpp::uvcpp_http_request&, uvcpp::uvcpp_http_response& resp) {
+  const Config cfg = ctx_->cfg();
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200, build_binlog_status_fallback(cfg), "");
+    return;
+  }
+  if (cfg.mode == "binlog_test" && !sync->has_scan()) {
+    sync->refresh_now();
+  }
+  send_json(resp, 200, sync->snapshot_json(), "");
+}
+
+void Dashboard::route_binlog_logs(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp, bool csv) {
+  BinlogLogFilter filter;
+  std::string err;
+  if (!parse_binlog_log_filter(req, &filter, &err)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  BinlogSync* sync = ctx_->binlog_sync();
+  BinlogLogStore* store = sync != nullptr ? sync->log_store() : nullptr;
+  if (csv) filter.limit_override = 100000;
+  BinlogLogPage page;
+  bool available = store != nullptr && store->is_open();
+  if (available && !store->query(filter, &page, &err)) {
+    send_json(resp, 500,
+              "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
+    return;
+  }
+  if (csv) {
+    std::ostringstream os;
+    os << "id,ts,level,kind,thread,errno,message,detail_json,binlog_file,"
+          "binlog_pos,source_log_file,source_log_pos,exec_log_pos,"
+          "delay_seconds\r\n";
+    if (available) {
+      for (const auto& row : page.records) {
+        const BinlogLogRecord& r = row.record;
+        os << row.id << "," << csv_field(r.ts) << "," << csv_field(r.level)
+           << "," << csv_field(r.kind) << "," << csv_field(r.thread) << ","
+           << r.errno_code << "," << csv_field(r.message) << ","
+           << csv_field(r.detail_json) << "," << csv_field(r.binlog_file)
+           << "," << r.binlog_pos << "," << csv_field(r.source_log_file)
+           << "," << r.source_log_pos << "," << r.exec_log_pos << ",";
+        if (r.has_delay) os << r.delay_seconds;
+        os << "\r\n";
+      }
+    }
+    std::vector<std::pair<std::string, std::string>> headers;
+    headers.emplace_back("content-disposition",
+                         "attachment; filename=\"uvdbproxy-binlog-logs.csv\"");
+    resp = make_response(uvcpp::http_status::OK, os.str(),
+                         "text/csv; charset=utf-8", headers);
+    resp.set_header("cache-control", "no-store");
+    resp.set_header("x-content-type-options", "nosniff");
+    return;
+  }
+  std::ostringstream os;
+  os << "{\"ok\":true,\"total\":" << page.total << ",\"page\":" << page.page
+     << ",\"page_size\":" << page.page_size << ",\"total_pages\":"
+     << (page.total == 0
+             ? 0
+             : (page.total + page.page_size - 1) / page.page_size)
+     << ",\"store_unavailable\":" << bool_json(!available)
+     << ",\"filters\":" << binlog_filters_json(filter);
+  if (filter.has_errno) {
+    os << ",\"errno\":" << filter.errno_code;
+  } else {
+    os << ",\"errno\":null";
+  }
+  os << ",\"range\":" << json_quote(filter.range)
+     << ",\"level\":" << json_quote(filter.level)
+     << ",\"kind\":" << json_quote(filter.kind)
+     << ",\"thread\":" << json_quote(filter.thread)
+     << ",\"q\":" << json_quote(filter.q) << ",\"records\":[";
+  for (std::size_t i = 0; i < page.records.size(); ++i) {
+    if (i) os << ",";
+    os << binlog_log_record_to_json(page.records[i]);
+  }
+  os << "]}";
+  send_json(resp, 200, os.str(), "");
+}
+
+void Dashboard::route_binlog_start(uvcpp::uvcpp_http_request&,
+                                   uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  send_json(resp, 200, sync->start_sync(), "");
+}
+
+void Dashboard::route_binlog_stop(uvcpp::uvcpp_http_request&,
+                                  uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  send_json(resp, 200, sync->stop_sync(), "");
+}
+
+void Dashboard::route_binlog_skip_error(
+    uvcpp::uvcpp_http_request& req, uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  JsonValue body;
+  std::string perr;
+  if (!parse_optional_json_object(req, &body, &perr)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(perr) + "}", "");
+    return;
+  }
+  long long count = 1;
+  const JsonValue* cv = body.find("count");
+  if (cv != nullptr) {
+    if (!json_to_ll(cv, &count) || count < 1 || count > 100000) {
+      send_json(resp, 200,
+                "{\"ok\":false,\"error\":\"count 必须是 1..100000 的整数\"}",
+                "");
+      return;
+    }
+  }
+  send_json(resp, 200, sync->skip_error(static_cast<int>(count)), "");
+}
+
+void Dashboard::route_binlog_ignore(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  JsonValue body;
+  std::string perr;
+  if (!parse_optional_json_object(req, &body, &perr)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(perr) + "}", "");
+    return;
+  }
+  bool enabled = true;
+  const JsonValue* ev = body.find("enabled");
+  if (ev != nullptr) {
+    if (ev->is_bool()) {
+      enabled = ev->boolean;
+    } else if (ev->is_number()) {
+      enabled = ev->number != 0;
+    } else if (ev->is_string()) {
+      const std::string s = lower_copy(ev->text);
+      enabled = !(s == "false" || s == "0" || s == "off" || s == "no");
+    } else {
+      send_json(resp, 200,
+                "{\"ok\":false,\"error\":\"enabled 必须是布尔值\"}", "");
+      return;
+    }
+  }
+  send_json(resp, 200, sync->ignore_same_error(enabled), "");
+}
+
+void Dashboard::route_binlog_clear_ignore(
+    uvcpp::uvcpp_http_request&, uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  send_json(resp, 200, sync->clear_ignore(), "");
+}
+
+void Dashboard::route_binlog_fetch_primary(
+    uvcpp::uvcpp_http_request&, uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  send_json(resp, 200, sync->fetch_primary(), "");
+}
+
+void Dashboard::route_binlog_config(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp) {
+  BinlogSync* sync = ctx_->binlog_sync();
+  if (sync == nullptr) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":\"binlog 同步监控未初始化\"}", "");
+    return;
+  }
+  JsonValue body;
+  std::string perr;
+  if (!parse_optional_json_object(req, &body, &perr)) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":" + json_quote(perr) + "}", "");
+    return;
+  }
+  auto fail200 = [this, &resp](const std::string& msg) {
+    send_json(resp, 200,
+              "{\"ok\":false,\"error\":" + json_quote(msg) + "}", "");
+  };
+  const JsonValue* user_v = body.find("user");
+  if (user_v == nullptr || !user_v->is_string()) {
+    fail200("同步用户不能为空");
+    return;
+  }
+  const JsonValue* file_v = body.find("log_file");
+  if (file_v == nullptr || !file_v->is_string()) {
+    fail200("binlog 文件名称不能为空");
+    return;
+  }
+  const JsonValue* pos_v = body.find("log_pos");
+  long long log_pos = 0;
+  if (pos_v == nullptr || !json_to_ll(pos_v, &log_pos) || log_pos < 4 ||
+      log_pos > 2147483647LL) {
+    fail200("binlog 位置点数必须是大于等于 4 的整数");
+    return;
+  }
+  BinlogSourceApplyRequest ar;
+  ar.user = user_v->text;
+  ar.log_file = file_v->text;
+  ar.log_pos = log_pos;
+  const JsonValue* pw_v = body.find("password");
+  if (pw_v != nullptr) {
+    if (!pw_v->is_string() && !pw_v->is_null()) {
+      fail200("password 必须是字符串");
+      return;
+    }
+    if (pw_v->is_string() && !pw_v->text.empty()) {
+      ar.password = pw_v->text;
+    } else {
+      ar.keep_existing_password = true;
+    }
+  } else {
+    ar.keep_existing_password = true;
+  }
+  const JsonValue* start_v = body.find("start");
+  if (start_v != nullptr) {
+    if (start_v->is_bool()) {
+      ar.start = start_v->boolean;
+    } else if (start_v->is_number()) {
+      ar.start = start_v->number != 0;
+    } else if (start_v->is_string()) {
+      const std::string s = lower_copy(start_v->text);
+      ar.start = !(s == "false" || s == "0" || s == "off" || s == "no");
+    } else {
+      fail200("start 必须是布尔值");
+      return;
+    }
+  }
+  const JsonValue* interval_v = body.find("monitor_interval_ms");
+  if (interval_v == nullptr) {
+    interval_v = body.find("binlog_monitor_interval_ms");
+  }
+  if (interval_v != nullptr) {
+    long long iv = 0;
+    if (!json_to_ll(interval_v, &iv) || iv < 500 || iv > 60000) {
+      fail200("binlog_monitor_interval_ms 必须在 500..60000 之间");
+      return;
+    }
+    ar.has_monitor_interval = true;
+    ar.monitor_interval_ms = static_cast<int>(iv);
+  }
+  const JsonValue* delay_v = body.find("delay_alert_s");
+  if (delay_v == nullptr) delay_v = body.find("binlog_delay_alert_s");
+  if (delay_v != nullptr) {
+    long long dv = 0;
+    if (!json_to_ll(delay_v, &dv) || dv < 0 || dv > 86400) {
+      fail200("binlog_delay_alert_s 必须在 0..86400 之间");
+      return;
+    }
+    ar.has_delay_alert = true;
+    ar.delay_alert_s = static_cast<int>(dv);
+  }
+  Config updated;
+  const std::string result = sync->configure_source(ar, &updated);
+  // Apply persisted binlog fields to the live ProxyContext config (and thus
+  // /api/config GET + monitor interval) whenever the response says saved=true.
+  JsonValue parsed;
+  std::string jerr;
+  bool saved = false;
+  if (json_parse(result, &parsed, &jerr) && parsed.is_object()) {
+    const JsonValue* sv = parsed.find("saved");
+    saved = sv != nullptr && sv->is_bool() && sv->boolean;
+  }
+  if (saved) {
+    Config live = ctx_->cfg();
+    live.binlog_source_user = updated.binlog_source_user;
+    live.binlog_source_password = updated.binlog_source_password;
+    live.binlog_source_log_file = updated.binlog_source_log_file;
+    live.binlog_source_log_pos = updated.binlog_source_log_pos;
+    live.binlog_monitor_interval_ms = updated.binlog_monitor_interval_ms;
+    live.binlog_delay_alert_s = updated.binlog_delay_alert_s;
+    if (ctx_->loop() == nullptr) {
+      ctx_->apply_config(live);
+    } else {
+      auto prom = std::make_shared<std::promise<void>>();
+      std::future<void> fut = prom->get_future();
+      ProxyContext* ctx = ctx_;
+      ctx_->post_to_loop([ctx, live, prom]() {
+        ctx->apply_config(live);
+        prom->set_value();
+      });
+      fut.wait_for(std::chrono::seconds(5));
+    }
+  }
+  send_json(resp, 200, result, "");
 }
 
 }  // namespace mdp

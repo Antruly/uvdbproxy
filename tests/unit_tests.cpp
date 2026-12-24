@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "auth.h"
+#include "binlog_log.h"
 #include "compare.h"
 #include "config.h"
 #include "crypto.h"
@@ -259,7 +260,11 @@ void clear_proxy_env() {
       "PROXY_MIRROR_USER","PROXY_MIRROR_DB",   "PROXY_MIRROR_ENGINE",
       "PROXY_REPLICA_ENGINE","PROXY_ALLOW_REMOTE","UVDBPROXY_ALLOW_REMOTE",
       "UVDBPROXY_DATA_DIR","PROXY_DATA_DIR",   "PROXY_TARGET_DB",
-      "PROXY_CONFIG", "PROXY_READ_MODE"};
+      "PROXY_CONFIG", "PROXY_READ_MODE",
+      "PROXY_PRIMARY_PASSWORD", "PROXY_MIRROR_PASSWORD",
+      "PROXY_BINLOG_SOURCE_USER", "PROXY_BINLOG_SOURCE_PASSWORD",
+      "PROXY_BINLOG_SOURCE_LOG_FILE", "PROXY_BINLOG_SOURCE_LOG_POS",
+      "PROXY_BINLOG_MONITOR_INTERVAL_MS", "PROXY_BINLOG_DELAY_ALERT_S"};
   for (const char* k : keys) setenv_or_clear(k, nullptr);
 }
 
@@ -1204,6 +1209,264 @@ void test_sql_analysis_per_template() {
   rmdir(dir.c_str());
 }
 
+
+// --- binlog config / log helpers / persistent log store --------------------
+
+void test_binlog_sync_helpers() {
+  // Error normalization collapses varying row values / ids / positions / hex
+  // while keeping the error class and errno distinct.
+  const std::string e1 =
+      "Worker 1 failed executing transaction '64287662-5acd-4380-9e9d-"
+      "7e213c617178:23' at source log wodenbase-bin.000001, end_log_pos 5432; "
+      "Duplicate entry '2' for key 't.PRIMARY', Error_code: 1062";
+  const std::string e2 =
+      "Worker 2 failed executing transaction '64287662-5acd-4380-9e9d-"
+      "7e213c617178:24' at source log wodenbase-bin.000001, end_log_pos 7777; "
+      "Duplicate entry '4' for key 't.PRIMARY', Error_code: 1062";
+  CHECK_EQ(normalize_binlog_error_message(e1),
+           normalize_binlog_error_message(e2));
+  CHECK(binlog_error_signature("SQL", 1062, e1) ==
+        binlog_error_signature("SQL", 1062, e2));
+  CHECK(binlog_error_signature("SQL", 1062, e1) !=
+        binlog_error_signature("SQL", 1063, e1));
+  CHECK(normalize_binlog_error_message("  a   b \n c ").find("  ") ==
+        std::string::npos);
+  CHECK(normalize_binlog_error_message("value 0xDEADBEEF and 123.45") ==
+        "value ? and ?");
+  CHECK(normalize_binlog_error_message("Duplicate entry '3' for key 'x'") ==
+        "Duplicate entry '?' for key '?'");
+
+  // GTID validation/extraction/first missing transaction.
+  const std::string u1 = "64287662-5acd-4380-9e9d-7e213c617178";
+  const std::string u2 = "7caaf5ce-ff79-11f1-91a0-985f41814d72";
+  CHECK(valid_binlog_gtid(u1 + ":23"));
+  CHECK(!valid_binlog_gtid(u1 + ":-1"));
+  CHECK(!valid_binlog_gtid("AUTOMATIC"));
+  CHECK(!valid_binlog_gtid("64287662-5acd-4380-9e9d-7e213c617178:"));
+  CHECK_EQ(extract_gtid_from_text("failed transaction '" + u1 + ":23'"),
+           u1 + ":23");
+  CHECK(extract_gtid_from_text("no gtid here").empty());
+  CHECK_EQ(first_missing_gtid(u1 + ":1-5", u1 + ":1-3"), u1 + ":4");
+  CHECK_EQ(first_missing_gtid(u1 + ":1-5," + u2 + ":1-2",
+                               u1 + ":1-5," + u2 + ":1"),
+           u2 + ":2");
+  CHECK(first_missing_gtid(u1 + ":1-3", u1 + ":1-5").empty());
+
+  // Source input validation (matches POST /api/binlog/config errors).
+  std::string err;
+  CHECK(mdp::valid_binlog_source_log_file("wodenbase-bin.000001"));
+  CHECK(!mdp::valid_binlog_source_log_file(""));
+  CHECK(!mdp::valid_binlog_source_log_file("../evil"));
+  CHECK(!mdp::valid_binlog_source_log_file("a/b"));
+  CHECK(!mdp::valid_binlog_source_log_file("a b"));
+}
+
+void test_binlog_config_parse() {
+  clear_proxy_env();
+  const std::string dir = temp_dir();
+  mdp::Config cfg;
+  std::string err;
+  setenv("PROXY_MODE", "binlog_test", 1);
+  setenv("PROXY_PRIMARY_ENGINE", "wodenbase", 1);
+  setenv("PROXY_REPLICA_ENGINE", "mysql", 1);
+  setenv("PROXY_BINLOG_SOURCE_USER", "repl", 1);
+  setenv("PROXY_BINLOG_SOURCE_PASSWORD", "s3cret-binlog", 1);
+  setenv("PROXY_BINLOG_SOURCE_LOG_FILE", "wodenbase-bin.000001", 1);
+  setenv("PROXY_BINLOG_SOURCE_LOG_POS", "1234", 1);
+  setenv("PROXY_BINLOG_MONITOR_INTERVAL_MS", "1500", 1);
+  setenv("PROXY_BINLOG_DELAY_ALERT_S", "0", 1);
+  CHECK(mdp::load_config(&cfg, &err, nullptr));
+  CHECK_EQ(cfg.binlog_source_user, std::string("repl"));
+  CHECK_EQ(cfg.binlog_source_password, std::string("s3cret-binlog"));
+  CHECK_EQ(cfg.binlog_source_log_file, std::string("wodenbase-bin.000001"));
+  CHECK_EQ(cfg.binlog_source_log_pos, static_cast<long long>(1234));
+  CHECK_EQ(cfg.binlog_monitor_interval_ms, 1500);
+  CHECK_EQ(cfg.binlog_delay_alert_s, 0);
+  CHECK_EQ(cfg.field_sources.at("binlog_source_user"), std::string("env"));
+  const std::string desc = mdp::describe_config(cfg);
+  CHECK(desc.find("repl@") != std::string::npos);
+  CHECK(desc.find("1234") != std::string::npos);
+  CHECK(desc.find("s3cret-binlog") == std::string::npos);
+
+  // Invalid values are rejected at load time.
+  setenv("PROXY_BINLOG_MONITOR_INTERVAL_MS", "499", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr));
+  setenv("PROXY_BINLOG_MONITOR_INTERVAL_MS", "60001", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr));
+  setenv("PROXY_BINLOG_MONITOR_INTERVAL_MS", "1500", 1);
+  setenv("PROXY_BINLOG_DELAY_ALERT_S", "86401", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr));
+  setenv("PROXY_BINLOG_DELAY_ALERT_S", "10", 1);
+  setenv("PROXY_BINLOG_SOURCE_LOG_POS", "3", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr));
+  setenv("PROXY_BINLOG_SOURCE_LOG_POS", "4", 1);
+  setenv("PROXY_BINLOG_SOURCE_LOG_FILE", "../bad name", 1);
+  CHECK(!mdp::load_config(&cfg, &err, nullptr));
+  setenv("PROXY_BINLOG_SOURCE_LOG_FILE", "wodenbase-bin.000001", 1);
+
+  // Persist through update_config_file + [binlog] section parsing.
+  const std::string ini = dir + "/proxy.ini";
+  {
+    std::ofstream out(ini.c_str());
+    out << "[proxy]\nmode=binlog_test\n"
+        << "[primary]\nengine=wodenbase\n"
+        << "[replica]\nengine=mysql\n"
+        << "[binlog]\nsource_user=olduser\nsource_log_file=bin.000001\n"
+        << "source_log_pos=4\n";
+  }
+  clear_proxy_env();
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str()));
+  CHECK_EQ(cfg.binlog_source_user, std::string("olduser"));
+  std::map<std::string, std::string> flat;
+  flat["PROXY_BINLOG_SOURCE_USER"] = "repl";
+  flat["PROXY_BINLOG_SOURCE_PASSWORD"] = "pw2";
+  flat["PROXY_BINLOG_SOURCE_LOG_FILE"] = "wodenbase-bin.000009";
+  flat["PROXY_BINLOG_SOURCE_LOG_POS"] = "4321";
+  flat["PROXY_BINLOG_MONITOR_INTERVAL_MS"] = "2500";
+  flat["PROXY_BINLOG_DELAY_ALERT_S"] = "30";
+  CHECK(mdp::update_config_file(ini, flat, &err));
+  CHECK(mdp::load_config(&cfg, &err, ini.c_str()));
+  CHECK_EQ(cfg.binlog_source_user, std::string("repl"));
+  CHECK_EQ(cfg.binlog_source_password, std::string("pw2"));
+  CHECK_EQ(cfg.binlog_source_log_file, std::string("wodenbase-bin.000009"));
+  CHECK_EQ(cfg.binlog_source_log_pos, static_cast<long long>(4321));
+  CHECK_EQ(cfg.binlog_monitor_interval_ms, 2500);
+  CHECK_EQ(cfg.binlog_delay_alert_s, 30);
+  CHECK(mdp::describe_config(cfg).find("pw2") == std::string::npos);
+  std::map<std::string, std::string> bad;
+  bad["PROXY_BINLOG_SOURCE_LOG_FILE"] = "../evil";
+  CHECK(!mdp::update_config_file(ini, bad, &err));
+  bad.clear();
+  bad["PROXY_BINLOG_SOURCE_LOG_POS"] = "2";
+  CHECK(!mdp::update_config_file(ini, bad, &err));
+  remove_tree(dir);
+  clear_proxy_env();
+}
+
+void test_binlog_log_store() {
+  const std::string dir = temp_dir();
+  const std::string path = dir + "/binlog-logs.sqlite3";
+  BinlogLogStore store;
+  std::string err;
+  CHECK(store.open(path, &err));
+  CHECK(store.is_open());
+  CHECK_EQ(file_mode_bits(path), 0600);
+
+  BinlogLogRecord r1;
+  r1.ts = "2026-12-24T00:00:01.000Z";
+  r1.level = "info";
+  r1.kind = "monitor";
+  r1.thread = "control";
+  r1.message = "同步正常 scan1";
+  r1.detail_json = "{\"a\":1}";
+  r1.binlog_file = "wodenbase-bin.000001";
+  r1.binlog_pos = 100;
+  r1.source_log_file = "wodenbase-bin.000001";
+  r1.source_log_pos = 100;
+  r1.exec_log_pos = 100;
+  r1.has_delay = true;
+  r1.delay_seconds = 0;
+  store.append(r1);
+
+  BinlogLogRecord r2;
+  r2.ts = "2026-12-24T00:00:02.000Z";
+  r2.level = "error";
+  r2.kind = "replication";
+  r2.thread = "sql";
+  r2.errno_code = 1062;
+  r2.message = "SQL 线程已停止: Duplicate entry '2' for key 't.PRIMARY'";
+  r2.detail_json = "{\"last_sql_errno\":1062,\"last_sql_error\":\"dup\"}";
+  r2.binlog_file = "wodenbase-bin.000001";
+  r2.binlog_pos = 200;
+  r2.source_log_file = "wodenbase-bin.000001";
+  r2.source_log_pos = 180;
+  r2.exec_log_pos = 150;
+  r2.has_delay = false;
+  store.append(r2);
+
+  BinlogLogRecord r3;
+  r3.ts = "2020-01-01T00:00:00.000Z";
+  r3.level = "error";
+  r3.kind = "connection";
+  r3.thread = "primary";
+  r3.message = "old failure";
+  store.append(r3);
+  store.flush();
+
+  BinlogLogFilter f;
+  f.range = "all";
+  BinlogLogPage page;
+  CHECK(store.query(f, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(3));
+  CHECK_EQ(page.records.size(), static_cast<std::size_t>(3));
+  // Newest first by ts.
+  CHECK_EQ(page.records[0].record.message,
+           std::string("SQL 线程已停止: Duplicate entry '2' for key 't.PRIMARY'"));
+  CHECK_EQ(page.records[0].id, static_cast<int64_t>(2));
+
+  f.range = "today";
+  CHECK(store.query(f, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(2));
+
+  f.range = "all";
+  f.level = "error";
+  f.kind = "replication";
+  f.thread = "sql";
+  f.has_errno = true;
+  f.errno_code = 1062;
+  CHECK(store.query(f, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+  CHECK_EQ(page.records[0].record.errno_code, 1062);
+  CHECK_EQ(page.records[0].record.binlog_pos, static_cast<int64_t>(200));
+
+  BinlogLogFilter qf;
+  qf.range = "all";
+  qf.q = "Duplicate";
+  CHECK(store.query(qf, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+
+  qf.q = "150";
+  CHECK(store.query(qf, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(1));
+
+  BinlogLogFilter pf;
+  pf.range = "all";
+  pf.page = 1;
+  pf.page_size = 1;
+  CHECK(store.query(pf, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(3));
+  CHECK_EQ(page.records.size(), static_cast<std::size_t>(1));
+  CHECK_EQ(page.page, 1);
+  CHECK_EQ(page.page_size, 1);
+  pf.page = 2;
+  CHECK(store.query(pf, &page, &err));
+  CHECK_EQ(page.records.size(), static_cast<std::size_t>(1));
+  CHECK_EQ(page.records[0].id, static_cast<int64_t>(1));
+
+  // JSON serialization includes detail and nullable delay.
+  pf.page = 1;
+  CHECK(store.query(pf, &page, &err));
+  CHECK_EQ(page.records[0].id, static_cast<int64_t>(2));
+  const std::string j = binlog_log_record_to_json(page.records[0]);
+  CHECK(j.find("\"detail\":{") != std::string::npos);
+  CHECK(j.find("\"delay_seconds\":null") != std::string::npos);
+  store.close();
+
+  // Survives a reopen (persistent SQLite).
+  BinlogLogStore reopened;
+  CHECK(reopened.open(path, &err));
+  BinlogLogFilter all;
+  all.range = "all";
+  CHECK(reopened.query(all, &page, &err));
+  CHECK_EQ(page.total, static_cast<int64_t>(3));
+  reopened.close();
+
+  std::remove(path.c_str());
+  std::remove((path + "-wal").c_str());
+  std::remove((path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1225,6 +1488,9 @@ int main() {
   test_sql_pending_cutoff();
   test_sql_served_by_store();
   test_sql_analysis_per_template();
+  test_binlog_sync_helpers();
+  test_binlog_config_parse();
+  test_binlog_log_store();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

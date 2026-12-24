@@ -155,6 +155,7 @@
     color: var(--muted); background: var(--surface-3); border-radius: 999px; padding: 1px 7px;
   }
   .nav-item.is-active .nav-badge { color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .nav-badge.danger { color: var(--danger); background: var(--danger-soft); }
   .app.is-collapsed .nav-badge { display: none; }
   .sidebar-foot {
     border-top: 1px solid var(--line-soft);
@@ -648,6 +649,11 @@
         <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg></span>
         <span class="nav-label">数据分析</span>
       </button>
+      <button class="nav-item" data-page="binlog" id="navBinlog">
+        <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M4 12h10"/><path d="M4 17h6"/><circle cx="18" cy="12" r="2"/><circle cx="14" cy="17" r="2"/></svg></span>
+        <span class="nav-label">Binlog 同步</span>
+        <span class="nav-badge" id="binlogNavBadge">-</span>
+      </button>
 
       <div class="nav-section-label">系统</div>
       <button class="nav-item" data-page="replica">
@@ -708,6 +714,14 @@
         <div class="banner info" id="overviewBanner">
           <div class="b-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
           <div class="b-body"><strong id="overviewBannerTitle">正在连接代理状态…</strong><p id="overviewBannerText">读取本地控制台接口</p></div>
+        </div>
+        <div class="banner danger" id="overviewBinlogBanner" style="display:none">
+          <div class="b-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
+          <div class="b-body"><strong id="overviewBinlogTitle">Binlog 同步状态</strong><p id="overviewBinlogText">-</p></div>
+          <div class="b-actions">
+            <button class="btn" id="overviewBinlogLogs">查看失败日志</button>
+            <button class="btn primary" id="overviewBinlogGo">前往 Binlog 同步</button>
+          </div>
         </div>
 
         <div class="kpi-grid six">
@@ -1285,6 +1299,191 @@
           </div>
         </article>
       </section>
+      <!-- ============ BINLOG SYNC ============ -->
+      <section class="page" id="page-binlog">
+        <div class="banner info" id="binlogBanner">
+          <div class="b-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
+          <div class="b-body"><strong id="binlogBannerTitle">Binlog 同步监控</strong><p id="binlogBannerText">等待状态…</p></div>
+          <div class="b-actions">
+            <button class="btn" id="binlogBannerLogsBtn">查看失败日志</button>
+            <button class="btn primary" id="binlogBannerRefreshBtn">刷新</button>
+          </div>
+        </div>
+        <div class="notice" id="binlogModeHint" style="display:none"></div>
+
+        <div class="grid-two even">
+          <article class="card">
+            <div class="card-head"><div><h2>主库连接</h2><p>Wodenbase 主库（binlog 源）连通性与当前位点</p></div><span class="tag neutral" id="binlogPrimaryTag">-</span></div>
+            <div class="settings-list">
+              <div class="setting-row"><div class="s-label">地址</div><div class="s-value mono" id="binlogPrimaryAddr">-</div></div>
+              <div class="setting-row"><div class="s-label">引擎 / 别名</div><div class="s-value mono" id="binlogPrimaryEngine">-</div></div>
+              <div class="setting-row"><div class="s-label">连接耗时</div><div class="s-value mono" id="binlogPrimaryMs">-</div></div>
+              <div class="setting-row"><div class="s-label">当前 binlog 文件 / 位点</div><div class="s-value mono" id="binlogPrimaryPos">-</div></div>
+              <div class="setting-row"><div class="s-label">最近错误</div><div class="s-value mono" id="binlogPrimaryError" style="max-width:60%;white-space:normal;word-break:break-all">-</div></div>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>从库连接</h2><p>MySQL 8 从库连通性与复制通道</p></div><span class="tag neutral" id="binlogReplicaTag">-</span></div>
+            <div class="settings-list">
+              <div class="setting-row"><div class="s-label">地址</div><div class="s-value mono" id="binlogReplicaAddr">-</div></div>
+              <div class="setting-row"><div class="s-label">复制通道</div><div class="s-value mono" id="binlogReplicaChannel">-</div></div>
+              <div class="setting-row"><div class="s-label">连接耗时</div><div class="s-value mono" id="binlogReplicaMs">-</div></div>
+              <div class="setting-row"><div class="s-label">GTID / 模式</div><div class="s-value mono" id="binlogReplicaGtid">-</div></div>
+              <div class="setting-row"><div class="s-label">最近错误</div><div class="s-value mono" id="binlogReplicaError" style="max-width:60%;white-space:normal;word-break:break-all">-</div></div>
+            </div>
+          </article>
+        </div>
+
+        <div class="grid-two even" style="margin-top:14px">
+          <article class="card">
+            <div class="card-head"><div><h2>复制线程状态</h2><p>IO / SQL 线程与最近错误（SQL 错误优先显示 performance_schema 真实 worker 错误）</p></div><span class="tag neutral" id="binlogThreadTag">-</span></div>
+            <div class="settings-list">
+              <div class="setting-row"><div class="s-label">IO 线程</div><div class="s-value" id="binlogIoState">-</div></div>
+              <div class="setting-row"><div class="s-label">SQL 线程</div><div class="s-value" id="binlogSqlState">-</div></div>
+              <div class="setting-row"><div class="s-label">SQL 运行状态</div><div class="s-value mono" id="binlogSqlStateText" style="max-width:65%;white-space:normal">-</div></div>
+              <div class="setting-row"><div class="s-label">Last_IO_Errno / Error</div><div class="s-value mono" id="binlogIoError" style="max-width:65%;white-space:normal;word-break:break-all">-</div></div>
+              <div class="setting-row"><div class="s-label">Last_SQL_Errno / Error</div><div class="s-value mono" id="binlogSqlError" style="max-width:65%;white-space:normal;word-break:break-all">-</div></div>
+              <div class="setting-row"><div class="s-label">失败 GTID</div><div class="s-value mono" id="binlogFailedGtid">-</div></div>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h2>延迟与位点</h2><p>Seconds_Behind_Source、主从 binlog 位置与同步差距</p></div><span class="tag neutral" id="binlogDelayTag">-</span></div>
+            <div class="settings-list">
+              <div class="setting-row"><div class="s-label">复制延迟</div><div class="s-value mono" id="binlogDelay">-</div></div>
+              <div class="setting-row"><div class="s-label">延迟告警阈值</div><div class="s-value mono" id="binlogDelayThreshold">-</div></div>
+              <div class="setting-row"><div class="s-label">主库 binlog 位点</div><div class="s-value mono" id="binlogPrimaryFilePos">-</div></div>
+              <div class="setting-row"><div class="s-label">从库读取位点</div><div class="s-value mono" id="binlogSourceFilePos">-</div></div>
+              <div class="setting-row"><div class="s-label">从库执行位点</div><div class="s-value mono" id="binlogExecPos">-</div></div>
+              <div class="setting-row"><div class="s-label">Relay 文件</div><div class="s-value mono" id="binlogRelayFile">-</div></div>
+              <div class="setting-row"><div class="s-label">配置起始位点</div><div class="s-value mono" id="binlogConfiguredPos">-</div></div>
+              <div class="setting-row"><div class="s-label">位点差距</div><div class="s-value mono" id="binlogGap">-</div></div>
+              <div class="setting-row"><div class="s-label">最近扫描时间</div><div class="s-value mono" id="binlogScanTs">-</div></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card" style="margin-top:14px">
+          <div class="card-head">
+            <div><h2>同步控制</h2><p>启停复制、跳过错误、忽略相同错误与自动跳过状态</p></div>
+            <div class="head-actions">
+              <span class="tag neutral" id="binlogManualTag">-</span>
+              <button class="btn" id="binlogRefreshBtn">刷新</button>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="control-actions" style="margin-top:0">
+              <button class="btn primary" id="binlogStartBtn">开始/继续同步</button>
+              <button class="btn danger" id="binlogStopBtn">停止同步</button>
+              <button class="btn" id="binlogSkipBtn">跳过错误</button>
+              <button class="btn" id="binlogIgnoreBtn">忽略相同错误</button>
+              <button class="btn" id="binlogClearIgnoreBtn">取消忽略</button>
+            </div>
+            <div class="action-msg" id="binlogActionMsg"></div>
+            <div class="settings-list" id="binlogIgnoreInfo" style="padding-left:0;padding-right:0;margin-top:8px"></div>
+          </div>
+        </article>
+
+        <article class="card" style="margin-top:14px">
+          <div class="card-head">
+            <div><h2>同步源设置</h2><p>配置从库复制源（主库地址使用主库设置中的 host:port）；密码不会显示或写入日志</p></div>
+            <span class="tag info" id="binlogSourceHostPort">-</span>
+          </div>
+          <div class="card-pad">
+            <div class="form-grid">
+              <label class="form-field"><span>同步用户</span><input id="binlogSourceUser" autocomplete="off" placeholder="如 repl" /></label>
+              <label class="form-field"><span>同步密码</span>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <input id="binlogSourcePassword" type="password" autocomplete="new-password" placeholder="留空保持已保存密码" />
+                  <button type="button" class="btn" id="binlogPasswordToggle" style="padding:5px 9px;font-size:12px">显示</button>
+                </div>
+              </label>
+              <label class="form-field"><span>binlog 文件名称</span><input id="binlogSourceFile" autocomplete="off" placeholder="如 wodenbase-bin.000001" /></label>
+              <label class="form-field"><span>binlog 当前位置点数</span><input id="binlogSourcePos" type="number" min="4" step="1" placeholder="≥ 4" /></label>
+              <label class="form-field"><span>监控间隔 (ms，500..60000)</span><input id="binlogMonitorInterval" type="number" min="500" max="60000" step="100" /></label>
+              <label class="form-field"><span>延迟告警阈值 (s，0 关闭延迟告警)</span><input id="binlogDelayAlert" type="number" min="0" max="86400" step="1" /></label>
+            </div>
+            <div class="head-actions" style="margin-top:14px;justify-content:flex-start">
+              <button class="btn" id="binlogFetchBtn">从主库获取 binlog 点位</button>
+              <button class="btn primary" id="binlogApplyBtn">保存并应用同步配置</button>
+            </div>
+            <div class="form-msg" id="binlogConfigMsg"></div>
+          </div>
+        </article>
+
+        <article class="card" style="margin-top:14px" id="binlogEventCard">
+          <div class="card-head"><div><h2>事件 / 操作日志</h2><p>最近的控制动作、告警与恢复事件（完整日志见下方「同步日志」）</p></div><span class="tag neutral" id="binlogEventCount">-</span></div>
+          <div class="settings-list" id="binlogEventList"><div class="setting-row"><div class="s-label">加载中…</div></div></div>
+        </article>
+
+        <article class="card" style="margin-top:14px" id="binlogLogsSection">
+          <div class="card-head">
+            <div><h2>同步日志</h2><p>全部 binlog 同步扫描、告警、连接失败与控制操作持久化记录（SQLite，支持筛选与导出）</p></div>
+            <div class="head-actions">
+              <span class="muted" id="binlogLogTotal" style="font-size:12px">-</span>
+              <button class="btn" id="binlogLogsRefresh">刷新</button>
+              <a class="btn" id="binlogLogsExport" href="/api/binlog/logs/export.csv?range=today">导出 CSV</a>
+            </div>
+          </div>
+          <div class="card-pad">
+            <div class="filter-bar">
+              <select class="filter" id="binlogLogRange" aria-label="时间范围">
+                <option value="today" selected>今天</option>
+                <option value="24h">最近 24 小时</option>
+                <option value="7d">最近一周</option>
+                <option value="30d">最近一月</option>
+                <option value="365d">最近一年</option>
+                <option value="all">全部时间</option>
+              </select>
+              <select class="filter" id="binlogLogLevel" aria-label="级别">
+                <option value="">全部级别</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </select>
+              <select class="filter" id="binlogLogKind" aria-label="类型">
+                <option value="">全部类型</option>
+                <option value="monitor">monitor（扫描）</option>
+                <option value="alert">alert（告警）</option>
+                <option value="recovery">recovery（恢复）</option>
+                <option value="action">action（操作）</option>
+                <option value="connection">connection（连接）</option>
+                <option value="replication">replication（复制）</option>
+                <option value="config">config（配置）</option>
+              </select>
+              <select class="filter" id="binlogLogThread" aria-label="线程">
+                <option value="">全部线程</option>
+                <option value="primary">primary</option>
+                <option value="replica">replica</option>
+                <option value="sql">sql</option>
+                <option value="io">io</option>
+                <option value="control">control</option>
+              </select>
+              <input class="filter" id="binlogLogErrno" type="number" min="0" placeholder="错误码" style="width:100px" aria-label="错误码">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="binlogLogQ" placeholder="搜索摘要 / 错误 / 位点…" aria-label="搜索同步日志" />
+              </div>
+              <button class="filter-btn" id="binlogLogsQuery">查询</button>
+              <button class="filter-btn" id="binlogLogsReset">重置</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th style="width:150px">时间</th><th style="width:70px">级别</th><th style="width:100px">类型</th><th style="width:84px">线程</th><th style="width:76px">错误码</th><th>摘要</th><th style="width:190px">binlog 位点</th></tr></thead>
+                <tbody id="binlogLogBody"><tr><td colspan="7" class="empty-inline">加载中…</td></tr></tbody>
+              </table>
+            </div>
+            <div class="table-footer">
+              <span id="binlogLogInfo">加载中…</span>
+              <div class="pager">
+                <button id="binlogLogPrev" aria-label="上一页">‹</button>
+                <span class="pager-indicator" id="binlogLogPageNum">1</span>
+                <button id="binlogLogNext" aria-label="下一页">›</button>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
       <!-- ============ SETTINGS ============ -->
       <section class="page" id="page-settings">
         <div class="section-head" style="margin-top:0">
@@ -1352,9 +1551,10 @@
     analytics: ['数据分析', '按类型、表数量和耗时区间拆解'],
     replica: ['数据比对', '从库表比对、差异同步与重新同步'],
     users: ['用户管理', '代理访问账号与 DDL 权限'],
+    binlog: ['Binlog 同步', '主从 binlog 复制监控、告警、启停控制、同步源设置与同步日志'],
     settings: ['设置', '代理 / 主库 / 从库 / 通用四组配置']
   };
-  const pageKeys = ['overview', 'control', 'data', 'analytics', 'replica', 'users', 'settings'];
+  const pageKeys = ['overview', 'control', 'data', 'analytics', 'replica', 'binlog', 'users', 'settings'];
   let currentPage = 'overview';
 
   // ---------- theme ----------
@@ -2075,8 +2275,655 @@
     renderOverviewBanner(s);
     renderSyncHealth(s);
     renderControl(s);
+    renderBinlogStatus(s);
     applyConfigLockHint();
   }
+  // ---------- binlog replication monitor/control/logs ----------
+  let binlogBusy = false;
+  let binlogConfigTouched = false;
+  let binlogConfigFilledKey = '';
+  let binlogLogPage = 1;
+  let binlogLogPageSize = 20;
+  let binlogLogTotal = 0;
+  let binlogLogRecords = [];
+  let binlogLogsLoading = false;
+  let binlogLogsRefreshTimer = null;
+  let binlogEventRecords = [];
+
+  function binlogSyncOf(s) { return (s && s.binlog_sync) || null; }
+  function binlogLevelTag(level) {
+    const l = String(level || '').toLowerCase();
+    const cls = l === 'error' ? 'danger' : (l === 'warn' ? 'warn' : (l === 'info' ? 'info' : 'neutral'));
+    return '<span class="tag ' + cls + '">' + esc(l || '-') + '</span>';
+  }
+  function binlogKindTag(kind) {
+    const k = String(kind || '');
+    const cls = k === 'alert' ? 'danger' : (k === 'connection' || k === 'replication' ? 'danger' :
+      (k === 'config' ? 'info' : (k === 'action' ? 'ok' : (k === 'recovery' ? 'ok' : 'neutral'))));
+    return '<span class="tag ' + cls + '">' + esc(k || '-') + '</span>';
+  }
+  function binlogThreadStateTag(v) {
+    const t = String(v || '').toLowerCase();
+    if (t === 'yes') return '<span class="tag ok">Yes</span>';
+    if (t === 'no') return '<span class="tag danger">No</span>';
+    if (t === 'connecting') return '<span class="tag warn">Connecting</span>';
+    return '<span class="tag neutral">' + esc(v || '-') + '</span>';
+  }
+  function binlogDelayText(b) {
+    if (!b || b.delay_seconds === null || b.delay_seconds === undefined) return '未知';
+    return String(b.delay_seconds) + ' s';
+  }
+  function binlogPosText(file, pos) {
+    if (!file && (pos === null || pos === undefined || Number(pos) === 0)) return '-';
+    return (file || '-') + ':' + (pos === null || pos === undefined ? '-' : pos);
+  }
+  function setBinlogActionMsg(text, cls) {
+    const el = $('binlogActionMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'action-msg' + (cls ? ' ' + cls : '');
+  }
+  function setBinlogConfigMsg(text, cls) {
+    const el = $('binlogConfigMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'form-msg' + (cls ? ' ' + cls : '');
+  }
+  function binlogText(id, text) {
+    const el = $(id);
+    if (el) el.textContent = (text === null || text === undefined || text === '') ? '-' : String(text);
+  }
+  function binlogErrText(errno, text) {
+    if (!errno && !text) return '-';
+    return '[' + (errno || 0) + '] ' + (text || '');
+  }
+  function updateBinlogButtons(s) {
+    const on = isBinlogMode(s);
+    const dis = binlogBusy || !on;
+    ['binlogStartBtn', 'binlogStopBtn', 'binlogSkipBtn', 'binlogIgnoreBtn', 'binlogFetchBtn', 'binlogApplyBtn'].forEach(id => {
+      const el = $(id); if (el) el.disabled = dis;
+    });
+    const clear = $('binlogClearIgnoreBtn');
+    if (clear) clear.disabled = dis || !(s && s.binlog_sync && s.binlog_sync.ignored);
+    ['binlogSourceUser', 'binlogSourcePassword', 'binlogSourceFile', 'binlogSourcePos', 'binlogMonitorInterval', 'binlogDelayAlert'].forEach(id => {
+      const el = $(id); if (el) el.disabled = dis || binlogBusy;
+    });
+  }
+  function renderBinlogStatus(s) {
+    if (!$('page-binlog')) return;
+    const b = binlogSyncOf(s);
+    const on = isBinlogMode(s);
+    const hint = $('binlogModeHint');
+    if (hint) {
+      if (!on) {
+        hint.style.display = '';
+        hint.textContent = '当前运行模式为 ' + ((s && s.mode) || '-') + '：Binlog 同步监控控制、启停与同步源设置仅在 mode=binlog_test 下可用；下方仍可查看历史同步日志。';
+      } else {
+        hint.style.display = 'none';
+      }
+    }
+    const nav = $('binlogNavBadge');
+    if (nav) {
+      nav.className = 'nav-badge';
+      if (!on || !b) { nav.textContent = '-'; }
+      else if (b.alert) { nav.textContent = '异常'; nav.className = 'nav-badge danger'; }
+      else if (b.manual_stop) { nav.textContent = '已停'; }
+      else { nav.textContent = '正常'; }
+    }
+    const banner = $('binlogBanner');
+    const ob = $('overviewBinlogBanner');
+    if (!on) {
+      if (banner) {
+        banner.className = 'banner info';
+        $('binlogBannerTitle').textContent = 'Binlog 同步';
+        $('binlogBannerText').textContent = '仅在 mode=binlog_test（Wodenbase 主库 + MySQL 8 binlog 从库）下启用同步监控与控制。';
+      }
+      if (ob) ob.style.display = 'none';
+    } else if (!b) {
+      if (banner) {
+        banner.className = 'banner info';
+        $('binlogBannerTitle').textContent = 'Binlog 同步监控';
+        $('binlogBannerText').textContent = '等待后端快照…';
+      }
+      if (ob) ob.style.display = 'none';
+    } else if (b.alert) {
+      const reasons = Array.isArray(b.alert_reasons) ? b.alert_reasons : (b.reason ? [b.reason] : []);
+      const text = reasons.join('；') + ' · 延迟 ' + binlogDelayText(b) + ' · 最近扫描 ' + formatTime(b.scan_ts);
+      if (banner) {
+        banner.className = 'banner danger';
+        $('binlogBannerTitle').textContent = 'Binlog 同步异常' + (b.alert_level === 'warn' ? '（告警）' : '');
+        $('binlogBannerText').textContent = text;
+      }
+      if (ob) {
+        ob.style.display = '';
+        ob.className = 'banner danger';
+        $('overviewBinlogTitle').textContent = 'Binlog 同步异常';
+        $('overviewBinlogText').textContent = text;
+      }
+    } else if (b.manual_stop) {
+      const text = '已手动停止同步 · IO=' + (b.io_running || '-') + ' SQL=' + (b.sql_running || '-') +
+        ' · 主库位点 ' + binlogPosText(b.primary_binlog_file, b.primary_binlog_pos) +
+        ' · 点击「开始/继续同步」恢复，不会自动恢复。';
+      if (banner) {
+        banner.className = 'banner warn';
+        $('binlogBannerTitle').textContent = '已手动停止同步';
+        $('binlogBannerText').textContent = text;
+      }
+      if (ob) {
+        ob.style.display = '';
+        ob.className = 'banner warn';
+        $('overviewBinlogTitle').textContent = 'Binlog 同步已手动停止';
+        $('overviewBinlogText').textContent = text;
+      }
+    } else if (!b.has_scan) {
+      if (banner) {
+        banner.className = 'banner info';
+        $('binlogBannerTitle').textContent = '等待首次扫描…';
+        $('binlogBannerText').textContent = '后台监控将在 ' + (b.monitor_interval_ms || 2000) + ' ms 周期内完成首次扫描。';
+      }
+      if (ob) ob.style.display = 'none';
+    } else {
+      const text = '主库 ' + formatMs(b.primary_ms) + ' · 从库 ' + formatMs(b.replica_ms) +
+        ' · IO=' + (b.io_running || '-') + ' · SQL=' + (b.sql_running || '-') +
+        ' · 延迟 ' + binlogDelayText(b) + ' · 主库位点 ' + binlogPosText(b.primary_binlog_file, b.primary_binlog_pos) +
+        ' · 从库执行位点 ' + (b.exec_source_log_pos || 0);
+      if (banner) {
+        banner.className = 'banner ok';
+        $('binlogBannerTitle').textContent = 'Binlog 同步正常';
+        $('binlogBannerText').textContent = text;
+      }
+      if (ob) {
+        ob.style.display = '';
+        ob.className = 'banner ok';
+        $('overviewBinlogTitle').textContent = 'Binlog 同步正常';
+        $('overviewBinlogText').textContent = text;
+      }
+    }
+    if (!b) {
+      updateBinlogButtons(s);
+      return;
+    }
+    // Status cards.
+    const primaryTag = $('binlogPrimaryTag');
+    if (primaryTag) {
+      primaryTag.className = 'tag ' + (b.primary_ok ? 'ok' : 'danger');
+      primaryTag.textContent = b.primary_ok ? 'OK' : '失败';
+    }
+    const np = b.primary || {};
+    binlogText('binlogPrimaryAddr', ((np.host || (s && s.primary_host) || '-') + ':' + (np.port || '?')));
+    binlogText('binlogPrimaryEngine', (np.engine || '-') + (np.alias ? ' · ' + np.alias : ''));
+    binlogText('binlogPrimaryMs', formatMs(b.primary_ms));
+    binlogText('binlogPrimaryPos', binlogPosText(b.primary_binlog_file, b.primary_binlog_pos));
+    binlogText('binlogPrimaryError', b.primary_error || b.primary_binlog_error || '-');
+
+    const replicaTag = $('binlogReplicaTag');
+    if (replicaTag) {
+      replicaTag.className = 'tag ' + (b.replica_ok ? 'ok' : 'danger');
+      replicaTag.textContent = b.replica_ok ? 'OK' : '失败';
+    }
+    const nr = b.replica || {};
+    binlogText('binlogReplicaAddr', ((nr.host || '-') + ':' + (nr.port || '?')));
+    binlogText('binlogReplicaChannel',
+      b.channel_found ? ((b.source_user || '-') + '@' + (b.source_host || '-') + ':' + (b.source_port || '?')) : (b.replica_error || '未配置复制通道'));
+    binlogText('binlogReplicaMs', formatMs(b.replica_ms));
+    binlogText('binlogReplicaGtid', 'gtid_mode=' + (b.gtid_mode || '-') + ' · auto_position=' + (b.auto_position || '-') + (b.failed_gtid ? ' · failed=' + b.failed_gtid : ''));
+    binlogText('binlogReplicaError', b.replica_error || '-');
+
+    const threadTag = $('binlogThreadTag');
+    if (threadTag) {
+      const ok = b.io_ok && b.sql_ok;
+      threadTag.className = 'tag ' + (ok ? 'ok' : (b.manual_stop ? 'warn' : 'danger'));
+      threadTag.textContent = ok ? '正常' : (b.manual_stop ? '已停止' : '异常');
+    }
+    const ioEl = $('binlogIoState'); if (ioEl) ioEl.innerHTML = binlogThreadStateTag(b.io_running);
+    const sqlEl = $('binlogSqlState'); if (sqlEl) sqlEl.innerHTML = binlogThreadStateTag(b.sql_running);
+    binlogText('binlogSqlStateText', b.sql_running_state || '-');
+    binlogText('binlogIoError', binlogErrText(b.last_io_errno, b.last_io_error));
+    binlogText('binlogSqlError', binlogErrText(b.last_sql_errno, b.last_sql_error));
+    binlogText('binlogFailedGtid', b.failed_gtid || '-');
+
+    const delayTag = $('binlogDelayTag');
+    const bc = b.config || {};
+    const threshold = Number(bc.delay_alert_s !== undefined ? bc.delay_alert_s : (b.delay_alert_s !== undefined ? b.delay_alert_s : 10));
+    const delayOver = b.delay_known && threshold > 0 && Number(b.delay_seconds) > threshold;
+    if (delayTag) {
+      delayTag.className = 'tag ' + (delayOver ? 'danger' : (b.delay_known ? 'ok' : 'neutral'));
+      delayTag.textContent = delayOver ? '超过阈值' : (b.delay_known ? '正常' : '未知');
+    }
+    binlogText('binlogDelay', binlogDelayText(b));
+    binlogText('binlogDelayThreshold', threshold > 0 ? (threshold + ' s') : '已关闭');
+    binlogText('binlogPrimaryFilePos', binlogPosText(b.primary_binlog_file, b.primary_binlog_pos));
+    binlogText('binlogSourceFilePos', binlogPosText(b.source_log_file, b.read_source_log_pos));
+    binlogText('binlogExecPos', String(b.exec_source_log_pos === undefined ? '-' : b.exec_source_log_pos));
+    binlogText('binlogRelayFile', binlogPosText(b.relay_source_log_file, null));
+    binlogText('binlogConfiguredPos', binlogPosText(bc.source_log_file || b.configured_log_file || b.binlog_source_log_file, bc.source_log_pos !== undefined ? bc.source_log_pos : b.binlog_source_log_pos));
+    binlogText('binlogGap', (b.log_gap_bytes === null || b.log_gap_bytes === undefined) ? '-' : (b.log_gap_bytes + ' bytes'));
+    binlogText('binlogScanTs', formatTime(b.scan_ts));
+
+    const manualTag = $('binlogManualTag');
+    if (manualTag) {
+      manualTag.className = 'tag ' + (b.manual_stop ? 'warn' : (b.alert ? 'danger' : 'ok'));
+      manualTag.textContent = b.manual_stop ? '已手动停止' : (b.alert ? '异常' : '运行中');
+    }
+
+    // Replication source form (never populate the password).
+    const hostPort = ((bc.source_host || np.host || '-') + ':' + (bc.source_port || np.port || '?'));
+    binlogText('binlogSourceHostPort', hostPort);
+    const cfgKey = [bc.source_user, bc.source_log_file, bc.source_log_pos, bc.monitor_interval_ms, bc.delay_alert_s, bc.source_host, bc.source_port].join('|');
+    if (on && (!binlogConfigTouched || !binlogConfigFilledKey) && cfgKey !== binlogConfigFilledKey) {
+      if ($('binlogSourceUser')) $('binlogSourceUser').value = bc.source_user || '';
+      if ($('binlogSourceFile')) $('binlogSourceFile').value = bc.source_log_file || '';
+      if ($('binlogSourcePos')) $('binlogSourcePos').value = bc.source_log_pos !== undefined ? bc.source_log_pos : '';
+      if ($('binlogMonitorInterval')) $('binlogMonitorInterval').value = bc.monitor_interval_ms !== undefined ? bc.monitor_interval_ms : '';
+      if ($('binlogDelayAlert')) $('binlogDelayAlert').value = bc.delay_alert_s !== undefined ? bc.delay_alert_s : '';
+      binlogConfigFilledKey = cfgKey;
+    }
+
+    // Ignore rule / auto-skip state.
+    const info = $('binlogIgnoreInfo');
+    if (info) {
+      const ig = b.ignored;
+      const rows = [];
+      if (ig) {
+        rows.push(infoRow('忽略规则', '<span class="tag info">已启用</span>'));
+        rows.push(infoRow('错误签名', '<span class="mono">' + esc(ig.signature || '-') + '</span>'));
+        rows.push(infoRow('原始示例', '<span class="mono" style="max-width:70%;white-space:normal;word-break:break-all">' + esc(ig.raw_example || ig.message || '-') + '</span>'));
+        rows.push(infoRow('设置时间', '<span class="mono">' + esc(formatTime(ig.created_ts)) + '</span>'));
+      } else {
+        rows.push(infoRow('忽略规则', '<span class="tag neutral">未启用</span>'));
+      }
+      rows.push(infoRow('自动跳过次数', '<span class="mono">' + esc(String(b.auto_skipped_count || 0)) + '</span>'));
+      rows.push(infoRow('连续自动跳过', '<span class="mono">' + esc(String(b.auto_skip_consecutive || 0)) + ' / 20</span>'));
+      if (b.auto_skip_paused) {
+        rows.push(infoRow('自动跳过状态', '<span class="tag danger">已暂停</span> <span class="mono">' + esc(b.auto_skip_pause_reason || '请人工处理') + '</span>'));
+      } else {
+        rows.push(infoRow('自动跳过状态', '<span class="tag ok">可用</span>'));
+      }
+      info.innerHTML = rows.join('');
+    }
+    updateBinlogButtons(s);
+  }
+
+  async function refreshBinlogSnapshot() {
+    try {
+      const b = await api('/api/binlog/status');
+      if (!lastStatus) lastStatus = { mode: b.mode, binlog_sync: b };
+      else lastStatus.binlog_sync = b;
+      renderBinlogStatus(lastStatus);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+    }
+  }
+  function scheduleBinlogLiveRefresh() {
+    if (binlogLogsRefreshTimer) return;
+    binlogLogsRefreshTimer = setTimeout(() => {
+      binlogLogsRefreshTimer = null;
+      if (currentPage === 'binlog' && !document.hidden) {
+        loadBinlogLogs(true);
+        loadBinlogEvents();
+      }
+    }, 700);
+  }
+
+  async function loadBinlogEvents() {
+    const el = $('binlogEventList');
+    if (!el) return;
+    try {
+      const [a, al] = await Promise.all([
+        api('/api/binlog/logs?range=today&page_size=8&kind=action'),
+        api('/api/binlog/logs?range=today&page_size=5&kind=alert')
+      ]);
+      const recs = ([]).concat(a.records || [], al.records || []);
+      recs.sort((x, y) => {
+        const tx = String(x.ts || ''), ty = String(y.ts || '');
+        if (tx !== ty) return ty.localeCompare(tx);
+        return Number(y.id || 0) - Number(x.id || 0);
+      });
+      binlogEventRecords = recs.slice(0, 10);
+      const count = $('binlogEventCount');
+      if (count) count.textContent = 'action ' + (a.total || 0) + ' · alert ' + (al.total || 0);
+      if (!binlogEventRecords.length) {
+        el.innerHTML = '<div class="setting-row"><div class="s-label">暂无操作/告警事件</div></div>';
+        return;
+      }
+      el.innerHTML = binlogEventRecords.map((r, i) =>
+        '<div class="setting-row clickable-row" data-binlog-event="' + i + '" tabindex="0">' +
+        '<div class="s-label"><span class="mono muted">' + esc(formatTime(r.ts)) + '</span> ' + binlogKindTag(r.kind) + ' ' + binlogLevelTag(r.level) + '<span>' + esc(shortText(r.message, 180)) + '</span></div>' +
+        '<div class="s-value mono">' + esc(r.errno || '') + '</div></div>'
+      ).join('');
+      el.querySelectorAll('[data-binlog-event]').forEach(row => {
+        const open = () => { const rec = binlogEventRecords[Number(row.dataset.binlogEvent)]; if (rec) showBinlogLogDetail(rec); };
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+      });
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      el.innerHTML = '<div class="setting-row"><div class="s-label">事件加载失败：' + esc(e.message) + '</div></div>';
+    }
+  }
+
+  function binlogLogQueryParams(includePage) {
+    const p = new URLSearchParams();
+    p.set('range', ($('binlogLogRange') && $('binlogLogRange').value) || 'today');
+    const level = ($('binlogLogLevel') && $('binlogLogLevel').value) || '';
+    const kind = ($('binlogLogKind') && $('binlogLogKind').value) || '';
+    const thread = ($('binlogLogThread') && $('binlogLogThread').value) || '';
+    const errno = ($('binlogLogErrno') && $('binlogLogErrno').value.trim()) || '';
+    const q = ($('binlogLogQ') && $('binlogLogQ').value.trim()) || '';
+    if (level) p.set('level', level);
+    if (kind) p.set('kind', kind);
+    if (thread) p.set('thread', thread);
+    if (errno !== '') p.set('errno', errno);
+    if (q) p.set('q', q);
+    if (includePage) {
+      p.set('page', String(binlogLogPage));
+      p.set('page_size', String(binlogLogPageSize));
+    }
+    return p;
+  }
+  function updateBinlogExportLink() {
+    const el = $('binlogLogsExport');
+    if (el) el.href = '/api/binlog/logs/export.csv?' + binlogLogQueryParams(false).toString();
+  }
+  function binlogLogPosCell(r) {
+    const p1 = r.binlog_file ? binlogPosText(r.binlog_file, r.binlog_pos) : '';
+    const p2 = r.source_log_file ? binlogPosText(r.source_log_file, r.source_log_pos) : '';
+    const parts = [];
+    if (p1) parts.push('主 ' + p1);
+    if (p2) parts.push('源 ' + p2 + (r.exec_log_pos !== undefined && r.exec_log_pos !== null ? ' / exec ' + r.exec_log_pos : ''));
+    if (!parts.length) parts.push('-');
+    return '<div class="mono" style="white-space:normal;font-size:11px">' + parts.map(esc).join('<br>') + '</div>';
+  }
+  function renderBinlogLogs(data) {
+    const tbody = $('binlogLogBody');
+    const rows = data.records || binlogLogRecords;
+    binlogLogRecords = rows;
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-inline">没有匹配的同步日志</td></tr>';
+    } else {
+      tbody.innerHTML = rows.map((r, i) =>
+        '<tr class="clickable-row" data-binlog-log="' + i + '" tabindex="0">' +
+        '<td class="mono muted">' + esc(formatTime(r.ts)) + '</td>' +
+        '<td>' + binlogLevelTag(r.level) + '</td>' +
+        '<td>' + binlogKindTag(r.kind) + '</td>' +
+        '<td class="mono">' + esc(r.thread || '-') + '</td>' +
+        '<td class="num">' + esc(r.errno || 0) + '</td>' +
+        '<td><div class="sql-cell" style="max-width:520px;white-space:normal;word-break:break-all">' + esc(shortText(r.message, 240)) + '</div>' +
+        '<div class="row-sub">#' + esc(r.id) + (r.delay_seconds !== null && r.delay_seconds !== undefined ? ' · 延迟 ' + esc(r.delay_seconds) + 's' : '') + '</div></td>' +
+        '<td>' + binlogLogPosCell(r) + '</td></tr>'
+      ).join('');
+      tbody.querySelectorAll('[data-binlog-log]').forEach(row => {
+        const open = () => { const rec = binlogLogRecords[Number(row.dataset.binlogLog)]; if (rec) showBinlogLogDetail(rec); };
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+      });
+    }
+    const page = Number(data.page) || binlogLogPage;
+    const total = Number(data.total) || 0;
+    const pageSize = Number(data.page_size) || binlogLogPageSize;
+    const totalPages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+    const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
+    const to = Math.min((page - 1) * pageSize + rows.length, total);
+    const info = $('binlogLogInfo');
+    if (info) info.textContent = '共 ' + fmtNum(total) + ' 条 · 当前第 ' + from + '–' + to + ' 条';
+    const totalEl = $('binlogLogTotal');
+    if (totalEl) totalEl.textContent = '共 ' + fmtNum(total) + ' 条';
+    const pn = $('binlogLogPageNum'); if (pn) pn.textContent = String(page) + ' / ' + totalPages;
+    const prev = $('binlogLogPrev'); if (prev) prev.disabled = page <= 1;
+    const next = $('binlogLogNext'); if (next) next.disabled = page >= totalPages;
+    updateBinlogExportLink();
+  }
+  async function loadBinlogLogs(quiet) {
+    if (binlogLogsLoading) return;
+    binlogLogsLoading = true;
+    try {
+      const data = await api('/api/binlog/logs?' + binlogLogQueryParams(true).toString());
+      binlogLogTotal = Number(data.total) || 0;
+      binlogLogPage = Number(data.page) || binlogLogPage;
+      binlogLogPageSize = Number(data.page_size) || binlogLogPageSize;
+      renderBinlogLogs(data);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      $('binlogLogBody').innerHTML = '<tr><td colspan="7" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+      $('binlogLogInfo').textContent = '加载失败';
+    } finally {
+      binlogLogsLoading = false;
+    }
+  }
+  function showBinlogLogDetail(r) {
+    if (!r) return;
+    const raw = (r.detail !== undefined && r.detail !== null) ? r.detail : (r.detail_json || r);
+    openDrawer({
+      title: 'Binlog 同步日志 #' + r.id,
+      sub: (r.kind || '-') + ' · ' + (r.thread || '-') + ' · ' + formatTime(r.ts),
+      badge: binlogLevelTag(r.level),
+      fields: [
+        { label: '记录 ID', value: r.id },
+        { label: '时间', value: formatTime(r.ts) },
+        { label: '级别', html: binlogLevelTag(r.level) },
+        { label: '类型', value: r.kind || '-' },
+        { label: '线程', value: r.thread || '-' },
+        { label: '错误码', value: r.errno || 0 },
+        { label: '主库 binlog 位点', value: binlogPosText(r.binlog_file, r.binlog_pos) },
+        { label: '从库 source 文件', value: r.source_log_file || '-' },
+        { label: '从库读取位点', value: r.source_log_pos === undefined ? '-' : r.source_log_pos },
+        { label: '从库执行位点', value: r.exec_log_pos === undefined ? '-' : r.exec_log_pos },
+        { label: '延迟', value: (r.delay_seconds === null || r.delay_seconds === undefined) ? '-' : (r.delay_seconds + ' s') }
+      ],
+      summary: r.message || '',
+      raw: raw
+    });
+  }
+  function filterBinlogFailureLogs() {
+    if (!$('binlogLogRange')) return;
+    $('binlogLogRange').value = 'today';
+    $('binlogLogLevel').value = 'error';
+    $('binlogLogKind').value = '';
+    $('binlogLogThread').value = '';
+    $('binlogLogErrno').value = '';
+    $('binlogLogQ').value = '';
+    binlogLogPage = 1;
+    updateBinlogExportLink();
+    loadBinlogLogs();
+    const sec = $('binlogLogsSection');
+    if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  function binlogBusyStart(msg) {
+    binlogBusy = true;
+    updateBinlogButtons(lastStatus);
+    setBinlogActionMsg(msg || '处理中…', '');
+  }
+  function binlogBusyEnd() {
+    binlogBusy = false;
+    updateBinlogButtons(lastStatus);
+    loadBinlogLogs(true);
+    loadBinlogEvents();
+    updateBinlogExportLink();
+  }
+  async function binlogStart() {
+    if (binlogBusy) return;
+    binlogBusyStart('正在开启/继续同步…');
+    try {
+      const r = await api('/api/binlog/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (r && r.ok === false) throw new Error(r.error || '启动失败');
+      const msg = (r && r.message) || '已开启/继续同步';
+      setBinlogActionMsg(msg + ((r && r.alert) ? ' · 当前仍有异常：' + (r.reason || '') : ''), (r && r.alert) ? 'err' : 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogActionMsg('启动失败：' + e.message, 'err');
+      toast('启动失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+  async function binlogStop() {
+    if (binlogBusy) return;
+    if (!confirm('确认停止 binlog 同步？\n将执行 STOP REPLICA；停止后不会自动恢复，需要手动点击「开始/继续同步」。')) return;
+    binlogBusyStart('正在停止同步…');
+    try {
+      const r = await api('/api/binlog/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (r && r.ok === false) throw new Error(r.error || '停止失败');
+      const msg = (r && r.message) || '已停止同步';
+      setBinlogActionMsg(msg, 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogActionMsg('停止失败：' + e.message, 'err');
+      toast('停止失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+  async function binlogSkipError() {
+    if (binlogBusy) return;
+    const input = prompt('跳过错误的 SQL 事件数量（1..100000，默认 1）', '1');
+    if (input === null) return;
+    const n = parseInt(String(input).trim(), 10);
+    if (!Number.isInteger(n) || n < 1 || n > 100000) {
+      setBinlogActionMsg('count 必须是 1..100000 的整数', 'err');
+      toast('跳过数量无效');
+      return;
+    }
+    binlogBusyStart('正在跳过 SQL 复制错误…');
+    try {
+      const r = await api('/api/binlog/skip_error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ count: n }) });
+      if (r && r.ok === false) throw new Error(r.error || '跳过失败');
+      const msg = (r && r.message) || '已跳过错误';
+      setBinlogActionMsg(msg, 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogActionMsg('跳过失败：' + e.message, 'err');
+      toast('跳过失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+  async function binlogIgnore() {
+    if (binlogBusy) return;
+    if (!confirm('确认忽略当前相同的 SQL 复制错误？\n后续监控扫描遇到相同错误签名时将自动跳过 1 个事务（最多连续 20 次，之后暂停并告警）；规则仅保存在内存中，重启后失效。')) return;
+    binlogBusyStart('正在启用忽略相同错误…');
+    try {
+      const r = await api('/api/binlog/ignore_same_error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (r && r.ok === false) throw new Error(r.error || '启用失败');
+      const msg = (r && r.message) || '已启用忽略相同错误';
+      setBinlogActionMsg(msg, 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogActionMsg('启用失败：' + e.message, 'err');
+      toast('启用失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+  async function binlogClearIgnore() {
+    if (binlogBusy) return;
+    binlogBusyStart('正在取消忽略…');
+    try {
+      const r = await api('/api/binlog/clear_ignore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (r && r.ok === false) throw new Error(r.error || '取消失败');
+      const msg = (r && r.message) || '已取消忽略并重置自动跳过计数';
+      setBinlogActionMsg(msg, 'ok');
+      toast(msg);
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogActionMsg('取消忽略失败：' + e.message, 'err');
+      toast('取消忽略失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+  async function binlogFetchPrimary() {
+    if (binlogBusy) return;
+    binlogBusyStart('正在从主库获取 binlog 名称和位点…');
+    try {
+      const r = await api('/api/binlog/fetch_primary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (r && r.ok === false) throw new Error(r.error || '获取失败');
+      if ($('binlogSourceFile')) $('binlogSourceFile').value = r.file || '';
+      if ($('binlogSourcePos')) $('binlogSourcePos').value = r.position !== undefined ? r.position : '';
+      binlogConfigTouched = true;
+      const msg = '已从主库获取 binlog 位点：' + (r.file || '-') + ':' + (r.position !== undefined ? r.position : '-') + '（' + (r.statement || '') + '）';
+      setBinlogConfigMsg(msg, 'ok');
+      setBinlogActionMsg(msg, 'ok');
+      toast('已获取主库 binlog 位点');
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogConfigMsg('获取主库位点失败：' + e.message, 'err');
+      setBinlogActionMsg('获取主库位点失败：' + e.message, 'err');
+      toast('获取主库位点失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      updateBinlogButtons(lastStatus);
+      loadBinlogLogs(true);
+      loadBinlogEvents();
+    }
+  }
+  async function binlogApplyConfig() {
+    if (binlogBusy) return;
+    const user = ($('binlogSourceUser').value || '').trim();
+    const password = $('binlogSourcePassword').value || '';
+    const file = ($('binlogSourceFile').value || '').trim();
+    const posText = ($('binlogSourcePos').value || '').trim();
+    const pos = parseInt(posText, 10);
+    if (!user) { setBinlogConfigMsg('同步用户不能为空', 'err'); toast('请填写同步用户'); return; }
+    if (!file) { setBinlogConfigMsg('binlog 文件名称不能为空', 'err'); toast('请填写 binlog 文件名称'); return; }
+    if (!Number.isInteger(pos) || pos < 4) { setBinlogConfigMsg('binlog 当前位置点数必须是大于等于 4 的整数', 'err'); toast('binlog 位点无效'); return; }
+    const body = { user, log_file: file, log_pos: pos, start: true };
+    if (password) body.password = password;
+    const iv = ($('binlogMonitorInterval').value || '').trim();
+    if (iv !== '') {
+      const n = parseInt(iv, 10);
+      if (!Number.isInteger(n) || n < 500 || n > 60000) { setBinlogConfigMsg('监控间隔必须在 500..60000 ms 之间', 'err'); return; }
+      body.monitor_interval_ms = n;
+    }
+    const dv = ($('binlogDelayAlert').value || '').trim();
+    if (dv !== '') {
+      const n = parseInt(dv, 10);
+      if (!Number.isInteger(n) || n < 0 || n > 86400) { setBinlogConfigMsg('延迟告警阈值必须在 0..86400 s 之间', 'err'); return; }
+      body.delay_alert_s = n;
+    }
+    if (!confirm('确认保存并应用同步配置？\n将在从库执行 STOP REPLICA / CHANGE REPLICATION SOURCE TO / START REPLICA，并写入 proxy.ini。')) return;
+    binlogBusyStart('正在保存并应用同步配置…');
+    try {
+      const r = await api('/api/binlog/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r && r.ok === false) {
+        const msg = r.error || '应用失败';
+        setBinlogConfigMsg('应用失败：' + msg + (r.saved ? '（配置已保存）' : ''), 'err');
+        setBinlogActionMsg('应用失败：' + msg, 'err');
+        toast('应用失败：' + msg);
+      } else {
+        const msg = (r && r.message) || '同步配置已保存并应用';
+        setBinlogConfigMsg(msg, 'ok');
+        setBinlogActionMsg(msg, 'ok');
+        toast(msg);
+      }
+      $('binlogSourcePassword').value = '';
+      binlogConfigTouched = false;
+      binlogConfigFilledKey = '';
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      setBinlogConfigMsg('保存失败：' + e.message, 'err');
+      setBinlogActionMsg('保存失败：' + e.message, 'err');
+      toast('保存失败：' + e.message);
+    } finally {
+      binlogBusy = false;
+      await refreshStatusLogs();
+      binlogBusyEnd();
+    }
+  }
+
   let wsClient = null;
   let wsWanted = false;
   let wsConnected = false;
@@ -2116,6 +2963,7 @@
       if (msg.compare) {
         try { applyCompareSnapshot(msg.compare); } catch (e) {}
       }
+      if (currentPage === 'binlog') scheduleBinlogLiveRefresh();
     };
     w.onclose = () => {
       if (wsClient === w) wsClient = null;
@@ -2331,6 +3179,7 @@
     else if (page === 'data') loadData();
     else if (page === 'analytics') { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); }
     else if (page === 'replica') loadReplicaTables(true);
+    else if (page === 'binlog') { refreshBinlogSnapshot(); loadBinlogLogs(); loadBinlogEvents(); }
     else if (page === 'users') loadUsers();
     else if (page === 'settings') loadConfig();
   }
@@ -5340,6 +6189,56 @@
     }
   }, 4000);
 
+  // binlog page controls / filters / live refresh
+  if ($('binlogStartBtn')) $('binlogStartBtn').addEventListener('click', binlogStart);
+  if ($('binlogStopBtn')) $('binlogStopBtn').addEventListener('click', binlogStop);
+  if ($('binlogSkipBtn')) $('binlogSkipBtn').addEventListener('click', binlogSkipError);
+  if ($('binlogIgnoreBtn')) $('binlogIgnoreBtn').addEventListener('click', binlogIgnore);
+  if ($('binlogClearIgnoreBtn')) $('binlogClearIgnoreBtn').addEventListener('click', binlogClearIgnore);
+  if ($('binlogFetchBtn')) $('binlogFetchBtn').addEventListener('click', binlogFetchPrimary);
+  if ($('binlogApplyBtn')) $('binlogApplyBtn').addEventListener('click', binlogApplyConfig);
+  if ($('binlogRefreshBtn')) $('binlogRefreshBtn').addEventListener('click', () => { refreshStatusLogs(); refreshBinlogSnapshot(); loadBinlogLogs(); loadBinlogEvents(); toast('已刷新'); });
+  if ($('binlogBannerRefreshBtn')) $('binlogBannerRefreshBtn').addEventListener('click', () => { refreshStatusLogs(); refreshBinlogSnapshot(); loadBinlogLogs(); loadBinlogEvents(); });
+  if ($('binlogBannerLogsBtn')) $('binlogBannerLogsBtn').addEventListener('click', filterBinlogFailureLogs);
+  if ($('binlogBanner')) $('binlogBanner').addEventListener('click', e => { if (e.target.closest('button')) return; filterBinlogFailureLogs(); });
+  if ($('overviewBinlogGo')) $('overviewBinlogGo').addEventListener('click', () => go('binlog'));
+  if ($('overviewBinlogLogs')) $('overviewBinlogLogs').addEventListener('click', filterBinlogFailureLogs);
+  if ($('binlogPasswordToggle')) $('binlogPasswordToggle').addEventListener('click', () => {
+    const inp = $('binlogSourcePassword');
+    if (!inp) return;
+    const reveal = inp.type === 'password';
+    inp.type = reveal ? 'text' : 'password';
+    $('binlogPasswordToggle').textContent = reveal ? '隐藏' : '显示';
+  });
+  ['binlogSourceUser', 'binlogSourcePassword', 'binlogSourceFile', 'binlogSourcePos', 'binlogMonitorInterval', 'binlogDelayAlert'].forEach(id => {
+    const el = $(id);
+    if (el) el.addEventListener('input', () => { binlogConfigTouched = true; });
+  });
+  if ($('binlogLogsQuery')) $('binlogLogsQuery').addEventListener('click', () => { binlogLogPage = 1; updateBinlogExportLink(); loadBinlogLogs(); });
+  if ($('binlogLogsReset')) $('binlogLogsReset').addEventListener('click', () => {
+    $('binlogLogRange').value = 'today';
+    $('binlogLogLevel').value = '';
+    $('binlogLogKind').value = '';
+    $('binlogLogThread').value = '';
+    $('binlogLogErrno').value = '';
+    $('binlogLogQ').value = '';
+    binlogLogPage = 1;
+    updateBinlogExportLink();
+    loadBinlogLogs();
+  });
+  if ($('binlogLogsRefresh')) $('binlogLogsRefresh').addEventListener('click', () => loadBinlogLogs());
+  ['binlogLogRange', 'binlogLogLevel', 'binlogLogKind', 'binlogLogThread'].forEach(id => {
+    const el = $(id);
+    if (el) el.addEventListener('change', () => { binlogLogPage = 1; updateBinlogExportLink(); loadBinlogLogs(); });
+  });
+  ['binlogLogErrno', 'binlogLogQ'].forEach(id => {
+    const el = $(id);
+    if (el) el.addEventListener('keydown', ev => { if (ev.key === 'Enter') { binlogLogPage = 1; updateBinlogExportLink(); loadBinlogLogs(); } });
+  });
+  if ($('binlogLogPrev')) $('binlogLogPrev').addEventListener('click', () => { if (binlogLogPage > 1) { binlogLogPage--; loadBinlogLogs(); } });
+  if ($('binlogLogNext')) $('binlogLogNext').addEventListener('click', () => { if (binlogLogPage * binlogLogPageSize < binlogLogTotal) { binlogLogPage++; loadBinlogLogs(); } });
+  updateBinlogExportLink();
+
   $('refreshBtn').addEventListener('click', () => {
     if (currentPage === 'overview') {
       refreshStatusLogs();
@@ -5354,6 +6253,11 @@
     } else if (currentPage === 'replica') {
       loadReplicaTables(true);
       loadPendingSql();
+    } else if (currentPage === 'binlog') {
+      refreshStatusLogs();
+      refreshBinlogSnapshot();
+      loadBinlogLogs();
+      loadBinlogEvents();
     } else if (currentPage === 'users') {
       loadUsers();
     } else if (currentPage === 'settings') {
@@ -5368,7 +6272,10 @@
   if (pageKeys.indexOf(savedPage) < 0) savedPage = 'overview';
   go(savedPage);
   setInterval(() => {
-    if (!document.hidden && !(wsWanted && wsConnected)) refreshStatusLogs();
+    if (!document.hidden && !(wsWanted && wsConnected)) {
+      refreshStatusLogs();
+      if (currentPage === 'binlog') { loadBinlogLogs(true); loadBinlogEvents(); }
+    }
   }, 5000);
   initWsPreference();
   const wsSwitch = $('wsSwitch');

@@ -13,6 +13,7 @@
 #include <web/uvcpp_ws_server.h>
 
 #include "auth.h"
+#include "binlog_log.h"
 #include "config.h"
 #include "json.h"
 #include "manual_analysis.h"
@@ -166,6 +167,27 @@ class Dashboard {
                                   uvcpp::uvcpp_http_response& resp);
   void route_sql_export(uvcpp::uvcpp_http_request& req,
                         uvcpp::uvcpp_http_response& resp);
+  void route_binlog_status(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp);
+  void route_binlog_logs(uvcpp::uvcpp_http_request& req,
+                         uvcpp::uvcpp_http_response& resp,
+                         bool csv);
+  bool parse_binlog_log_filter(uvcpp::uvcpp_http_request& req,
+                               BinlogLogFilter* filter, std::string* err);
+  void route_binlog_start(uvcpp::uvcpp_http_request& req,
+                          uvcpp::uvcpp_http_response& resp);
+  void route_binlog_stop(uvcpp::uvcpp_http_request& req,
+                         uvcpp::uvcpp_http_response& resp);
+  void route_binlog_skip_error(uvcpp::uvcpp_http_request& req,
+                               uvcpp::uvcpp_http_response& resp);
+  void route_binlog_ignore(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp);
+  void route_binlog_clear_ignore(uvcpp::uvcpp_http_request& req,
+                                 uvcpp::uvcpp_http_response& resp);
+  void route_binlog_fetch_primary(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
+  void route_binlog_config(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp);
 
   // --- session store ----------------------------------------------------
   AuthStore* auth_;

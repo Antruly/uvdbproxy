@@ -110,6 +110,7 @@ message(STATUS "libmysqlclient headers: ${MYSQLCLIENT_INCLUDE_DIR}")
 # unit tests link exactly the code the binary runs.
 add_library(uvdbproxy_core STATIC
   src/auth.cpp
+  src/binlog_log.cpp
   src/compare.cpp
   src/config.cpp
   src/crypto.cpp
@@ -135,6 +136,7 @@ add_custom_command(
 add_executable(uvdbproxy
   src/main.cpp
   src/auth_pages.cpp
+  src/binlog_sync.cpp
   src/dashboard.cpp
   src/replica_ops.cpp
   src/on_update.cpp

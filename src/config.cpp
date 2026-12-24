@@ -251,6 +251,8 @@ bool read_config_file(const std::string& path, FileValues* values,
       } else {
         full = "PROXY_MIRROR_" + key;
       }
+    } else if (section == "BINLOG") {
+      full = "PROXY_BINLOG_" + key;
     } else if (section == "LOGGING") {
       if (key == "FILE" || key == "DIFF_FILE" || key == "LOG_FILE") {
         full = "PROXY_LOG_FILE";
@@ -366,6 +368,17 @@ bool load_backend(const char* prefix, int default_port, BackendConfig* b,
 }
 
 }  // namespace
+
+bool valid_binlog_source_log_file(const std::string& file) {
+  if (file.empty()) return false;
+  for (unsigned char c : file) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
 
 bool normalize_sql_mode_value(const std::string& in, std::string* out,
                               std::string* err) {
@@ -717,6 +730,63 @@ bool load_config(Config* out, std::string* err, const char* config_path,
   }
   c.connect_timeout_sec = static_cast<int>(v);
 
+  // binlog_test replication monitoring/source configuration. Passwords are
+  // loaded like the upstream passwords and are never reported in errors.
+  {
+    const Sourced b_user =
+        env_or_sourced("PROXY_BINLOG_SOURCE_USER", "");
+    c.binlog_source_user = b_user.value;
+    c.field_sources["binlog_source_user"] = b_user.source;
+    c.binlog_source_password.clear();
+    const char* bpw = std::getenv("PROXY_BINLOG_SOURCE_PASSWORD");
+    if (bpw != nullptr) {
+      c.binlog_source_password = bpw;
+      c.field_sources["binlog_source_password"] = "env";
+    } else if (g_file_values != nullptr) {
+      auto it = g_file_values->find("PROXY_BINLOG_SOURCE_PASSWORD");
+      c.binlog_source_password =
+          (it == g_file_values->end()) ? "" : it->second;
+      c.field_sources["binlog_source_password"] =
+          (it == g_file_values->end()) ? "default" : "file";
+    } else {
+      c.field_sources["binlog_source_password"] = "default";
+    }
+    const Sourced b_file =
+        env_or_sourced("PROXY_BINLOG_SOURCE_LOG_FILE", "");
+    c.binlog_source_log_file = trim(b_file.value);
+    c.field_sources["binlog_source_log_file"] = b_file.source;
+    if (!c.binlog_source_log_file.empty() &&
+        !valid_binlog_source_log_file(c.binlog_source_log_file)) {
+      *err = "invalid value for PROXY_BINLOG_SOURCE_LOG_FILE: expected "
+             "[A-Za-z0-9._-]";
+      return finish(false);
+    }
+    const Sourced b_pos =
+        env_or_sourced("PROXY_BINLOG_SOURCE_LOG_POS", "4");
+    if (!parse_int("PROXY_BINLOG_SOURCE_LOG_POS", b_pos.value.c_str(), 4,
+                   2147483647L, &v, err)) {
+      return finish(false);
+    }
+    c.binlog_source_log_pos = static_cast<long long>(v);
+    c.field_sources["binlog_source_log_pos"] = b_pos.source;
+    const Sourced b_interval =
+        env_or_sourced("PROXY_BINLOG_MONITOR_INTERVAL_MS", "2000");
+    if (!parse_int("PROXY_BINLOG_MONITOR_INTERVAL_MS",
+                   b_interval.value.c_str(), 500, 60000, &v, err)) {
+      return finish(false);
+    }
+    c.binlog_monitor_interval_ms = static_cast<int>(v);
+    c.field_sources["binlog_monitor_interval_ms"] = b_interval.source;
+    const Sourced b_delay =
+        env_or_sourced("PROXY_BINLOG_DELAY_ALERT_S", "10");
+    if (!parse_int("PROXY_BINLOG_DELAY_ALERT_S", b_delay.value.c_str(), 0,
+                   86400, &v, err)) {
+      return finish(false);
+    }
+    c.binlog_delay_alert_s = static_cast<int>(v);
+    c.field_sources["binlog_delay_alert_s"] = b_delay.source;
+  }
+
   g_file_values = nullptr;
   if (!validate_topology(c, err)) return false;
   *out = c;
@@ -751,6 +821,16 @@ std::string describe_config(const Config& cfg) {
      << " write_timeout_ms=" << cfg.write_timeout_ms << "\n";
   os << "stop_on_read_mismatch=" << (cfg.stop_on_read_mismatch ? 1 : 0)
      << " reset_failure=" << (cfg.reset_failure ? 1 : 0) << "\n";
+  if (!cfg.binlog_source_user.empty() ||
+      !cfg.binlog_source_log_file.empty()) {
+    os << "binlog_source=" << cfg.binlog_source_user << "@"
+       << cfg.primary.host << ":" << cfg.primary.port << " file='"
+       << cfg.binlog_source_log_file << "' pos=" << cfg.binlog_source_log_pos
+       << " password_set="
+       << (cfg.binlog_source_password.empty() ? 0 : 1) << "\n";
+  }
+  os << "binlog_monitor_interval_ms=" << cfg.binlog_monitor_interval_ms
+     << " binlog_delay_alert_s=" << cfg.binlog_delay_alert_s << "\n";
   os << "max_result_bytes=" << cfg.max_result_bytes << "\n";
   os << "allow_remote=" << (cfg.allow_remote ? 1 : 0) << "\n";
   return os.str();
@@ -833,6 +913,22 @@ bool update_config_file(const std::string& path,
         return false;
       }
     }
+    auto bf = flat_values.find("PROXY_BINLOG_SOURCE_LOG_FILE");
+    if (bf != flat_values.end() && !bf->second.empty() &&
+        !valid_binlog_source_log_file(bf->second)) {
+      if (err != nullptr) {
+        *err = "binlog_source_log_file 只能包含字母、数字、点、下划线和连字符";
+      }
+      return false;
+    }
+    auto bp = flat_values.find("PROXY_BINLOG_SOURCE_LOG_POS");
+    if (bp != flat_values.end()) {
+      long v = 0;
+      if (!parse_int("PROXY_BINLOG_SOURCE_LOG_POS", bp->second.c_str(), 4,
+                     2147483647L, &v, err)) {
+        return false;
+      }
+    }
   }
   // Read what is there so comments, sections and unrelated keys survive.
   std::vector<std::string> lines;
@@ -869,6 +965,8 @@ bool update_config_file(const std::string& path,
       full = (key == "ENGINE") ? "PROXY_REPLICA_ENGINE"
                                : (key == "SQL_MODE" ? "PROXY_MIRROR_SQL_MODE"
                                                     : "PROXY_MIRROR_" + key);
+    } else if (section == "BINLOG") {
+      full = "PROXY_BINLOG_" + key;
     } else {
       full = (key.rfind("PROXY_", 0) == 0) ? key : "PROXY_" + key;
     }

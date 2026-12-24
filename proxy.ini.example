@@ -12,3 +12,12 @@ mode = mirror_test
 # requires [primary] engine=wodenbase and [replica] engine=mysql
 data_dir = data
 allow_remote = 0
+
+# binlog_test replication monitoring / source configuration (password is never
+# printed to logs; GET /api/config masks it).
+# binlog_source_user = repl
+# binlog_source_password = change-me
+# binlog_source_log_file = wodenbase-bin.000001
+# binlog_source_log_pos = 4
+# binlog_monitor_interval_ms = 2000
+# binlog_delay_alert_s = 10

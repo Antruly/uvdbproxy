@@ -81,6 +81,10 @@
 - 不读取/不在意的历史 `FailureState` 锁不会阻塞 `binlog_test` 路由，`/api/status` 报 `failed=false`；不写事务 outbox、不建立镜像从库事务。
 - 事务内读（显式事务、`SET autocommit=0`）仍只在主库执行事务写入，读语句仍会在从库专用读连接上做只读计时（独立快照、不比对）。
 - 代理关闭（`proxy_enabled=0`）时仅主库直连，不做从库计时。
+- 后台监控（默认每 2000 ms，`binlog_monitor_interval_ms` 500..60000）：独立线程短连接检查主库连接/`SELECT 1`/binlog 位点与从库连接/`SHOW REPLICA STATUS`，解析 IO/SQL 线程、延迟 `Seconds_Behind_Source`、`Last_IO_Errno/Error`、`Last_SQL_Errno/Error`；并行 applier 时从 `performance_schema` 提取真实 worker 错误和失败 GTID。异常（连接/无通道/线程停止/错误码/延迟超过 `binlog_delay_alert_s` 默认 10s）产生告警与明确失败原因；`manual_stop` 手动停止不按失败告警。快照经 `GET /api/binlog/status` 与 `/api/status` 的 `binlog_sync`、WebSocket 推送及控制台「Binlog 同步」独立页面展示。
+- 复制控制：`POST /api/binlog/start`（`START REPLICA`，清除 manual_stop）、`/stop`（`STOP REPLICA`，设置 manual_stop 不自动恢复）、`/skip_error`（GTID 模式注入空事务跳过失败 GTID，非 GTID 用 `SQL_SLAVE_SKIP_COUNTER`，无 SQL 错误/仅 IO 错误时明确拒绝）、`/ignore_same_error`（按归一化错误签名自动跳过相同错误，每扫描周期最多 1 次，连续 20 次未恢复暂停并告警；内存规则，重启清除）、`/clear_ignore`、`/fetch_primary`（只读获取主库 binlog 名称与位点）。
+- 同步源设置：`binlog_source_user/password/log_file/log_pos`（`PROXY_BINLOG_*` / INI，host/port 用主库设置），`POST|PUT /api/binlog/config` 校验 user/文件名字符 `[A-Za-z0-9._-]`/位点 ≥4；密码留空沿用已存密码，`GET /api/config` 仅显示掩码；从库执行 `STOP REPLICA` + `CHANGE REPLICATION SOURCE TO ... SOURCE_AUTO_POSITION=0, GET_SOURCE_PUBLIC_KEY=1`（1064 回退 `CHANGE MASTER TO`）+ 保存 `proxy.ini` + `START REPLICA`；Wodenbase `WB_LOG_BIN=ON` 报告 `gtid_mode=ON`，从库 `gtid_mode=OFF` 时返回明确修复指引并拒绝应用。复制账号需 `REPLICATION SLAVE`（主库），从库控制账号需复制控制/`SET GTID_NEXT` 权限。
+- 持久化同步日志：`<data_dir>/binlog-logs.sqlite3`（WAL/异步批量/重启保留）记录每次扫描、告警/恢复、连接失败、复制异常、控制/配置/自动跳过动作（不记录密码）；`GET /api/binlog/logs` 支持 `range/level/kind/thread/errno/q/page/page_size` 最新优先分页查询并可 `GET /api/binlog/logs/export.csv` 导出；控制台「Binlog 同步」页提供筛选、分页、详情 JSON 抽屉/复制与 CSV 导出，告警横幅可点击跳转失败日志。保留策略仅裁剪 30 天前/超过 20 万条的 info 级 monitor 扫描行，失败与控制证据不裁剪。
 
 ```ini
 [proxy]
@@ -210,7 +214,7 @@ MySQL 代理：127.0.0.1:3307
 - UPDATE 写结果比对按两侧 OK 包 `Rows matched/Changed` 判断幂等性：主库匹配到行且变更、从库匹配同一批行但 `Changed:0`（或反向）时记为 `tolerated`（「行数差异」），不锁库；从库 `Rows matched: 0` 或缺少信息仍按不一致锁库。错误信息保留两侧 `Rows matched/Changed` 以便排查。
 - 竞速读（`read_mode=race`）仍先返回先成功的一侧给客户端，但 SQL 记录会挂起等待主库、从库两条分支都结束再写入，保证 `mysql_ms` 与 `replica_ms` 都是各自真实耗时（两个分支先后完成都会补齐）；从库模式回退主库时保留 `replica_ms`，主库读出错时也记录真实 `mysql_ms`。0.2.45 起事务内竞速读同样适用（从库分支使用当前镜像事务连接）。
 - SQL 记录新增 `read_mode` 字段（命令开始时的配置读策略 `primary`/`replica`/`race`，旧记录为空），详情/API/CSV/导出展示，用于排查一条读为什么由主库返回；0.2.45 起事务内与 `autocommit=0` 的读也按 `read_mode` 路由（`race` 记录带 `主库先返回`/`从库返回`，`replica` 记录 `served_by=replica`、`mysql_ms=0`），不再固定走主库。
-- 控制台提供「概览」「代理控制」「数据列表」「数据分析」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`。
+- 控制台提供「概览」「代理控制」「数据列表」「数据分析」「数据比对」「Binlog 同步」「用户管理」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`、`/api/binlog/*`；`binlog_test` 模式下概览/侧边栏显示 binlog 告警指示，独立「Binlog 同步」页集中提供状态卡片、启停/跳过/忽略控制、同步源配置与同步日志筛选导出。
 - 0.2.45 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
 - 数据比对页支持按表卡片勾选、单表/全表/自定义表比对与同步、逐表内联进度、持久化状态（刷新/重启不丢）、内联查看差异行数与 SQL 预览、导出单表/全表/自定义表同步 SQL；代理关闭时主库写入会按表标记为不一致并可点详情核对；概览页卡片可点击跳转到对应模块。
 - 0.2.45 起「比对/同步进度与详情」作为独立卡片显示在表列表上方（不再 sticky 悬浮遮挡表卡片）；视图（VIEW）完全跳过比对/同步/导出/重建，不执行任何 SQL，不读取或同步视图数据，状态显示为「视图跳过」。

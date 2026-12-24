@@ -16,6 +16,7 @@
 #include <string>
 
 #include "auth.h"
+#include "binlog_sync.h"
 #include "compare.h"
 #include "config.h"
 #include "dashboard.h"
@@ -390,6 +391,18 @@ int main(int argc, char** argv) {
   mdp::ProxyContext ctx(cfg, &logger, &state, &auth, &sql_store, &tx_outbox);
   ctx.set_loop(&loop);
 
+  {
+    std::unique_ptr<mdp::BinlogSync> binlog_sync(new mdp::BinlogSync(cfg));
+    std::string binlog_err;
+    if (!binlog_sync->init(&binlog_err)) {
+      std::fprintf(stderr, "[proxy] binlog log store disabled (%s): %s\n",
+                   (cfg.data_dir + "/binlog-logs.sqlite3").c_str(),
+                   binlog_err.c_str());
+    }
+    ctx.set_binlog_sync(std::move(binlog_sync));
+    ctx.binlog_sync()->start();
+  }
+
   uvcpp::uvcpp_tcp_server server(&loop);
   ctx.set_server(&server);
 
@@ -469,6 +482,7 @@ int main(int argc, char** argv) {
             << std::flush;
 
   loop.run();
+  if (ctx.binlog_sync() != nullptr) ctx.binlog_sync()->stop();
   tx_outbox.close();
   sql_store.close();
   std::cout << "shutting down\n" << std::flush;

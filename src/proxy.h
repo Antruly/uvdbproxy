@@ -32,6 +32,7 @@ namespace mdp {
 
 class ClientSession;
 class WorkItem;
+class BinlogSync;
 struct FailureCapture;
 struct MirrorJob;
 
@@ -95,6 +96,10 @@ class ProxyContext {
   AuthStore* auth() const { return auth_; }
   SqlStore* sql_store() const { return sql_store_; }
   TxOutbox* tx_outbox() const { return tx_outbox_; }
+  BinlogSync* binlog_sync() const { return binlog_sync_.get(); }
+  void set_binlog_sync(std::unique_ptr<BinlogSync> sync) {
+    binlog_sync_ = std::move(sync);
+  }
   uvcpp::uvcpp_loop* loop() const { return loop_; }
   uvcpp::uvcpp_tcp_server* server() const { return server_; }
   uint64_t next_connection_id() { return ++next_conn_id_; }
@@ -162,6 +167,7 @@ class ProxyContext {
   AuthStore* auth_;
   SqlStore* sql_store_;
   TxOutbox* tx_outbox_;
+  std::unique_ptr<BinlogSync> binlog_sync_;
   uvcpp::uvcpp_loop* loop_ = nullptr;
   uvcpp::uvcpp_tcp_server* server_ = nullptr;
   uint64_t next_conn_id_ = 0;
