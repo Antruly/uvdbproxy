@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.2.45 — 2026-12-24
+
+- 新增运行模式 `mode=binlog_test`（binlog 计时模式），用于 Wodenbase 主库 + MySQL 8 binlog 从库拓扑：
+  - 配置校验要求 `primary_engine=wodenbase`、`replica_engine=mysql`，其他组合在启动与控制台保存时明确拒绝；`mirror_test` 保持原规则；`read_write_split`/`failover` 仍返回未实现；`/api/status` 报 `mode`/`primary_engine`/`replica_engine`，`effective_read_mode` 固定为 `primary`。
+  - 客户端所有写语句（DML/DDL/SET/USE/事务控制/存储过程与管理语句）只发送主库，绝不写从库、不建立镜像从库事务、不写 outbox/backlog、不锁定；记录 `status=success/error`、`mysql_ms`=主库真实耗时、`replica_ms=0`、`served_by=primary`、`read_mode=primary`，`error` 说明 `binlog_test 模式不写从库（仅主库执行）`（代理关闭时为仅主库直连说明）。
+  - 目标库读在主库与从库专用读连接并发执行，只记录双端真实耗时（`mysql_ms`/`replica_ms`），不比较结果、不写 `read_diff`、不产生 `inconsistent`/`row_order`/`tolerated`、即使 `stop_on_read_mismatch=1` 也不锁定；客户端始终返回主库结果/错误，`served_by=primary`、`read_mode=primary`；`read_mode` 配置保留但被忽略。
+  - 从库计时失败/超时/连接失败时仍返回主库结果并记录 `status=success`、`error=从库计时失败：<原因>` 与已观测 `replica_ms`，不进入 skipped/积压、不锁定，后续读继续尝试计时；事务内/`autocommit=0` 读仍走主库事务并在从库专用连接只读计时。
+  - 忽略其他模式遗留的 persisted `FailureState` 锁，`/api/status` 报 `failed=false`；代理关闭（`proxy_enabled=0`）时仅主库直连；控制台新增 `binlog_test` 模式选项与 `wodenbase` 主库引擎选项，并更新状态/控制/设置/表格文案避免在 binlog 模式误导为 MySQL 主库或写双写。
+- 补充单元测试（模式解析/引擎组合校验）与真实 Wodenbase 1.1.4 主库 + MySQL 8 从库探针测试（写入不触达从库、主从数据分叉仍返回主库且不锁、事务路径、从库失败降级、慢从库延迟记录）。
+- 版本号升级至 0.2.45。
+
 ## 0.2.44 — 2026-12-23
 
 - 修复 UPDATE 行数比对误锁从库：当主库 `affected_rows>0`（OK 包 `Rows matched: N  Changed: M`，M>0）而从库 Wodenbase 返回 `affected_rows=0`、但状态包信息为 `Rows matched: N  Changed: 0`（同一批行已存在且已是目标值）时，视为对称幂等 UPDATE，记为 `tolerated`（「行数差异（未锁库）」），不锁定从库、不进入待执行队列，后续 SQL 正常执行；原有 `mysql=0/wodenbase>0` 幂等方向保持。若从库 `Rows matched: 0`（缺行）或缺少 `Rows matched` 信息，仍按 `affected_rows` 不一致锁库，避免掩盖数据漂移。

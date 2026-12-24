@@ -706,6 +706,18 @@ bool ProxyContext::wodenbase_failed() const {
   return !mirror_enabled_.load() || replica_locked();
 }
 
+bool ProxyContext::binlog_mode() const {
+  return cfg().mode == "binlog_test";
+}
+
+bool ProxyContext::replica_read_allowed() const {
+  if (!mirror_enabled_.load()) return false;
+  // binlog_test never latches: a persisted FailureState from mirror_test must
+  // not block read timing after switching modes.
+  if (binlog_mode()) return true;
+  return !replica_locked();
+}
+
 void ProxyContext::set_mirror_enabled(bool enabled) {
   mirror_enabled_.store(enabled);
 }
@@ -965,7 +977,13 @@ void ClientSession::abort_mirror() {
   mirror_queue_.clear();
   for (auto& job : pending_reads_) {
     job->aborted = true;
-    emit_job_record(job, "error", job->elapsed_ms, "cancelled");
+    if (job->route == MirrorJob::Route::kTimingOnly) {
+      emit_job_record(job, "success",
+                      job->have_result ? job->elapsed_ms : 0,
+                      "从库计时失败：cancelled", "primary");
+    } else {
+      emit_job_record(job, "error", job->elapsed_ms, "cancelled");
+    }
   }
   pending_reads_.clear();
   if (active_job_) {
@@ -976,6 +994,10 @@ void ClientSession::abort_mirror() {
                           ? now_ms() - active_job_->started_ms
                           : 0,
                       "cancelled");
+    } else if (active_job_->route == MirrorJob::Route::kTimingOnly) {
+      emit_job_record(active_job_, "success",
+                      active_job_->have_result ? active_job_->elapsed_ms : 0,
+                      "从库计时失败：cancelled", "primary");
     }
     if (active_job_->cancel) active_job_->cancel->request();
   }
@@ -988,11 +1010,17 @@ void ClientSession::abort_mirror() {
   // result itself; mark the job answered so it cannot send a second response.
   if (in_command_ && read_job_ && read_job_->answer_pending) {
     arm_timer(0, 0);
-    emit_job_record(read_job_, "error",
-                    now_ms() > read_job_->started_ms
-                        ? now_ms() - read_job_->started_ms
-                        : 0,
-                    "cancelled");
+    if (read_job_->route == MirrorJob::Route::kTimingOnly) {
+      emit_job_record(read_job_, "success",
+                      read_job_->have_result ? read_job_->elapsed_ms : 0,
+                      "从库计时失败：cancelled", "primary");
+    } else {
+      emit_job_record(read_job_, "error",
+                      now_ms() > read_job_->started_ms
+                          ? now_ms() - read_job_->started_ms
+                          : 0,
+                      "cancelled");
+    }
     read_job_->answer_pending = false;
     read_job_->abandoned = true;
     if (!read_job_->answered) {
@@ -1209,7 +1237,7 @@ void ClientSession::handle_handshake_response(const std::string& payload,
 
   capabilities_ = hs.capabilities & kServerCapabilities;
 
-  // 0.2.44 only speaks mysql_native_password. A client that asks for another
+  // 0.2.45 only speaks mysql_native_password. A client that asks for another
   // plugin (caching_sha2_password from a MySQL 8 CLI is the common case) is
   // told to switch. The client then answers with a bare auth response under
   // mysql_native_password, handled by the branch above.
@@ -1318,7 +1346,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComFieldList:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.44; use "
+                "COM_FIELD_LIST is not supported by uvdbproxy 0.2.45; use "
                 "SHOW COLUMNS FROM ...");
       return;
     case kComStmtPrepare: {
@@ -1430,7 +1458,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComStmtFetch:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.44");
+                "COM_STMT_FETCH (server cursors) is not supported by uvdbproxy 0.2.45");
       return;
     case kComSetOption:
       // Used for multi-statement toggles. Answer OK without enabling anything:
@@ -1443,7 +1471,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComChangeUser:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.44");
+                "COM_CHANGE_USER is not supported by uvdbproxy 0.2.45");
       return;
     case kComStatistics:
     case kComProcessInfo:
@@ -1454,7 +1482,7 @@ void ClientSession::handle_command(uint8_t cmd, const std::string& payload,
     case kComConnect:
       ctx_->stats().unsupported++;
       write_err(answer_seq, 1235, "42000",
-                "this command is not supported by uvdbproxy 0.2.44 "
+                "this command is not supported by uvdbproxy 0.2.45 "
                 "(supported: COM_QUERY, COM_INIT_DB, COM_PING, COM_QUIT)");
       return;
     default: {
@@ -1519,8 +1547,12 @@ void ClientSession::start_command() {
     return allow;
   };
   cmd_start_ms_ = now_ms();
-  cmd_read_mode_ = ctx_->cfg().read_mode;
+  const bool binlog_test = ctx_->binlog_mode();
+  // binlog_test always returns primary results and records read_mode=primary;
+  // configured replica/race is accepted but ignored for routing.
+  cmd_read_mode_ = binlog_test ? "primary" : ctx_->cfg().read_mode;
   cmd_backlog_track_ =
+      !binlog_test &&
       (cmd_.kind == QueuedCommand::Kind::kQuery ||
        cmd_.kind == QueuedCommand::Kind::kInitDb) &&
       ctx_->replica_locked();
@@ -1619,6 +1651,14 @@ void ClientSession::start_command() {
     cmd_route_.dual = true;
     cmd_route_.reason = "SET sql_mode mirrored to replica";
   }
+  if (binlog_test && !cmd_is_read_) {
+    // binlog_test never writes the replica: every non-read statement (DML,
+    // DDL, transaction control, SET, USE, stored proc/admin) runs only on the
+    // Wodenbase primary. The session still tracks transaction state so later
+    // reads know they are inside a transaction.
+    cmd_route_.dual = false;
+    cmd_route_.reason = "binlog_test 模式不写从库（仅主库执行）";
+  }
 
   // MySQL clients commonly send SET NAMES utf8mb4 as the very first command.
   // Every upstream connection is already opened with utf8mb4, so acknowledge
@@ -1675,7 +1715,7 @@ void ClientSession::start_command() {
     cmd_route_.dual = false;
     cmd_route_.reason = "transaction control buffered";
   }
-  if (cmd_is_read_ && cmd_route_.dual &&
+  if (!binlog_test && cmd_is_read_ && cmd_route_.dual &&
       (in_transaction_ || tx_buffer_mode_ || autocommit_off_)) {
     // Reads inside a transaction are mirrored live on the replica write
     // connection (same transaction snapshot). In read_mode=race the two
@@ -1684,7 +1724,8 @@ void ClientSession::start_command() {
     cmd_is_tx_read_ = true;
   }
 
-  if (tx_buffer_mode_ && !cmd_is_read_ && is_dml_keyword(first_kw) &&
+  if (!binlog_test && tx_buffer_mode_ && !cmd_is_read_ &&
+      is_dml_keyword(first_kw) &&
       (tx_buffer_.size() >= kTxBufferMaxStatements ||
        tx_buffer_bytes_ + cmd_.sql.size() > kTxBufferMaxBytes)) {
     const std::string msg =
@@ -1707,16 +1748,33 @@ void ClientSession::start_command() {
           return;
         }
       }
-    } else if (!ctx_->wodenbase_failed() && cmd_route_.dual) {
+    } else if (ctx_->replica_read_allowed() && cmd_route_.dual) {
       // Only target-database reads are mirrored. SHOW DATABASES, SHOW
       // VARIABLES, SELECT 1 and other global statements are answered by MySQL.
       const std::string read_mode = ctx_->cfg().read_mode;
-      if (read_mode == "replica") {
+      if (binlog_test) {
+        // binlog_test: run the read on Wodenbase and concurrently on the
+        // dedicated MySQL read connection for timing only. The replica result
+        // is never compared, logged as a diff, or returned to the client.
+        read_job_ = std::make_shared<MirrorJob>();
+        read_job_->kind = MirrorJob::Kind::kRead;
+        read_job_->route = MirrorJob::Route::kTimingOnly;
+        read_job_->token = ++token_seq_;
+        read_job_->sql = cmd_.sql;
+        read_job_->has_order_by = sql_has_order_by(cmd_.sql);
+        read_job_->answer_seq = cmd_.seq;
+        read_job_->cancel = std::make_shared<CancelToken>();
+        read_job_->started_ms = now_ms();
+        read_job_->sql_kind = SqlStore::classify_kind(cmd_.sql);
+        read_job_->table_count = SqlStore::count_tables(cmd_.sql);
+        read_job_->replica_engine = ctx_->cfg().mirror.engine;
+        read_job_->read_mode = "primary";
+        start_mirror(read_job_);
+      } else if (read_mode == "replica") {
         read_route_ = ReadRoute::kReplica;
         start_replica_read();
         return;
-      }
-      if (read_mode == "race") {
+      } else if (read_mode == "race") {
         read_route_ = ReadRoute::kRace;
         start_race_replica_read();
       } else {
@@ -1736,8 +1794,8 @@ void ClientSession::start_command() {
       }
     }
   }
-  if (ctx_->tx_outbox() != nullptr && !ctx_->wodenbase_failed() &&
-      tx_buffer_mode_ && !tx_buffer_.empty()) {
+  if (!binlog_test && ctx_->tx_outbox() != nullptr &&
+      !ctx_->wodenbase_failed() && tx_buffer_mode_ && !tx_buffer_.empty()) {
     const int ac_for_outbox = parse_autocommit_setting(lower_sql);
     const bool outbox_commit = first_kw == "COMMIT" && !rollback_to;
     const bool outbox_ac1 = ac_for_outbox == 1 && autocommit_off_;
@@ -1773,7 +1831,7 @@ void ClientSession::start_mysql(const std::string& sql) {
   item->sql = sql;
   item->db = current_db_;
   if (has_session_sql_mode_) item->session_sql_mode_sql = session_sql_mode_sql_;
-  item->outbox = ctx_->tx_outbox();
+  item->outbox = ctx_->binlog_mode() ? nullptr : ctx_->tx_outbox();
   item->outbox_tx_id = pending_outbox_tx_id_;
   item->outbox_db = pending_outbox_db_;
   item->outbox_sqls = pending_outbox_sqls_;
@@ -2184,6 +2242,11 @@ void ClientSession::on_mysql_done(WorkItem* item) {
       write_err(cmd_.seq, static_cast<uint16_t>(result.error_code),
                 result.sqlstate, result.error_message);
     } else {
+      if (ctx_->binlog_mode()) {
+        emit_sql_record(cmd_.sql, "success", elapsed, 0, 0,
+                        "binlog_test 模式不写从库（仅主库执行）", std::string(),
+                        false, "primary", 0, 0, std::string(), "primary");
+      }
       send_prepare_ok(cmd_.seq, cmd_.stmt_id, cmd_.num_params, result.columns);
     }
     finish_command();
@@ -2192,6 +2255,9 @@ void ClientSession::on_mysql_done(WorkItem* item) {
 
   if (was_init_db) {
     const std::string use_sql = "USE `" + cmd_.sql + "`";
+    const bool binlog_test = ctx_->binlog_mode();
+    const std::string write_note =
+        binlog_test ? "binlog_test 模式不写从库（仅主库执行）" : std::string();
     if (!result.ok) {
       emit_sql_record(use_sql, "error", elapsed, 0, result.affected_rows,
                       query_error_text(result, "error"));
@@ -2201,7 +2267,8 @@ void ClientSession::on_mysql_done(WorkItem* item) {
       return;
     }
     emit_sql_record(use_sql, "success", elapsed, 0, result.affected_rows,
-                    std::string());
+                    write_note, std::string(), false, "primary", 0, 0,
+                    std::string(), binlog_test ? "primary" : cmd_read_mode_);
     current_db_ = cmd_.sql;
     write_ok(cmd_.seq, result);
     finish_command();
@@ -2294,11 +2361,29 @@ void ClientSession::on_read_mysql_done() {
     finish_command();
     return;
   }
-  if (cmd_is_tx_read_ && !ctx_->wodenbase_failed()) {
+  if (cmd_is_tx_read_ && !ctx_->wodenbase_failed() && !ctx_->binlog_mode()) {
     start_tx_read_mirror();
     return;
   }
   if (!read_job_) {
+    if (ctx_->binlog_mode()) {
+      // binlog_test ignores persisted latch state; mirror_enabled=false is an
+      // explicit proxy-off mode and skips replica timing.
+      std::string note;
+      if (!ctx_->mirror_enabled()) {
+        note = "代理已关闭（仅主库直连）";
+      } else if (!cmd_route_.dual) {
+        note = "binlog_test 模式仅主库计时" +
+               (cmd_route_.reason.empty() ? std::string()
+                                          : "（" + cmd_route_.reason + "）");
+      }
+      emit_sql_record(cmd_.sql, "success", primary_read_ms_, 0,
+                      primary_result_.affected_rows, note, std::string(), false,
+                      "primary", 0, 0, std::string(), "primary");
+      send_result(cmd_.seq, primary_result_);
+      finish_command();
+      return;
+    }
     // Failed mode (or mirror disabled): MySQL is the only backend.
     const bool locked = ctx_->replica_locked();
     const bool skipped = locked && cmd_route_.dual;
@@ -2341,7 +2426,17 @@ void ClientSession::on_read_mysql_done() {
     return;
   }
   if (read_job_->aborted) {
-    emit_job_record(read_job_, "error", 0, "aborted");
+    if (read_job_->route == MirrorJob::Route::kTimingOnly) {
+      emit_job_record(
+          read_job_, "success",
+          read_job_->have_result ? read_job_->elapsed_ms : 0,
+          "从库计时失败：" +
+              (read_job_->note.empty() ? std::string("cancelled")
+                                       : read_job_->note),
+          "primary");
+    } else {
+      emit_job_record(read_job_, "error", 0, "aborted");
+    }
     send_result(cmd_.seq, primary_result_);
     read_job_.reset();
     finish_command();
@@ -2354,6 +2449,106 @@ void ClientSession::on_read_mysql_done() {
 }
 
 void ClientSession::on_write_mysql_done() {
+  if (ctx_->binlog_mode()) {
+    // binlog_test: every non-read statement was sent to primary only. The
+    // MySQL replica is synchronized externally by binlog; the proxy must never
+    // write to it, never mirror transactions, never use the outbox/backlog and
+    // never latch. Keep lightweight session transaction state for read routing.
+    const std::string& kw = cmd_class_.first_keyword;
+    std::string lower = lower_sql_copy(cmd_.sql);
+    const bool rollback_to = lower.find("rollback to") != std::string::npos;
+    const bool tx_start = kw == "BEGIN" ||
+                          (kw == "START" &&
+                           lower.find("transaction") != std::string::npos);
+    const bool tx_end = (kw == "COMMIT" && !rollback_to) ||
+                        (kw == "ROLLBACK" && !rollback_to);
+    const bool chain_tx =
+        tx_end && lower.find("and chain") != std::string::npos &&
+        lower.find("and no chain") == std::string::npos;
+    mirror_tx_open_ = false;
+    tx_buffer_.clear();
+    tx_buffer_bytes_ = 0;
+    tx_savepoints_.clear();
+    if (!write_primary_.ok) {
+      const uint16_t ec = write_primary_.error_code;
+      const bool fatal_conn =
+          ec == 2003 || ec == 2006 || ec == 2013 || ec == 2055;
+      const bool deadlock = ec == 1213;
+      const bool failed_implicit_commit =
+          ec != 1064 &&
+          is_primary_only_implicit_commit(kw, lower) &&
+          (in_transaction_ || tx_buffer_mode_ || autocommit_off_);
+      if (failed_implicit_commit) {
+        in_transaction_ = false;
+        if (!autocommit_off_) tx_buffer_mode_ = false;
+      } else if (deadlock || fatal_conn || tx_end) {
+        in_transaction_ = false;
+        if (fatal_conn) {
+          autocommit_off_ = false;
+          tx_buffer_mode_ = false;
+        } else if (!autocommit_off_) {
+          tx_buffer_mode_ = false;
+        }
+      }
+    } else {
+      if (cmd_sets_session_sql_mode_) {
+        has_session_sql_mode_ = true;
+        session_sql_mode_sql_ = cmd_.sql;
+        if (read_link_busy_) {
+          mirror_read_reset_pending_ = true;
+        } else {
+          mirror_read_.conn.reset();
+        }
+      }
+      const int ac = parse_autocommit_setting(lower);
+      if (tx_start) {
+        in_transaction_ = true;
+        tx_buffer_mode_ = true;
+      } else if (tx_end) {
+        if (chain_tx) {
+          in_transaction_ = true;
+          tx_buffer_mode_ = true;
+        } else {
+          in_transaction_ = false;
+          if (!autocommit_off_) tx_buffer_mode_ = false;
+        }
+      } else if (ac == 0) {
+        autocommit_off_ = true;
+        tx_buffer_mode_ = true;
+      } else if (ac == 1) {
+        if (autocommit_off_) {
+          autocommit_off_ = false;
+          tx_buffer_mode_ = false;
+          in_transaction_ = false;
+        }
+      } else if (is_primary_only_implicit_commit(kw, lower)) {
+        in_transaction_ = false;
+        if (!autocommit_off_) tx_buffer_mode_ = false;
+      }
+    }
+    const std::string note =
+        ctx_->mirror_enabled()
+            ? std::string("binlog_test 模式不写从库（仅主库执行）")
+            : std::string("代理已关闭（仅主库直连），未同步从库");
+    if (!write_primary_.ok) {
+      emit_sql_record(cmd_.sql, "error", write_primary_ms_, 0,
+                      write_primary_.affected_rows,
+                      query_error_text(write_primary_, "mysql error") + "；" +
+                          note,
+                      std::string(), true, "primary", 0, 0, std::string(),
+                      "primary");
+      write_err(cmd_.seq, static_cast<uint16_t>(write_primary_.error_code),
+                write_primary_.sqlstate, write_primary_.error_message);
+    } else {
+      ctx_->stats().primary_only++;
+      emit_sql_record(cmd_.sql, "success", write_primary_ms_, 0,
+                      write_primary_.affected_rows, note, std::string(), true,
+                      "primary", 0, 0, std::string(), "primary");
+      send_result(cmd_.seq, write_primary_);
+    }
+    finish_command();
+    return;
+  }
   if (!write_primary_.ok) {
     // MySQL failed: 从库 must not see the statement. If the error itself ended
     // the primary transaction (deadlock 1213 / lost connection) or this was a
@@ -2966,7 +3161,10 @@ void ClientSession::start_tx_buffer_replay(const std::string& label) {
 
 void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
   if (job && job->read_mode.empty()) job->read_mode = cmd_read_mode_;
-  if (ctx_->wodenbase_failed() || job->aborted) {
+  const bool replica_blocked = ctx_->binlog_mode()
+                                   ? !ctx_->mirror_enabled()
+                                   : ctx_->wodenbase_failed();
+  if (replica_blocked || job->aborted) {
     job->aborted = true;
     emit_job_record(job, "error", 0, "aborted");
     if (job->kind == MirrorJob::Kind::kRead && job->answer_pending) {
@@ -3016,8 +3214,11 @@ void ClientSession::start_mirror(const std::shared_ptr<MirrorJob>& job) {
 }
 
 void ClientSession::pump_mirror() {
-  if (ctx_->wodenbase_failed()) {
-    maybe_abandon_direct_on_lock();
+  const bool replica_blocked = ctx_->binlog_mode()
+                                   ? !ctx_->mirror_enabled()
+                                   : ctx_->wodenbase_failed();
+  if (replica_blocked) {
+    if (!ctx_->binlog_mode()) maybe_abandon_direct_on_lock();
     return;
   }
   if (read_link_busy_ || mirror_queue_.empty()) return;
@@ -3613,6 +3814,33 @@ void ClientSession::after_write_mirror_result(const QueryResult& result,
 // --- evaluation and reports ----------------------------------------------
 
 void ClientSession::evaluate_read(const std::shared_ptr<MirrorJob>& job) {
+  if (job->route == MirrorJob::Route::kTimingOnly) {
+    // binlog_test timing only: no comparison, no diff log, no latch. The
+    // primary result was already (or is about to be) returned to the client;
+    // record the real primary and replica durations in one success row.
+    const bool have = job->have_result;
+    const uint64_t replica_ms = have ? job->elapsed_ms : 0;
+    const bool replica_failed =
+        !have || !job->result.ok || job->note == "connect_failed" ||
+        job->note == "cancelled";
+    std::string note;
+    if (replica_failed) {
+      std::string detail;
+      if (!have) {
+        detail = job->note.empty() ? std::string("no replica result")
+                                   : job->note;
+      } else if (job->note == "cancelled") {
+        detail = "cancelled";
+      } else {
+        detail = query_error_text(
+            job->result,
+            job->note.empty() ? std::string("replica error") : job->note);
+      }
+      note = "从库计时失败：" + detail;
+    }
+    emit_job_record(job, "success", replica_ms, note, "primary");
+    return;
+  }
   if (job->aborted) {
     emit_job_record(job, "error", job->elapsed_ms, "cancelled");
     return;
@@ -3808,6 +4036,18 @@ void ClientSession::report_background_timeout(
     const std::shared_ptr<MirrorJob>& job) {
   if (job->abandoned) return;
   job->abandoned = true;
+  if (job->route == MirrorJob::Route::kTimingOnly) {
+    // Replica timing timed out: primary already answered the client and stays
+    // authoritative. Record observed elapsed with a failure note, never latch.
+    const uint64_t elapsed =
+        now_ms() > job->started_ms ? now_ms() - job->started_ms : 0;
+    emit_job_record(
+        job, "success", elapsed,
+        "从库计时失败：no replica result within PROXY_READ_BACKGROUND_MS",
+        "primary");
+    if (job->cancel) job->cancel->request();
+    return;
+  }
   emit_job_record(job, "error", now_ms() - job->started_ms,
                   "no replica result within PROXY_READ_BACKGROUND_MS");
   if (job->cancel) job->cancel->request();

@@ -11,14 +11,14 @@
 客户端来自 libuvcpp，uvdbproxy 负责路由、鉴权、主从同步支路、对比和运维控制台。
 
 - 许可证：**MIT**
-- 状态：**0.2.44 正式发布**，仅实现主从测试模式
-- 首个开发版本：**0.1.0**；当前正式版本：**0.2.44**
-- 当前数据库：**MySQL 8.0 / 8.4**（不做 5.7 兼容与测试）；从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase` 等 MySQL 协议兼容库（0.2.44 只验收 `mysql`）
+- 状态：**0.2.45 正式发布**，支持主从测试模式与 binlog 计时模式
+- 首个开发版本：**0.1.0**；当前正式版本：**0.2.45**
+- 当前数据库：**MySQL 8.0 / 8.4**（不做 5.7 兼容与测试）；`mirror_test` 主库为 MySQL 8、从库引擎可显式选择 `mysql` / `mariadb` / `wodenbase`；`binlog_test` 主库为 `wodenbase`、从库为 `mysql`
 - 仓库：<https://github.com/Antruly/uvdbproxy>
 - 设计 issue：<https://github.com/Antruly/uvdbproxy/issues/1>
 
-> 从库在 0.2.44 中只用于**测试和一致性验证**，不作为生产读库，也不承诺故障接管。
-> 从库异常不会影响主库业务；从库与主库不一致时，只停止从库支路。
+> 从库只用于**测试、一致性验证（mirror_test）或只读计时（binlog_test）**，不作为生产读库，也不承诺故障接管。
+> 从库异常不会影响主库业务；`mirror_test` 下从库与主库不一致时可停止从库支路，`binlog_test` 下不比较结果、不锁定。
 
 ---
 
@@ -30,17 +30,18 @@
 | 主库写入到从库/测试库的同步验证工具 | 不是 MySQL 原生复制的替代品 |
 | 默认只监听 `127.0.0.1` 的本地服务 | 不是默认对公网开放的服务 |
 | 带管理员初始化、登录和配置控制台 | 不是无认证的裸转发器 |
-| 主库权威，从库支路可随时降级 | 0.2.44 不做自动故障切换 |
+| 主库权威，从库支路可随时降级 | 0.2.45 不做自动故障切换 |
 
 ## 数据库引擎
 
-0.2.44 的主库固定为 MySQL 8。从库通过 `engine` 字段显式选择，不做协议嗅探：
+引擎通过 `engine` 字段显式选择，不做协议嗅探。`mirror_test` 的主库固定为 MySQL 8；
+`binlog_test` 要求主库为 Wodenbase、从库为 MySQL 8：
 
-| engine | 0.2.44 状态 | 说明 |
+| engine | 状态 | 说明 |
 |---|---|---|
-| `mysql` | 支持 | MySQL 8，完整验收 |
-| `mariadb` | 实验性 | 走 MySQL 协议；需按 MariaDB 版本单独验证 |
-| `wodenbase` | 实验性 | MySQL 协议兼容库；用于从库一致性测试 |
+| `mysql` | 支持 | MySQL 8；`mirror_test` 主库/从库、`binlog_test` 从库 |
+| `mariadb` | 实验性 | `mirror_test` 从库可选；走 MySQL 协议，需按 MariaDB 版本单独验证 |
+| `wodenbase` | 实验性 | MySQL 协议兼容库；`mirror_test` 从库可选，`binlog_test` 主库必选 |
 | 其他 | 保留 | 必须提供协议/兼容性声明，不能静默按 `mysql` 处理 |
 
 选择非 `mysql` 引擎时，控制台必须显示「实验性/未验证」，并记录到 SQL 日志的
@@ -48,7 +49,7 @@
 
 ## 模式
 
-### 模式 A：主从测试模式（0.2.44）
+### 模式 A：主从测试模式（0.2.45）
 
 ```text
 应用 -> uvdbproxy -> MySQL 主库（读 + 写，权威）
@@ -57,11 +58,52 @@
 
 - 写始终双写：主库写成功后，从库支路按顺序执行同一份写 SQL。
 - 读策略 `read_mode` 默认 `primary`：主库返回，从库并行比对，从库结果不返回给应用；从库失败、超时、数据不一致时按原逻辑停止从库支路，主库继续。
-- `read_mode=replica`：目标库读语句走从库并直接返回；从库连接不可用/连接丢失（重试一次后）自动回退主库，不锁从库；从库 SQL 级错误按从库错误返回；从库锁定或代理关闭时所有读无条件走主库。事务内（含 `SET autocommit=0`）的 SELECT 自 0.2.44 起直接在从库当前镜像事务连接执行并返回，不再先执行主库。
-- `read_mode=race`：主从同时读取，先得到成功结果的一侧返回并记录来源；失败一侧不能抢答，两侧都失败返回主库错误；从库锁定或代理关闭时不发起从库读。事务内 SELECT 自 0.2.44 起同样并发竞速：主库连接与从库当前镜像事务连接同时执行，先成功侧立即返回，另一侧完成后异步补记双端耗时；下一条命令等待两条分支都完成并归还连接后再执行。
+- `read_mode=replica`：目标库读语句走从库并直接返回；从库连接不可用/连接丢失（重试一次后）自动回退主库，不锁从库；从库 SQL 级错误按从库错误返回；从库锁定或代理关闭时所有读无条件走主库。事务内（含 `SET autocommit=0`）的 SELECT 自 0.2.45 起直接在从库当前镜像事务连接执行并返回，不再先执行主库。
+- `read_mode=race`：主从同时读取，先得到成功结果的一侧返回并记录来源；失败一侧不能抢答，两侧都失败返回主库错误；从库锁定或代理关闭时不发起从库读。事务内 SELECT 自 0.2.45 起同样并发竞速：主库连接与从库当前镜像事务连接同时执行，先成功侧立即返回，另一侧完成后异步补记双端耗时；下一条命令等待两条分支都完成并归还连接后再执行。
 - 读策略可随时切换：`PROXY_READ_MODE=primary|replica|race` / INI `read_mode=`，控制台设置页或 `/api/config` PUT 修改后立即生效，无需重启，且只改 `read_mode` 不会重置现有上游连接、当前库或事务。`primary` 模式下事务内读保持主库执行 + 从库事务连接串行比对；全局 `SHOW`/无表 `SELECT 1`、`SET`/DDL/写语句保持原路径。
 - SQL 记录中的 `served_by` 标记客户端结果实际来源（`primary`/`replica`）；数据列表可按来源筛选，详情与 CSV 导出包含该字段。
-- `GET /api/status` 返回 `read_mode` 与 `effective_read_mode`；从库锁定或代理关闭时 `effective_read_mode` 为 `primary`。
+- `GET /api/status` 返回 `read_mode` 与 `effective_read_mode`；从库锁定、代理关闭或 `binlog_test` 时 `effective_read_mode` 为 `primary`。
+
+### 模式 D：binlog 计时模式（`mode=binlog_test`）
+
+```text
+应用 -> uvdbproxy -> Wodenbase 主库（读 + 写，唯一权威）
+                       └── 只读 SELECT（专用读连接，仅计时）-> MySQL 8 从库
+外部：Wodenbase ---- binlog 复制 ---> MySQL 8（不经过代理写入）
+```
+
+- 拓扑要求：`primary_engine=wodenbase`、`replica_engine=mysql`；其他组合在启动与控制台保存时拒绝。
+- 代理绝不向从库发送写、DDL、事务控制、`SET`、backlog 或 outbox；从库只接收只读 SELECT 计时查询（及专用读连接自身的连接/session 设置）。
+- 目标库读语句在主库与从库专用读连接并发执行，不比较结果、不产生 `inconsistent`/`row_order`/`tolerated`、不写 `read_diff`、不因差异锁定；即使 `stop_on_read_mismatch=1` 也不锁定。
+- 客户端始终收到主库结果/主库错误；SQL 记录 `served_by=primary`、`read_mode=primary`、`replica_engine=mysql`，`mysql_ms` 为主库（Wodenbase）真实耗时，`replica_ms` 为从库（MySQL）真实耗时。
+- `read_mode` 配置仍可保存但在此模式下被忽略，`/api/status` 的 `effective_read_mode=primary`；已有的 `read_mode=replica/race` 不会阻止切换到 `binlog_test`。
+- 从库计时失败/超时/连接失败时仍返回主库结果，记录为 `success` 且 `error` 为 `从库计时失败：<原因>`（保留已观测 `replica_ms`），后续读继续尝试从库计时，不进入 skipped/积压，不锁定。
+- 不读取/不在意的历史 `FailureState` 锁不会阻塞 `binlog_test` 路由，`/api/status` 报 `failed=false`；不写事务 outbox、不建立镜像从库事务。
+- 事务内读（显式事务、`SET autocommit=0`）仍只在主库执行事务写入，读语句仍会在从库专用读连接上做只读计时（独立快照、不比对）。
+- 代理关闭（`proxy_enabled=0`）时仅主库直连，不做从库计时。
+
+```ini
+[proxy]
+mode = binlog_test
+proxy_enabled = 1
+target_db = appdb
+
+[primary]
+engine = wodenbase
+host = 127.0.0.1
+port = 18799
+user = root
+password = change-me
+db = appdb
+
+[replica]
+engine = mysql
+host = 127.0.0.1
+port = 13399
+user = root
+password = change-me
+db = appdb
+```
 
 ### 模式 B：读写分离（计划）
 
@@ -93,7 +135,7 @@ export PROXY_PRIMARY_USER=root PROXY_PRIMARY_PASSWORD=change-me PROXY_PRIMARY_DB
 export PROXY_TARGET_DB=appdb
 export PROXY_MIRROR_HOST=127.0.0.1 PROXY_MIRROR_PORT=3307
 export PROXY_MIRROR_USER=root PROXY_MIRROR_PASSWORD=change-me PROXY_MIRROR_DB=appdb
-export PROXY_REPLICA_ENGINE=mysql   # 0.2.44 仅 mysql 完整验收
+export PROXY_REPLICA_ENGINE=mysql   # 0.2.45 仅 mysql 完整验收
 ```
 
 首次启动会在数据目录创建配置，并要求在浏览器中完成管理员初始化：
@@ -114,9 +156,9 @@ MySQL 代理：127.0.0.1:3307
 
 ## 控制台设置分组与刷新方式
 
-- 「设置」页的配置编辑按 **通用设置 / 主库设置（MySQL 8，权威）/ 从库设置（同步测试与对比）**
+- 「设置」页的配置编辑按 **通用设置 / 主库设置（权威）/ 从库设置（同步/只读计时库）**
   分组显示，字段带来源标签（default / cli / env / file），降低把主从参数写反的概率；
-- 0.2.44 的运行模式下拉只提供 `mirror_test`，读写分离/容灾尚未实现的模式不再在界面中提供；
+- 0.2.45 的运行模式下拉提供 `mirror_test` 与 `binlog_test`，主库引擎提供 `mysql` 与 `wodenbase`；读写分离/容灾尚未实现的模式不在界面中提供；
 - 前端默认使用 5 秒 HTTP 轮询刷新状态与日志；可在「代理控制」页显式打开 **实时推送 (WebSocket)** 开关：
   - 浏览器连接同源 `/api/ws`（需要已登录 Cookie，跨站/未登录连接会被拒绝）；
   - 开启后服务端每秒推送 `{"type":"update","status":..., "logs":...}`，前端停止 5 秒轮询；
@@ -161,27 +203,27 @@ MySQL 代理：127.0.0.1:3307
 ## 数据与日志
 
 - 配置、管理员哈希、代理用户和差异日志默认放在 `--data-dir`。
-- 0.2.44 把 SQL 差异/失败写入 `proxy-diff.jsonl`；所有经过代理的语句（含成功）写入
+- 0.2.45 把 SQL 差异/失败写入 `proxy-diff.jsonl`；所有经过代理的语句（含成功）写入
   `<data_dir>/sql-timing.sqlite3`（有界内存队列 + 后台线程批量事务写入，队列满时丢弃最旧记录并计数）。
 - `proxy-diff.jsonl` 同时为 DML（INSERT/UPDATE/DELETE/REPLACE）记录详细 `write_trace` 行：包含主库结果（受影响行数、错误码/错误信息、耗时）、从库每一次执行尝试（首次失败与重试后的结果、是否新建连接、连接错误、受影响行数、自增值、耗时）、`mirror_retried`、最终 `outcome` 与 `client_reply`（`ok`/`error`）；命令执行或响应写出期间客户端断开时记录 `client_closed`。用于区分“主库失败”“从库 SQL 错误”“从库连接失败后重试”“假失败后客户端重试导致主库 1062”等情况；排查完成后可清理该文件。
 - SQL 记录（数据列表/API/CSV/导出）新增从库尝试信息：`replica_attempts`（`0`=未执行，`1`=首次尝试，`2`=重试一次）、`replica_success_attempt`（第几次尝试成功，`0`=未成功）、`replica_first_error`（首次尝试失败原因）；JSON 另含派生 `replica_retried`。列表对发生重试的记录标注「第2次成功/失败」，详情显示「从库尝试」与「首次从库错误」；主库失败记录尝试次数为 `0`。
 - UPDATE 写结果比对按两侧 OK 包 `Rows matched/Changed` 判断幂等性：主库匹配到行且变更、从库匹配同一批行但 `Changed:0`（或反向）时记为 `tolerated`（「行数差异」），不锁库；从库 `Rows matched: 0` 或缺少信息仍按不一致锁库。错误信息保留两侧 `Rows matched/Changed` 以便排查。
-- 竞速读（`read_mode=race`）仍先返回先成功的一侧给客户端，但 SQL 记录会挂起等待主库、从库两条分支都结束再写入，保证 `mysql_ms` 与 `replica_ms` 都是各自真实耗时（两个分支先后完成都会补齐）；从库模式回退主库时保留 `replica_ms`，主库读出错时也记录真实 `mysql_ms`。0.2.44 起事务内竞速读同样适用（从库分支使用当前镜像事务连接）。
-- SQL 记录新增 `read_mode` 字段（命令开始时的配置读策略 `primary`/`replica`/`race`，旧记录为空），详情/API/CSV/导出展示，用于排查一条读为什么由主库返回；0.2.44 起事务内与 `autocommit=0` 的读也按 `read_mode` 路由（`race` 记录带 `主库先返回`/`从库返回`，`replica` 记录 `served_by=replica`、`mysql_ms=0`），不再固定走主库。
+- 竞速读（`read_mode=race`）仍先返回先成功的一侧给客户端，但 SQL 记录会挂起等待主库、从库两条分支都结束再写入，保证 `mysql_ms` 与 `replica_ms` 都是各自真实耗时（两个分支先后完成都会补齐）；从库模式回退主库时保留 `replica_ms`，主库读出错时也记录真实 `mysql_ms`。0.2.45 起事务内竞速读同样适用（从库分支使用当前镜像事务连接）。
+- SQL 记录新增 `read_mode` 字段（命令开始时的配置读策略 `primary`/`replica`/`race`，旧记录为空），详情/API/CSV/导出展示，用于排查一条读为什么由主库返回；0.2.45 起事务内与 `autocommit=0` 的读也按 `read_mode` 路由（`race` 记录带 `主库先返回`/`从库返回`，`replica` 记录 `served_by=replica`、`mysql_ms=0`），不再固定走主库。
 - 控制台提供「概览」「代理控制」「数据列表」「数据分析」「设置」页面，对应接口为 `/api/status`、`/api/sql`、`/api/analysis`、`/api/config`。
-- 0.2.44 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
+- 0.2.45 的控制台已集成视觉重设计：侧边栏折叠、亮色/暗色/跟随系统主题、实时状态与日志、SQL 明细/分析、配置编辑和从库比对/重同步；页面数据全部来自真实接口。
 - 数据比对页支持按表卡片勾选、单表/全表/自定义表比对与同步、逐表内联进度、持久化状态（刷新/重启不丢）、内联查看差异行数与 SQL 预览、导出单表/全表/自定义表同步 SQL；代理关闭时主库写入会按表标记为不一致并可点详情核对；概览页卡片可点击跳转到对应模块。
-- 0.2.44 起「比对/同步进度与详情」作为独立卡片显示在表列表上方（不再 sticky 悬浮遮挡表卡片）；视图（VIEW）完全跳过比对/同步/导出/重建，不执行任何 SQL，不读取或同步视图数据，状态显示为「视图跳过」。
+- 0.2.45 起「比对/同步进度与详情」作为独立卡片显示在表列表上方（不再 sticky 悬浮遮挡表卡片）；视图（VIEW）完全跳过比对/同步/导出/重建，不执行任何 SQL，不读取或同步视图数据，状态显示为「视图跳过」。
 - 数据分析页右上角「导出分析包」可导出当前时间范围的自包含 JSON（`/api/analysis/export.json`）：包含主/从基本分析汇总与 Top 慢 SQL、Wodenbase 慢 SQL 候选（按 `replica_ms`、主从差值排序）、问题状态记录（error/inconsistent/row_order/tolerated，含完整错误）、最近完整 SQL 记录、每条记录的主从耗时对比字段，以及涉及表的 MySQL/Wodenbase `SHOW CREATE TABLE` 结构与索引、两侧版本/引擎（不含密码）；带截断与总数标记，可直接发送用于分析 Wodenbase 慢 SQL 原因。
-- 0.2.44 数据分析模块增强：主库/从库双视角基本 SQL 分析（可切换视角）；主从耗时比对支持百分比阈值、绝对值阈值、较快方、较慢方延时区间及类型/状态/关键字筛选，结果可批量导出 CSV（含完整比对日志 `compare_log`）；按时间（最小 1 秒，支持拖拽框选/滚轮/按钮放大缩小时间轴与双击重置）或执行 ID（1/10/50/100/500/1000 桶）聚合的耗时折线图，可按 SQL 类型/状态/延时区间筛选，点击数据点查看该桶 SQL 明细并回放只读 SQL；分析响应带缓存与基于最大记录 ID 的增量刷新，避免大表重复扫描卡死；新增手动 SQL 执行/回放分析区（独立 `manual_sql_runs` 表），默认只读、自定义写入需二次确认，回放仅允许只读 SQL，记录主库/从库耗时、监听端口进程 PID、执行前后及过程 RSS/CPU/系统内存采样与峰值增量并绘制折线图。
-- 0.2.44 数据列表与数据分析新增「按 SQL 归类」（接口 `group_sql=1`，页面默认开启；关闭为逐条明细）：按 `SqlStore::sql_fingerprint` 归一空白/注释/大小写及字符串、数值字面量，只差查询条件值的相同 SQL 合并为一类，显示同类条数并可点击展开同类明细（`/api/sql`、`/api/analysis`、`/api/analysis/compare` 均支持 `group_sql` 与 `group_key`）；慢 SQL 排行/主从比对返回每类计数与耗时差值聚合，比对 CSV 仍导出逐条明细。
+- 0.2.45 数据分析模块增强：主库/从库双视角基本 SQL 分析（可切换视角）；主从耗时比对支持百分比阈值、绝对值阈值、较快方、较慢方延时区间及类型/状态/关键字筛选，结果可批量导出 CSV（含完整比对日志 `compare_log`）；按时间（最小 1 秒，支持拖拽框选/滚轮/按钮放大缩小时间轴与双击重置）或执行 ID（1/10/50/100/500/1000 桶）聚合的耗时折线图，可按 SQL 类型/状态/延时区间筛选，点击数据点查看该桶 SQL 明细并回放只读 SQL；分析响应带缓存与基于最大记录 ID 的增量刷新，避免大表重复扫描卡死；新增手动 SQL 执行/回放分析区（独立 `manual_sql_runs` 表），默认只读、自定义写入需二次确认，回放仅允许只读 SQL，记录主库/从库耗时、监听端口进程 PID、执行前后及过程 RSS/CPU/系统内存采样与峰值增量并绘制折线图。
+- 0.2.45 数据列表与数据分析新增「按 SQL 归类」（接口 `group_sql=1`，页面默认开启；关闭为逐条明细）：按 `SqlStore::sql_fingerprint` 归一空白/注释/大小写及字符串、数值字面量，只差查询条件值的相同 SQL 合并为一类，显示同类条数并可点击展开同类明细（`/api/sql`、`/api/analysis`、`/api/analysis/compare` 均支持 `group_sql` 与 `group_key`）；慢 SQL 排行/主从比对返回每类计数与耗时差值聚合，比对 CSV 仍导出逐条明细。
 - 事务写入先进入内存缓冲；COMMIT/DDL 提交前写入持久化 outbox（`tx-outbox.sqlite3`，0600/WAL），
   主库成功后标记 committed 并按顺序重放到从库；启动时自动恢复 committed 记录。
-- 0.2.44 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
-- 0.2.44 从库连接失败（无法连接/连接丢失，MySQL 客户端错误 2003/2006/2013/2055）时会自动重建连接并重试当前语句一次：重试成功不锁库，仍失败才按原逻辑锁定并进入待执行队列；事务内语句、事务控制与批量回放不自动重试，SQL 级错误（1062/1146 等）不重试。
-- 0.2.44 数据列表把原耗时筛选标注为主库耗时（`mysql_ms`），并新增从库耗时筛选（`replica_duration`，按 `replica_ms` 过滤）；待执行 SQL 列表支持双击查看详情及复制 SQL。
-- 0.2.44 起镜像 `INSERT` 会把主库生成的 `AUTO_INCREMENT` 值显式写入从库 SQL，主库因失败 INSERT 消耗自增号造成的跳号不会导致主从 id 不一致；改写覆盖单行/多行 `VALUES`、无列名插入、显式 NULL/0 自增列与单行 ON DUPLICATE KEY UPDATE 插入，事务/积压/outbox 重放同样保留主库 id。`INSERT ... SELECT`、`REPLACE` 等暂不改写。
-- 显式事务、`SAVEPOINT`/`ROLLBACK TO`、`SET autocommit=0` 均已支持（代理内存缓冲，COMMIT 时按顺序重放；0.2.44 起事务内读按 `read_mode` 路由，`race` 并发竞速、`replica` 直接走从库镜像事务连接、`primary` 保持主库执行后从库串行比对）。
+- 0.2.45 的从库同步是**尽力而为 + 告警**，不是跨库事务；outbox 重放失败会锁定从库并要求 recompare/resync。
+- 0.2.45 从库连接失败（无法连接/连接丢失，MySQL 客户端错误 2003/2006/2013/2055）时会自动重建连接并重试当前语句一次：重试成功不锁库，仍失败才按原逻辑锁定并进入待执行队列；事务内语句、事务控制与批量回放不自动重试，SQL 级错误（1062/1146 等）不重试。
+- 0.2.45 数据列表把原耗时筛选标注为主库耗时（`mysql_ms`），并新增从库耗时筛选（`replica_duration`，按 `replica_ms` 过滤）；待执行 SQL 列表支持双击查看详情及复制 SQL。
+- 0.2.45 起镜像 `INSERT` 会把主库生成的 `AUTO_INCREMENT` 值显式写入从库 SQL，主库因失败 INSERT 消耗自增号造成的跳号不会导致主从 id 不一致；改写覆盖单行/多行 `VALUES`、无列名插入、显式 NULL/0 自增列与单行 ON DUPLICATE KEY UPDATE 插入，事务/积压/outbox 重放同样保留主库 id。`INSERT ... SELECT`、`REPLACE` 等暂不改写。
+- 显式事务、`SAVEPOINT`/`ROLLBACK TO`、`SET autocommit=0` 均已支持（代理内存缓冲，COMMIT 时按顺序重放；0.2.45 起事务内读按 `read_mode` 路由，`race` 并发竞速、`replica` 直接走从库镜像事务连接、`primary` 保持主库执行后从库串行比对）。
 - 预处理语句（COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA）提供兼容模式支持：
   代理把参数代入 SQL 走主库，并以二进制结果协议返回；SELECT 的 PREPARE 响应通过主库
   `mysql_stmt_prepare` 取得列元数据。
@@ -205,7 +247,7 @@ ctest --test-dir build --output-on-failure
 - 第二位：正式发布 / 大功能更新。
 - 第三位：小功能、修复、测试版；每次打包递增。
 
-当前：`VERSION` = `0.2.44`。
+当前：`VERSION` = `0.2.45`。
 
 ## 发布
 
@@ -220,8 +262,8 @@ ctest --test-dir build --output-on-failure
 工作流先做 Linux/Windows 两腿构建与打包自检，再在 `publish` job 创建或更新 Release。
 
 ```bash
-git tag v0.2.44
-git push origin v0.2.44
+git tag v0.2.45
+git push origin v0.2.45
 ```
 
 ## 许可证

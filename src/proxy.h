@@ -127,6 +127,13 @@ class ProxyContext {
   bool replica_locked() const;
   bool failure_pending() const { return failure_pending_.load(); }
   bool mirror_enabled() const { return mirror_enabled_.load(); }
+  // True for mode=binlog_test: Wodenbase primary is authoritative for all
+  // results/writes; MySQL replica only receives read-only timing queries.
+  bool binlog_mode() const;
+  // True when a read may launch the replica branch. binlog_test ignores any
+  // persisted latch/failure state from another mode and only requires the
+  // proxy mode to be enabled; mirror_test keeps the original rule.
+  bool replica_read_allowed() const;
   // Dashboard controls: pause/resume only the 从库 side. MySQL traffic is
   // never interrupted.
   void set_mirror_enabled(bool enabled);
@@ -280,7 +287,9 @@ struct MirrorJob {
   enum class Kind { kRead, kWrite } kind = Kind::kRead;
   // Compare is the classic primary-mode read mirror. ReplicaRead/RaceReplica
   // are read_mode direct replica reads; they never enter comparison/latch.
-  enum class Route { kCompare, kReplicaRead, kRaceReplica };
+  // TimingOnly is binlog_test: the replica result is discarded, only the real
+  // primary/replica durations are recorded and the primary result is returned.
+  enum class Route { kCompare, kReplicaRead, kRaceReplica, kTimingOnly };
   Route route = Route::kCompare;
 
   uint64_t token = 0;

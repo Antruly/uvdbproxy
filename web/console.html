@@ -620,7 +620,7 @@
       <div class="logo" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h6l2 4 2-4h6"/><path d="M4 12h16"/><path d="M4 18h6l2-4 2 4h6"/></svg>
       </div>
-      <div class="brand-text"><strong>uvdbproxy</strong><span>MySQL 主从代理</span></div>
+      <div class="brand-text"><strong>uvdbproxy</strong><span>数据库主从代理</span></div>
       <button class="collapse-btn" id="collapseBtn" title="收起菜单" aria-label="收起菜单">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
       </button>
@@ -714,7 +714,7 @@
           <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">连接数</div>
             <div class="kpi-value"><strong id="kpiConnections">-</strong><span>connections</span></div>
-            <div class="kpi-foot"><span id="kpiConnectionsSub" class="muted">MySQL 代理会话</span></div>
+            <div class="kpi-foot"><span id="kpiConnectionsSub" class="muted">代理会话</span></div>
           </article>
           <article class="card kpi" data-go="data" title="点击查看数据列表">
             <div class="kpi-top">读取一致</div>
@@ -771,7 +771,7 @@
         <div class="card table-card">
           <div class="table-wrap">
             <table>
-              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">MySQL</th><th style="width:140px">从库</th></tr></thead>
+              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">主库</th><th style="width:140px">从库</th></tr></thead>
               <tbody id="overviewLogBody"><tr><td colspan="5" class="empty-inline">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -789,7 +789,7 @@
           <article class="card control-hero">
             <div class="top">
               <div class="state-orb ok" id="controlOrb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg></div>
-              <div><h2 id="controlTitle">代理状态</h2><p class="sub" id="controlSub">MySQL 主库作为唯一权威，从库同步比对。</p></div>
+              <div><h2 id="controlTitle">代理状态</h2><p class="sub" id="controlSub">主库作为唯一权威，从库用于同步比对或只读计时。</p></div>
               <span class="tag neutral" id="controlTag">-</span>
             </div>
             <div class="control-actions">
@@ -858,7 +858,7 @@
         <div class="card table-card">
           <div class="table-wrap">
             <table>
-              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">MySQL</th><th style="width:140px">从库</th></tr></thead>
+              <thead><tr><th style="width:96px">时间</th><th style="width:100px">类型</th><th>说明 / SQL</th><th style="width:110px">主库</th><th style="width:140px">从库</th></tr></thead>
               <tbody id="controlLogBody"><tr><td colspan="5" class="empty-inline">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -965,7 +965,7 @@
         <div class="card table-card">
           <div class="table-wrap">
             <table>
-              <thead><tr><th style="width:110px">时间</th><th style="width:82px">类型</th><th>SQL</th><th style="width:84px">表数</th><th style="width:92px">MySQL</th><th style="width:92px">从库</th><th style="width:82px">状态</th><th style="width:82px">影响行数</th></tr></thead>
+              <thead><tr><th style="width:110px">时间</th><th style="width:82px">类型</th><th>SQL</th><th style="width:84px">表数</th><th style="width:92px">主库</th><th style="width:92px">从库</th><th style="width:82px">状态</th><th style="width:82px">影响行数</th></tr></thead>
               <tbody id="dataBody"><tr><td colspan="8" class="empty-inline">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -1462,6 +1462,9 @@
   function readModeShort(m) {
     return ({ primary: '主库读', replica: '从库读', race: '主从竞速' })[m] || (m || '-');
   }
+  function isBinlogMode(s) {
+    return !!(s && s.mode === 'binlog_test');
+  }
   function readModeLabel(m) {
     return ({
       primary: '主库读（主库返回 + 从库比对）',
@@ -1817,7 +1820,7 @@
     ];
     if (x.connection_id != null) fields.push({ label: '连接 ID', value: x.connection_id });
     if (x.replica_engine) fields.push({ label: '从库引擎', value: x.replica_engine });
-    if (x.mysql_elapsed_ms != null) fields.push({ label: 'MySQL 耗时', value: formatMs(x.mysql_elapsed_ms) });
+    if (x.mysql_elapsed_ms != null) fields.push({ label: '主库耗时', value: formatMs(x.mysql_elapsed_ms) });
     if (x.wodenbase_elapsed_ms != null) fields.push({ label: '从库耗时', value: formatMs(x.wodenbase_elapsed_ms) });
     openDrawer({
       title: '日志详情',
@@ -1872,20 +1875,26 @@
       } else if (info.kind === 'paused') {
         cls = 'banner warn';
         title = '代理已关闭（仅主库直连模式）';
-        text = '所有 SQL 只走 MySQL 主库，不影响主库直连；配置完成后点击「开始代理」启动到测试从库的代理模式。';
+        text = '所有 SQL 只走主库，不影响主库直连；配置完成后点击「开始代理」启动从库同步/只读计时模式。';
         action = '<button class="btn primary" data-banner-action="mirror-resume">开始代理</button>';
       } else {
         cls = 'banner ok';
-        title = '代理运行正常';
+        title = isBinlogMode(s) ? '代理运行正常（binlog 计时模式）' : '代理运行正常';
         const pName = s.primary_alias || s.primary_engine || '主库';
         const rName = s.replica_alias || s.replica_engine || '从库';
         const effMode = s.effective_read_mode || s.read_mode || 'primary';
-        text = '模式 ' + (s.mode || '-') + ' · 读策略 ' + readModeShort(s.read_mode || 'primary') +
-          (effMode !== (s.read_mode || 'primary') ? '（当前实际：' + readModeShort(effMode) + (s.failed ? '，从库已锁定' : '，代理已关闭') + '）' : '') +
-          ' · 主库 ' + pName +
-          '（' + (s.primary_engine || '-') + '） · 从库 ' + rName +
-          '（' + (s.replica_engine || '-') + '）' + (s.experimental ? '（实验性）' : '') +
-          ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
+        if (isBinlogMode(s)) {
+          text = '模式 binlog_test · 读策略固定主库返回（忽略配置的 ' + readModeShort(s.read_mode || 'primary') + '，仅记录从库计时）' +
+            ' · 主库 ' + pName + '（' + (s.primary_engine || '-') + '） · 从库 ' + rName +
+            '（' + (s.replica_engine || '-') + '，只读计时，不写从库）' +
+            ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
+        } else {
+          text = '模式 ' + (s.mode || '-') + ' · 读策略 ' + readModeShort(s.read_mode || 'primary') +
+            (effMode !== (s.read_mode || 'primary') ? '（当前实际：' + readModeShort(effMode) + (s.failed ? '，从库已锁定' : '，代理已关闭') + '）' : '') +
+            ' · 主库 ' + pName + '（' + (s.primary_engine || '-') + '） · 从库 ' + rName +
+            '（' + (s.replica_engine || '-') + '）' + (s.experimental ? '（实验性）' : '') +
+            ' · target_db ' + (s.target_db || '-') + ' · 监听 ' + (s.listen || '-') + '。';
+        }
         action = '<button class="btn" data-banner-action="control">前往代理控制</button>';
       }
     }
@@ -1940,12 +1949,14 @@
     list.innerHTML = [
       infoRow('运行状态', '<span class="tag ' + info.tagCls + '">' + esc(info.label) + '</span>'),
       infoRow('模式', '<span class="mono">' + esc(s.mode || '-') + '</span>'),
-      infoRow('读策略', '<span class="mono">' + esc(readModeShort(s.read_mode || 'primary')) + '</span>' +
-        (s.effective_read_mode && s.effective_read_mode !== (s.read_mode || 'primary')
-          ? ' <span class="tag warn">实际 ' + esc(readModeShort(s.effective_read_mode)) + (s.failed ? ' · 从库已锁定' : ' · 代理已关闭') + '</span>'
-          : '')),
+      isBinlogMode(s)
+        ? infoRow('读策略', '<span class="mono">固定主库返回（忽略配置的 ' + esc(readModeShort(s.read_mode || 'primary')) + '；从库只读计时）</span>')
+        : infoRow('读策略', '<span class="mono">' + esc(readModeShort(s.read_mode || 'primary')) + '</span>' +
+            (s.effective_read_mode && s.effective_read_mode !== (s.read_mode || 'primary')
+              ? ' <span class="tag warn">实际 ' + esc(readModeShort(s.effective_read_mode)) + (s.failed ? ' · 从库已锁定' : ' · 代理已关闭') + '</span>'
+              : '')),
       infoRow('主库引擎', '<span class="mono">' + esc(s.primary_engine || '-') + '</span>'),
-      infoRow('从库引擎', '<span class="mono">' + engine + '</span>'),
+      infoRow('从库引擎', '<span class="mono">' + engine + (isBinlogMode(s) ? ' <span class="tag info">只读计时</span>' : '') + '</span>'),
       infoRow('target_db', '<span class="mono">' + esc(s.target_db || '-') + '</span>'),
       infoRow('代理监听', '<span class="mono">' + esc(s.listen || '-') + '</span>'),
       infoRow('主库连接', '<span class="mono">' + esc(s.primary || '-') + '</span>'),
@@ -1964,8 +1975,11 @@
     if (title) title.textContent = info.kind === 'failed' ? '从库支路已锁定' : (info.kind === 'paused' ? '代理已关闭（仅主库直连）' : (info.kind === 'ok' ? '代理运行中' : '正在加载状态…'));
     const sub = $('controlSub');
     if (sub && s) {
-      sub.textContent = 'MySQL 主库作为唯一权威，从库同步比对 · 引擎 ' + (s.replica_engine || '-') +
-        (s.experimental ? '（实验性）' : '') + ' · target_db ' + (s.target_db || '-');
+      sub.textContent = isBinlogMode(s)
+        ? 'Wodenbase 主库作为唯一权威，MySQL 8 从库由 binlog 同步且仅做只读计时（不写从库、不比对结果） · 引擎 ' + (s.replica_engine || '-') +
+          ' · target_db ' + (s.target_db || '-')
+        : '主库作为唯一权威，从库同步比对 · 引擎 ' + (s.replica_engine || '-') +
+          (s.experimental ? '（实验性）' : '') + ' · target_db ' + (s.target_db || '-');
     }
     const tag = $('controlTag');
     if (tag) { tag.className = 'tag ' + info.tagCls; tag.textContent = info.tagText; }
@@ -1983,11 +1997,13 @@
       } else if (info.kind === 'paused') {
         banner.className = 'banner warn';
         $('controlBannerTitle').textContent = '代理已关闭（仅主库直连模式）';
-        $('controlBannerText').textContent = '所有 SQL 只走 MySQL 主库，不影响主库直连；点击“开始代理”启动到测试从库的代理模式。';
+        $('controlBannerText').textContent = '所有 SQL 只走主库，不影响主库直连；点击“开始代理”启动从库同步/只读计时模式。';
       } else {
         banner.className = 'banner ok';
-        $('controlBannerTitle').textContent = '代理运行正常';
-        $('controlBannerText').textContent = 'MySQL 主库权威，从库同步比对正常。';
+        $('controlBannerTitle').textContent = isBinlogMode(s) ? '代理运行正常（binlog 计时模式）' : '代理运行正常';
+        $('controlBannerText').textContent = isBinlogMode(s)
+          ? '主库权威，binlog_test 从库只读计时正常（不写从库、不比对结果）。'
+          : '主库权威，从库同步比对正常。';
       }
     }
 
@@ -1998,9 +2014,11 @@
       $('ctrlReplicaEngine').textContent = (s.replica_alias ? s.replica_alias + ' · ' : '') + (s.replica_engine || '-') + (s.experimental ? '（实验性）' : '（已验证）');
       $('ctrlReason').textContent = s.failed ? reasonCn(s.reason) : '-';
       const effRm = s.effective_read_mode || s.read_mode || 'primary';
-      $('ctrlReadMode').textContent = readModeLabel(s.read_mode || 'primary');
+      $('ctrlReadMode').textContent = isBinlogMode(s) ? (readModeShort(s.read_mode || 'primary') + '（配置忽略）') : readModeLabel(s.read_mode || 'primary');
       let effText = readModeLabel(effRm);
-      if (effRm !== (s.read_mode || 'primary')) {
+      if (isBinlogMode(s)) {
+        effText = '主库读（binlog_test 固定主库返回；仅记录从库只读计时，忽略配置的 read_mode）';
+      } else if (effRm !== (s.read_mode || 'primary')) {
         effText += s.failed ? '（从库已锁定，实际走主库）' : '（代理已关闭，实际走主库）';
       }
       $('ctrlEffectiveReadMode').textContent = effText;
@@ -2036,8 +2054,8 @@
         infoRow('别名备注', '<span class="mono">' + esc(s.replica_alias || '-') + '</span>'),
         infoRow('连接', '<span class="mono">' + esc(s.replica || s.mirror || '-') + '</span>'),
         infoRow('引擎', '<span class="mono">' + esc(s.replica_engine || '-') + '</span>'),
-        infoRow('对比开关', '<span class="tag ' + (s.mirror_enabled === false ? 'warn' : 'ok') + '">' + (s.mirror_enabled === false ? '已暂停' : '运行中') + '</span>'),
-        infoRow('差异时停止', '<span class="mono">' + (s.stop_on_mismatch === false ? '否' : '是') + '</span>'),
+        infoRow(isBinlogMode(s) ? '只读计时开关' : '对比开关', '<span class="tag ' + (s.mirror_enabled === false ? 'warn' : 'ok') + '">' + (s.mirror_enabled === false ? '已暂停' : '运行中') + '</span>'),
+        infoRow(isBinlogMode(s) ? '差异时停止（不比对）' : '差异时停止', '<span class="mono">' + (isBinlogMode(s) ? '忽略' : (s.stop_on_mismatch === false ? '否' : '是')) + '</span>'),
         infoRow('失败锁定', '<span class="tag ' + (s.failed ? 'danger' : 'ok') + '">' + (s.failed ? '是' : '否') + '</span>')
       ].join('');
     }
@@ -2051,7 +2069,7 @@
     const dot = $('sidebarDot');
     dot.className = 'status-dot' + (info.kind === 'failed' || info.kind === 'paused' ? ' ' + (info.kind === 'failed' ? 'danger' : 'warn') : '');
     $('sidebarFootText').textContent = s
-      ? ('MySQL 主库' + (s.failed ? '锁定' : (s.mirror_enabled === false ? '代理已关闭' : '正常')) +
+      ? ('主库' + (s.failed ? '锁定' : (s.mirror_enabled === false ? '代理已关闭' : (isBinlogMode(s) ? 'binlog 计时中' : '正常'))) +
          ' · 从库 ' + (s.replica_engine || '-') + (info.kind === 'failed' ? ' · ' + reasonCn(s.reason) : ''))
       : '连接中…';
     renderOverviewBanner(s);
@@ -2424,7 +2442,7 @@
     }
     const table = document.createElement('table');
     table.className = 'group-child-table';
-    table.innerHTML = '<thead><tr><th style="width:116px">时间</th><th style="width:72px">类型</th><th>SQL</th><th style="width:82px">MySQL</th><th style="width:82px">从库</th><th style="width:80px">状态</th></tr></thead><tbody></tbody>';
+    table.innerHTML = '<thead><tr><th style="width:116px">时间</th><th style="width:72px">类型</th><th>SQL</th><th style="width:82px">主库</th><th style="width:82px">从库</th><th style="width:80px">状态</th></tr></thead><tbody></tbody>';
     const tb = table.querySelector('tbody');
     records.forEach(r => {
       const tr = document.createElement('tr');
@@ -2566,7 +2584,7 @@
         { label: '连接 ID', value: r.connection_id },
         { label: '类型', value: r.kind },
         { label: '数据库', value: r.db || '-' },
-        { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
+        { label: '主库耗时', value: formatMs(r.mysql_ms) },
         { label: '从库耗时', value: r.status === 'skipped' ? '—（待执行）' : formatMs(r.replica_ms) },
         { label: '影响行数', value: r.affected_rows },
         { label: '返回来源', value: servedByLabel(r.served_by) || '—' },
@@ -2594,7 +2612,7 @@
         { label: '连接 ID', value: r.connection_id },
         { label: '数据库', value: r.db || '-' },
         { label: '表数量', value: r.table_count + ' (' + (Number(r.table_count) > 1 ? '多表' : '单表') + ')' },
-        { label: 'MySQL 耗时', value: formatMs(r.mysql_ms) },
+        { label: '主库耗时', value: formatMs(r.mysql_ms) },
         { label: '从库耗时', value: primaryErrOnly ? '—（未执行）' : (r.status === 'error' ? '—（执行失败）' : (r.manual_skip ? '—（手动跳过）' : (r.status === 'skipped' ? '—（从库未执行）' : ((r.error || '').indexOf('未镜像') === 0 ? '—（未镜像）' : formatMs(r.replica_ms))))) },
         { label: '从库结果', value: r.manual_skip ? '跳过（不参与重试）' : (primaryErrOnly ? '未执行（主库执行失败）' : (r.status === 'error' ? '从库执行失败' : ((r.error || '').indexOf('未镜像') === 0 ? '未镜像（仅主库执行）' : statusCn(r.status)))) },
         { label: '从库尝试', value: replicaAttemptSummary(r) },
@@ -3725,8 +3743,8 @@
     'PAD_CHAR_TO_FULL_LENGTH', 'TIME_TRUNCATE_FRACTIONAL'
   ];
   const CONFIG_FIELD_DEFS = [
-    { name: 'mode', label: '运行模式 (mode)', type: 'select', options: ['mirror_test'] },
-    { name: 'read_mode', label: '读策略 (read_mode)', type: 'select', options: ['primary', 'replica', 'race'], optionLabels: { primary: '主库读（现有：主库返回 + 从库比对）', replica: '从库读（查询走从库；连接失败/锁定自动回主库；写仍双写）', race: '主从竞速（主从同时查，先成功返回者返回；记录返回来源；锁定自动回主库）' } },
+    { name: 'mode', label: '运行模式 (mode)', type: 'select', options: ['mirror_test', 'binlog_test'], optionLabels: { mirror_test: 'mirror_test（MySQL 主库 + 从库双写与比对）', binlog_test: 'binlog_test（Wodenbase 主库 + MySQL 8 从库（binlog 同步；从库只读计时，全部以主库结果返回，不写从库））' } },
+    { name: 'read_mode', label: '读策略 (read_mode)', type: 'select', options: ['primary', 'replica', 'race'], optionLabels: { primary: '主库读（mirror_test：主库返回 + 从库比对；binlog_test：固定主库返回）', replica: '从库读（mirror_test：查询走从库、写仍双写；binlog_test 忽略，固定主库返回）', race: '主从竞速（mirror_test：先成功返回者返回；binlog_test 忽略，固定主库返回）' } },
     { name: 'listen_host', label: '代理监听地址 (listen_host)' },
     { name: 'listen_port', label: '代理监听端口 (listen_port)', type: 'number' },
     { name: 'web_host', label: '控制台监听地址 (web_host)' },
@@ -3736,7 +3754,7 @@
     { name: 'stop_on_read_mismatch', label: '读差异时停止从库（1=停止, 0=继续；默认0）', type: 'select', options: ['0', '1'] },
     { name: 'proxy_sql_mode', label: '会话默认 sql_mode（多选；不选=自动读取主库并设置到从库）', type: 'sqlmode', options: SQL_MODE_OPTIONS },
     { name: 'primary_alias', label: '主库别名备注 (primary_alias)' },
-    { name: 'primary_engine', label: '主库引擎 (primary_engine)', type: 'select', options: ['mysql'] },
+    { name: 'primary_engine', label: '主库引擎 (primary_engine)', type: 'select', options: ['mysql', 'wodenbase'] },
     { name: 'primary_host', label: '主库地址 (primary_host)' },
     { name: 'primary_port', label: '主库端口 (primary_port)', type: 'number' },
     { name: 'primary_user', label: '主库用户 (primary_user)' },
@@ -3757,10 +3775,10 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.44 运行模式仍仅支持 mirror_test，读策略可在代理运行中随时切换并立即生效', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
-    { key: 'primary', title: '主库设置（MySQL 8，权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；业务读写都走主库，从库只做同步与比对', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
-    { key: 'replica', title: '从库设置（同步测试/对比库）', desc: '仅写入同步与一致性比对；不参与主库事务，不承载业务查询返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
-    { key: 'general', title: '通用设置', desc: '通用参数（读比对等待、写从库超时）；后续其他通用设置预留在此区域', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.45 支持 mirror_test 与 binlog_test（Wodenbase 主库 + MySQL 8 从库 binlog 同步：从库只读计时、全部以主库结果返回、不写从库）；读策略可在代理运行中随时切换并立即生效（binlog_test 固定按主库返回并忽略 read_mode）', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'primary', title: '主库设置（权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；mirror_test 主库为 MySQL 8 并同步写入从库，binlog_test 主库为 Wodenbase、全部读写只走主库', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
+    { key: 'replica', title: '从库设置（同步/只读计时库）', desc: 'mirror_test 下用于同步写入与一致性比对；binlog_test 下为 MySQL 8 binlog 复制从库，代理只发送只读查询用于计时，绝不写入从库、不参与结果返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
+    { key: 'general', title: '通用设置', desc: '通用参数（读比对/计时等待、写从库超时）；binlog_test 不写从库，写从库超时与差异停止不生效', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }
   ];
   let cfgData = null;
   let cfgBusy = false;
@@ -5089,7 +5107,7 @@
   }));
 
   $('pauseProxy').addEventListener('click', () => {
-    if (!confirm('确认关闭代理？\n仅关闭到测试从库的代理模式，所有 SQL 仍走 MySQL 主库，不影响主库直连；关闭后可以修改主库/从库配置。')) return;
+    if (!confirm('确认关闭代理？\n仅关闭到从库的代理模式，所有 SQL 仍走主库，不影响主库直连；关闭后可以修改主库/从库配置。')) return;
     doAction('/api/mirror/pause', '代理已关闭');
   });
   $('resumeMirror').addEventListener('click', () => doAction('/api/mirror/resume', '代理已开始并保存状态'));

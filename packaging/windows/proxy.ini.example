@@ -1,4 +1,4 @@
-# uvdbproxy 0.2.44 default configuration
+# uvdbproxy 0.2.45 default configuration
 # Do NOT pre-fill primary/replica connections here: start uvdbproxy, open
 # http://127.0.0.1:3308/setup, then configure primary and replica (host, port,
 # user, password, test connection, database) in the console Settings page.
@@ -8,5 +8,7 @@ listen_port = 3307
 web_host = 127.0.0.1
 web_port = 3308
 mode = mirror_test
+# binlog_test: Wodenbase primary + MySQL 8 binlog replica (read-only timing; no replica writes)
+# requires [primary] engine=wodenbase and [replica] engine=mysql
 data_dir = data
 allow_remote = 0

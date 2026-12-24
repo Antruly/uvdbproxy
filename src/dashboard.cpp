@@ -840,7 +840,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.44 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.45 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -959,7 +959,10 @@ void Dashboard::route_healthz(uvcpp::uvcpp_http_request&,
 
 std::string Dashboard::build_status_json() {
   const Config& cfg = ctx_->cfg();
-  const FailureState* state = ctx_->state();
+  const bool binlog_test = cfg.mode == "binlog_test";
+  // binlog_test never latches: a persisted FailureState from mirror_test is
+  // ignored and not surfaced as an active failure.
+  const FailureState* state = binlog_test ? nullptr : ctx_->state();
   const Stats& stats = ctx_->stats();
   const bool experimental = engine_is_experimental(cfg.mirror.engine);
   std::ostringstream os;
@@ -967,8 +970,9 @@ std::string Dashboard::build_status_json() {
   os << ",\"mode\":" << json_quote(cfg.mode);
   os << ",\"read_mode\":" << json_quote(cfg.read_mode);
   const std::string effective_read_mode =
-      (ctx_->replica_locked() || !ctx_->mirror_enabled()) ? "primary"
-                                                          : cfg.read_mode;
+      (binlog_test || ctx_->replica_locked() || !ctx_->mirror_enabled())
+          ? "primary"
+          : cfg.read_mode;
   os << ",\"effective_read_mode\":" << json_quote(effective_read_mode);
   os << ",\"primary_engine\":" << json_quote(cfg.primary.engine);
   os << ",\"replica_engine\":" << json_quote(cfg.mirror.engine);
@@ -993,7 +997,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.44 console and any existing
+  // `mirror` is kept as an alias so the 0.2.45 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1020,9 +1024,12 @@ std::string Dashboard::build_status_json() {
   // `failed` drives the console lock banner; include failure_pending_ so a
   // latch whose binlog positions are still being captured is already shown as
   // locked (instead of looking unlocked while new SQL is being queued).
-  os << ",\"failed\":" << bool_json(ctx_->replica_locked());
-  os << ",\"failure_pending\":" << bool_json(ctx_->failure_pending());
-  os << ",\"replica_locked\":" << bool_json(ctx_->replica_locked());
+  os << ",\"failed\":"
+     << bool_json(binlog_test ? false : ctx_->replica_locked());
+  os << ",\"failure_pending\":"
+     << bool_json(binlog_test ? false : ctx_->failure_pending());
+  os << ",\"replica_locked\":"
+     << bool_json(binlog_test ? false : ctx_->replica_locked());
   os << ",\"reason\":" << nullable(state ? state->reason() : "");
   os << ",\"stopped_at\":" << nullable(state ? state->stopped_at() : "");
   os << ",\"last_sql\":" << nullable(state ? state->last_sql() : "");
@@ -1335,9 +1342,10 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
       }
       value = std::to_string(v);
     } else if (member.first == "mode") {
-      if (value != "mirror_test") {
+      if (value != "mirror_test" && value != "binlog_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.44 仅支持 mode=mirror_test\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.45 仅支持 mode=mirror_test 或 binlog_test\"}",
+                  "");
         return;
       }
     } else if (member.first == "read_mode") {
@@ -1375,9 +1383,10 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
       }
       value = normalized;
     } else if (member.first == "primary_engine") {
-      if (value != "mysql") {
+      if (value != "mysql" && value != "wodenbase") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.44 主库引擎只能是 mysql\"}", "");
+                  "{\"ok\":false,\"error\":\"0.2.45 主库引擎只能是 mysql 或 wodenbase\"}",
+                  "");
         return;
       }
     } else if (member.first == "replica_engine") {
@@ -1716,10 +1725,13 @@ void Dashboard::route_logs(uvcpp::uvcpp_http_request& req,
 
 void Dashboard::route_failure(uvcpp::uvcpp_http_request&,
                               uvcpp::uvcpp_http_response& resp) {
-  const FailureState* state = ctx_->state();
+  const FailureState* state =
+      ctx_->binlog_mode() ? nullptr : ctx_->state();
   std::ostringstream os;
   os << "{\"ok\":true,\"failed\":"
-     << bool_json(state != nullptr && state->failed())
+     << bool_json(ctx_->binlog_mode()
+                      ? false
+                      : (state != nullptr && state->failed()))
      << ",\"reason\":" << nullable(state ? state->reason() : "")
      << ",\"stopped_at\":" << nullable(state ? state->stopped_at() : "")
      << ",\"last_sql\":" << nullable(state ? state->last_sql() : "") << "}";
@@ -1742,7 +1754,7 @@ void Dashboard::route_pause(uvcpp::uvcpp_http_request&,
   }
   ctx_->set_mirror_enabled(false);
   send_json(resp, 200,
-            "{\"ok\":true,\"message\":\"代理已关闭：仅主库直连模式（所有 SQL 只走 MySQL 主库，不影响主库直连）；可修改主库/从库配置，下次启动保持关闭状态\"}",
+            "{\"ok\":true,\"message\":\"代理已关闭：仅主库直连模式（所有 SQL 只走主库，不影响主库直连）；可修改主库/从库配置，下次启动保持关闭状态\"}",
             "");
 }
 
@@ -1756,8 +1768,9 @@ void Dashboard::route_mirror_resume(uvcpp::uvcpp_http_request&,
   }
   const FailureState* st = ctx_->state();
   const bool locked =
-      (st != nullptr && st->failed()) ||
-      (ctx_->mirror_enabled() && ctx_->wodenbase_failed());
+      !ctx_->binlog_mode() &&
+      ((st != nullptr && st->failed()) ||
+       (ctx_->mirror_enabled() && ctx_->wodenbase_failed()));
   if (locked) {
     send_json(resp, 409,
               "{\"ok\":false,\"error\":\"从库支路已锁定：如需忽略此前未执行 SQL 请使用「清除错误状态并继续」，如需补执行请使用「重试积压并继续」\"}",
@@ -3660,7 +3673,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 
   std::ostringstream os;
   os << "{\"format\":\"uvdbproxy-analysis-export\",\"format_version\":1"
-     << ",\"proxy_version\":\"0.2.44\""
+     << ",\"proxy_version\":\"0.2.45\""
      << ",\"generated_at\":" << json_quote(iso_buf)
      << ",\"range\":" << json_quote(range)
      << ",\"notes\":["
@@ -3687,7 +3700,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
                                                              : "false")
      << ",\"problem_status\":"
      << (rows.total_problem_status > top_limit ? "true" : "false") << "}"
-     << ",\"proxy\":{\"version\":\"0.2.44\",\"mode\":" << json_quote(cfg.mode)
+     << ",\"proxy\":{\"version\":\"0.2.45\",\"mode\":" << json_quote(cfg.mode)
      << ",\"target_db\":" << json_quote(cfg.target_db)
      << ",\"sql_mode\":" << json_quote(cfg.sql_mode)
      << ",\"read_mode\":" << json_quote(cfg.read_mode)

@@ -113,12 +113,13 @@ bool parse_bool(const char* key, const char* value, bool* out,
 
 bool parse_mode(const std::string& value, std::string* out, std::string* err) {
   const std::string v = lower(value);
-  if (v == "mirror_test" || v == "read_write_split" || v == "failover") {
+  if (v == "mirror_test" || v == "binlog_test" ||
+      v == "read_write_split" || v == "failover") {
     *out = v;
     return true;
   }
   *err = "invalid mode '" + value +
-         "': expected mirror_test, read_write_split or failover";
+         "': expected mirror_test, binlog_test, read_write_split or failover";
   return false;
 }
 
@@ -409,6 +410,32 @@ bool same_upstream_endpoint(const std::string& a_host, int a_port,
 }
 
 bool validate_topology(const Config& cfg, std::string* err) {
+  // Mode-specific engine rules. binlog_test assumes Wodenbase is the
+  // authoritative primary and MySQL 8 is a binlog-synchronized replica that
+  // only receives read-only timing queries. mirror_test keeps MySQL primary.
+  if (cfg.mode == "binlog_test") {
+    if (cfg.primary.engine != "wodenbase") {
+      *err = "binlog_test mode requires primary_engine=wodenbase (got '" +
+             cfg.primary.engine + "')";
+      return false;
+    }
+    if (cfg.mirror.engine != "mysql") {
+      *err = "binlog_test mode requires replica_engine=mysql (got '" +
+             cfg.mirror.engine + "')";
+      return false;
+    }
+  } else if (cfg.mode == "mirror_test") {
+    if (cfg.primary.engine != "mysql") {
+      *err = "primary_engine " + cfg.primary.engine +
+             " is not supported in mirror_test; only mysql is accepted";
+      return false;
+    }
+    if (cfg.mirror.engine != "mysql" && cfg.mirror.engine != "mariadb" &&
+        cfg.mirror.engine != "wodenbase") {
+      *err = "replica_engine " + cfg.mirror.engine + " is not recognized";
+      return false;
+    }
+  }
   if (same_upstream_endpoint(cfg.primary.host, cfg.primary.port,
                              cfg.mirror.host, cfg.mirror.port)) {
     *err = "主库与从库不能指向同一个地址和端口（" + canonical_host(cfg.primary.host) +
@@ -583,12 +610,8 @@ bool load_config(Config* out, std::string* err, const char* config_path,
       c.field_sources["replica"] = "file";
     }
   }
-  // primary.engine must be mysql in 0.2.44. The replica may be experimental.
-  if (c.primary.engine != "mysql") {
-    *err = "primary_engine must be mysql in 0.2.44 (got '" + c.primary.engine +
-           "')";
-    return finish(false);
-  }
+  // primary.engine is mysql for mirror_test and wodenbase for binlog_test;
+  // the exact combination is validated by validate_topology() below.
 
   c.target_db = env_or_sourced("PROXY_TARGET_DB", "").value;
   if (c.target_db.empty()) c.target_db = c.primary.db;
@@ -761,16 +784,27 @@ bool engine_is_experimental(const std::string& engine) {
 }
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
-  if (cfg.mode != "mirror_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.44";
+  if (cfg.mode != "mirror_test" && cfg.mode != "binlog_test") {
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.45";
   }
-  if (cfg.primary.engine != "mysql") {
-    return "primary_engine " + cfg.primary.engine +
-           " is not supported in 0.2.44; only mysql is accepted";
-  }
-  if (engine_is_experimental(cfg.mirror.engine) == false &&
-      cfg.mirror.engine != "mysql") {
-    return "replica_engine " + cfg.mirror.engine + " is not recognized";
+  if (cfg.mode == "binlog_test") {
+    if (cfg.primary.engine != "wodenbase") {
+      return "binlog_test mode requires primary_engine=wodenbase (got '" +
+             cfg.primary.engine + "')";
+    }
+    if (cfg.mirror.engine != "mysql") {
+      return "binlog_test mode requires replica_engine=mysql (got '" +
+             cfg.mirror.engine + "')";
+    }
+  } else {
+    if (cfg.primary.engine != "mysql") {
+      return "primary_engine " + cfg.primary.engine +
+             " is not supported in 0.2.45 mirror_test; only mysql is accepted";
+    }
+    if (cfg.mirror.engine != "mysql" && cfg.mirror.engine != "mariadb" &&
+        cfg.mirror.engine != "wodenbase") {
+      return "replica_engine " + cfg.mirror.engine + " is not recognized";
+    }
   }
   if (has_remote_listen(cfg) && !cfg.allow_remote) {
     return "refusing to listen on a non-loopback address without explicit "

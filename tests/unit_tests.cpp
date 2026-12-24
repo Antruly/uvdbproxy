@@ -290,7 +290,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.44") != std::string::npos);
+                       "in 0.2.45") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -298,6 +298,50 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, failover));
   CHECK(mdp::validate_startup(cfg, true).find("not implemented") !=
         std::string::npos);
+
+  // binlog_test requires Wodenbase primary + MySQL replica.
+  {
+    mdp::Config binlog_cfg;
+    binlog_cfg.mode = "binlog_test";
+    binlog_cfg.primary.engine = "wodenbase";
+    binlog_cfg.mirror.engine = "mysql";
+    CHECK(mdp::validate_startup(binlog_cfg, true).empty());
+
+    mdp::Config bad_primary = binlog_cfg;
+    bad_primary.primary.engine = "mysql";
+    CHECK(mdp::validate_startup(bad_primary, true).find(
+              "primary_engine=wodenbase") != std::string::npos);
+
+    mdp::Config bad_replica = binlog_cfg;
+    bad_replica.mirror.engine = "mariadb";
+    CHECK(mdp::validate_startup(bad_replica, true).find(
+              "replica_engine=mysql") != std::string::npos);
+
+    mdp::Config bad_replica_wb = binlog_cfg;
+    bad_replica_wb.mirror.engine = "wodenbase";
+    CHECK(mdp::validate_startup(bad_replica_wb, true).find(
+              "replica_engine=mysql") != std::string::npos);
+
+    // Parsing/loading accepts the valid binlog_test combination.
+    setenv("PROXY_MODE", "binlog_test", 1);
+    setenv("PROXY_PRIMARY_ENGINE", "wodenbase", 1);
+    setenv("PROXY_REPLICA_ENGINE", "mysql", 1);
+    CHECK(mdp::load_config(&cfg, &err, nullptr, cli));
+    CHECK_EQ(cfg.mode, std::string("binlog_test"));
+    CHECK_EQ(cfg.primary.engine, std::string("wodenbase"));
+    CHECK_EQ(cfg.mirror.engine, std::string("mysql"));
+    CHECK(mdp::validate_startup(cfg, true).empty());
+
+    // Invalid combinations are rejected at load/validation time.
+    setenv("PROXY_PRIMARY_ENGINE", "mysql", 1);
+    CHECK(!mdp::load_config(&cfg, &err, nullptr, cli));
+    setenv("PROXY_PRIMARY_ENGINE", "wodenbase", 1);
+    setenv("PROXY_REPLICA_ENGINE", "mariadb", 1);
+    CHECK(!mdp::load_config(&cfg, &err, nullptr, cli));
+    setenv_or_clear("PROXY_MODE", nullptr);
+    setenv_or_clear("PROXY_PRIMARY_ENGINE", nullptr);
+    setenv_or_clear("PROXY_REPLICA_ENGINE", nullptr);
+  }
 
   // An unknown mode is rejected while parsing.
   mdp::ConfigOverrides bad_mode = cli;
