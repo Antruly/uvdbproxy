@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布（0.2.45 后续）
+## 0.2.46 — 2026-12-30
 
 - 按天查看执行数据：
   - 所有时间范围接口（`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/compare`、`/api/analysis/compare/export.csv`、`/api/analysis/export.json`、`/api/analysis/timeseries`、`/api/analysis/timeseries/samples`、`/api/analysis/manual/runs`）新增 `date=YYYY-MM-DD`：按服务器本地时区自然日 `[date 00:00, 次日 00:00)` 换算 UTC 边界；与 `range` 同时给出时 `date` 优先；非法日期返回 400；异步快照/缓存 key 包含 `date`。
@@ -11,14 +11,14 @@
   - 数据比对页改为按 `j_*`/`s_*`/`c_*`/`t_*`/`l_*`/`e_*` 等前缀分组的语义化树形视图（`role=tree`、分组折叠/展开全部、搜索、状态 chips 含待处理/运行中、节点内联单表进度与详情、视图跳过无操作、长表名换行不溢出）；全局进度/详情卡片位于正常文档流；保留全部比对/同步/重新同步/导出/待执行 SQL/手动跳过/重试积压/清除错误状态接口语义。
   - 新增「日志与告警」页（代理事件统计/筛选/搜索/详情抽屉 + Binlog 告警/操作列表）；Binlog 同步页重排为状态条/连接/线程/延迟位点/控制/源设置/事件/日志区；设置页仅保留代理/主库/从库/通用四组，保留密码掩码切换、测试连接、sql_mode 与锁定提示。
   - 前端统一设计系统（CSS 变量/亮暗主题/响应式 1440/1024/720）、无重复 DOM id、异步接口骨架与短间隔轮询（页面隐藏/切换停止）、`ready=false` 自动收敛、图表使用校验通过的分类色板并提供数据表视图、Esc 关闭抽屉与焦点恢复。
-- 测试与文档：补充 `date`/`days` 单元与集成测试、控制台静态与真实浏览器（Firefox headless BiDi）回归；更新 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README、`docs/ARCHITECTURE.md` 与 CHANGELOG；版本号保持不变。
+- 测试与文档：补充 `date`/`days` 单元与集成测试、控制台静态与真实浏览器（Firefox headless BiDi）回归；更新 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README、`docs/ARCHITECTURE.md` 与 CHANGELOG。
 
 - 新增 `yesterday` 时间范围与本地自然日边界：`today`/`yesterday` 按服务器本地时区换算为 UTC `ts >= ? AND ts < ?`（覆盖 CST 00:00–08:00 记录），`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/compare`、`/api/analysis/compare/export.csv`、`/api/analysis/export.json`、`/api/analysis/timeseries`、`/api/analysis/timeseries/samples`、`/api/analysis/manual/runs` 均支持；默认范围仍为今天。
 - 新增 `GET /api/analysis/day-compare` 昨日 vs 今日对比接口：返回本地日期标签、主库/从库两侧 `total/sum_ms/avg_ms/p50_ms/p95_ms/max_ms/success/status_counts`、慢 SQL 计数与占比（≥100ms/≥500ms/≥1s）、昨日→今日绝对变化/百分比/方向（避免除零，`baseline_zero`），以及 Wodenbase vs MySQL 的 `speedup`/`improvement_pct`（今日、昨日及变化）；无效日期或无数据返回 0；数据分析页新增「昨日 vs 今日」卡片。
 - 延时分析增强：`SqlAnalysis` 增加 `sum_ms`/`avg_ms` 与六档细粒度分桶（`lt100ms`/`ms100_500ms`/`ms500_1s`/`s1_5`/`s5_10`/`gte10s`，保留 `ms100_1s` 等旧 key，新增 `ge100ms`/`ge500ms`/`ge1000ms`）；`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/export.json`、`/api/analysis/compare` 支持 `latency_bucket`（`lt100ms`/`ms100_500`/`ms500_1s`/`ge100ms`/`ge500ms`/`ge1000ms`）、`min_ms`/`max_ms`、`side=primary|replica`，兼容 `duration`/`replica_duration`；数据列表与分析页新增快速筛选并随导出携带；筛选作用于统计、Top 慢 SQL、分页与导出。
 - 性能与稳定性：`/api/analysis`、`/api/analysis/day-compare`、`/api/analysis/compare`、`/api/analysis/timeseries`、`/api/sql` 改为 dashboard 单后台 worker 执行（single-flight、在途上限 32、快照最多 64 项/约 32 MiB、worker 随 Dashboard 关闭 join），采用有界快照 + stale-while-revalidate（默认 5s，`UVDBPROXY_ANALYSIS_REFRESH_MS`；结合 writer `written_max_id()` 检测新写入），响应增加 `ready/loading/stale/refreshing/as_of/as_of_id/age_ms/cache_hit`，首次无快照最多等待 80ms（`UVDBPROXY_ANALYSIS_COLD_WAIT_MS`，worker 忙时不等待）后返回空骨架，UI 自动重试，不阻塞 libuv 事件循环。
 - 查询优化与保护：分析使用独立只读 SQLite 连接（不与列表查询互锁）；分析/对比/导出/列表/时序查询增加 `sqlite3_progress_handler` 超时与关闭取消保护（默认 8s，`UVDBPROXY_ANALYSIS_TIMEOUT_MS`），失败保留旧快照并记录慢日志（不输出 SQL 文本）；`analyze_locked()` 单次覆盖索引扫描完成总量/状态/类型/细分桶/和/最大值，`top_slow` 的 `group_sql`/`per_sql_limit` 由全量窗口函数改为按耗时序最多 5000 条候选扫描 + C++ 聚合（截断时 `top_slow_group_estimated=true`，小结果集精确）。
-- 测试与文档：新增单元测试（本地昨日/今日边界与 CST 00:00–08:00、99/100/499/500/999/1000ms 主从分桶与过滤、分组/导出兼容、分析超时）、独立集成测试（无需 MySQL 的 range=yesterday/day-compare 数学/快照刷新/并发/关闭）与 100 万行性能/压力探针 `tests/analytics_perf_probe.py`；补充 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README 与架构说明。版本号保持不变（由后续统一发布处理）。
+- 测试与文档：新增单元测试（本地昨日/今日边界与 CST 00:00–08:00、99/100/499/500/999/1000ms 主从分桶与过滤、分组/导出兼容、分析超时）、独立集成测试（无需 MySQL 的 range=yesterday/day-compare 数学/快照刷新/并发/关闭）与 100 万行性能/压力探针 `tests/analytics_perf_probe.py`；补充 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README 与架构说明。版本号升级至 0.2.46。
 
 ## 0.2.45 — 2026-12-24
 

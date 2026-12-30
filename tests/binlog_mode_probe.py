@@ -258,7 +258,7 @@ def test_runtime(binary, tmp):
     # Simulate a persisted failure latch from another mode; binlog_test must
     # ignore it and report failed=false.
     with open(os.path.join(main_dir, "proxy-state.json"), "w") as f:
-        f.write('{"failed":true,"proxy":"uvdbproxy 0.2.45",'
+        f.write('{"failed":true,"proxy":"uvdbproxy 0.2.46",'
                 '"stopped_at":"2026-01-01T00:00:00Z","reason":"write_failed",'
                 '"last_sql":"UPDATE legacy","mysql_binlog":null,'
                 '"wodenbase_binlog":null}\n')

@@ -1,6 +1,6 @@
 # 模式
 
-## 模式 A：主从测试模式（0.2.45）
+## 模式 A：主从测试模式（0.2.46）
 
 ```text
 应用 -> uvdbproxy -> 主库（MySQL 8，读 + 写，权威）
@@ -74,7 +74,7 @@ password = change-me
 db = appdb
 ```
 
-binlog 复制由外部 Wodenbase/MySQL 拓扑维护；代理不做故障切换，但 0.2.45 起提供只读监控、复制控制、同步源配置与持久化同步日志：
+binlog 复制由外部 Wodenbase/MySQL 拓扑维护；代理不做故障切换，但 0.2.46 起提供只读监控、复制控制、同步源配置与持久化同步日志：
 
 ### 后台监控与告警（`mode=binlog_test`）
 
@@ -118,4 +118,4 @@ binlog 复制由外部 Wodenbase/MySQL 拓扑维护；代理不做故障切换�
 
 ## 模式选择
 
-0.2.45 接受 `mirror_test`（模式 A）与 `binlog_test`（模式 D）。模式 B/C 的配置字段可以预留，但启动/配置接口仍明确返回 `not implemented`，不能静默按其他模式运行。
+0.2.46 接受 `mirror_test`（模式 A）与 `binlog_test`（模式 D）。模式 B/C 的配置字段可以预留，但启动/配置接口仍明确返回 `not implemented`，不能静默按其他模式运行。

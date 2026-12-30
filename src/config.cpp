@@ -865,7 +865,7 @@ bool engine_is_experimental(const std::string& engine) {
 
 std::string validate_startup(const Config& cfg, bool auth_ready) {
   if (cfg.mode != "mirror_test" && cfg.mode != "binlog_test") {
-    return "mode " + cfg.mode + " is planned but not implemented in 0.2.45";
+    return "mode " + cfg.mode + " is planned but not implemented in 0.2.46";
   }
   if (cfg.mode == "binlog_test") {
     if (cfg.primary.engine != "wodenbase") {
@@ -879,7 +879,7 @@ std::string validate_startup(const Config& cfg, bool auth_ready) {
   } else {
     if (cfg.primary.engine != "mysql") {
       return "primary_engine " + cfg.primary.engine +
-             " is not supported in 0.2.45 mirror_test; only mysql is accepted";
+             " is not supported in 0.2.46 mirror_test; only mysql is accepted";
     }
     if (cfg.mirror.engine != "mysql" && cfg.mirror.engine != "mariadb" &&
         cfg.mirror.engine != "wodenbase") {
