@@ -922,6 +922,8 @@
             </select>
             <select class="filter" id="aLatency" aria-label="延时档位" title="按当前主库/从库视角的耗时过滤统计与慢 SQL 排行">
               <option value="">全部延时</option>
+              <option value="lt10ms">&lt;10ms</option>
+              <option value="lt50ms">&lt;50ms</option>
               <option value="lt100ms">&lt;100ms</option>
               <option value="ge100ms">≥100ms</option>
               <option value="ms100_500">100–500ms</option>
@@ -1246,6 +1248,8 @@
               </select>
               <select class="filter" id="durationFilter" aria-label="主库耗时">
                 <option value="">主库：全部耗时</option>
+                <option value="lt10ms">主库 &lt; 10ms</option>
+                <option value="lt50ms">主库 &lt; 50ms</option>
                 <option value="lt100ms">主库 &lt; 100ms</option>
                 <option value="ge100ms">主库 ≥ 100ms</option>
                 <option value="ge500ms">主库 ≥ 500ms</option>
@@ -1262,6 +1266,8 @@
               </select>
               <select class="filter" id="replicaDurationFilter" aria-label="从库耗时">
                 <option value="">从库：全部耗时</option>
+                <option value="lt10ms">从库 &lt; 10ms</option>
+                <option value="lt50ms">从库 &lt; 50ms</option>
                 <option value="lt100ms">从库 &lt; 100ms</option>
                 <option value="ge100ms">从库 ≥ 100ms</option>
                 <option value="ge500ms">从库 ≥ 500ms</option>
@@ -1306,6 +1312,8 @@
               <button class="chip" data-filter="diff">不一致</button>
               <button class="chip" data-filter="order">排序差异</button>
               <button class="chip" data-filter="tolerated">行数差异</button>
+              <button class="chip" data-filter="lt10ms">&lt;10ms</button>
+              <button class="chip" data-filter="lt50ms">&lt;50ms</button>
               <button class="chip" data-filter="lt100ms">&lt;100ms</button>
               <button class="chip" data-filter="ge100ms">≥100ms</button>
               <button class="chip" data-filter="ge500ms">≥500ms</button>
@@ -3630,10 +3638,14 @@
     if (status === 'skipped') return 'skipped';
     if (status === 'manual_skip') return 'manual_skip';
     if (replicaDuration === '1' && !duration) return 'replica_slow';
+    if (aLat === 'lt10ms') return 'lt10ms';
+    if (aLat === 'lt50ms') return 'lt50ms';
     if (aLat === 'lt100ms') return 'lt100ms';
     if (aLat === 'ge100ms') return 'ge100ms';
     if (aLat === 'ge500ms') return 'ge500ms';
     if (aLat === 'ge1000ms') return 'ge1s';
+    if (duration === 'lt10ms') return 'lt10ms';
+    if (duration === 'lt50ms') return 'lt50ms';
     if (duration === 'lt100ms') return 'lt100ms';
     if (duration === 'ge100ms') return 'ge100ms';
     if (duration === 'ge500ms') return 'ge500ms';
@@ -3658,6 +3670,8 @@
     else if (filter === 'diff') $('statusFilter').value = 'inconsistent';
     else if (filter === 'order') $('statusFilter').value = 'row_order';
     else if (filter === 'tolerated') $('statusFilter').value = 'tolerated';
+    else if (filter === 'lt10ms') { if ($('aLatency')) $('aLatency').value = 'lt10ms'; }
+    else if (filter === 'lt50ms') { if ($('aLatency')) $('aLatency').value = 'lt50ms'; }
     else if (filter === 'lt100ms') { if ($('aLatency')) $('aLatency').value = 'lt100ms'; }
     else if (filter === 'ge100ms') { if ($('aLatency')) $('aLatency').value = 'ge100ms'; }
     else if (filter === 'ge500ms') { if ($('aLatency')) $('aLatency').value = 'ge500ms'; }
@@ -5457,7 +5471,7 @@
     { name: 'replica_sql_mode', label: '从库 sql_mode（留空跟随代理设置或自动读取主库）' }
   ];
   const CONFIG_SECTIONS = [
-    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.46 支持 mirror_test 与 binlog_test（Wodenbase 主库 + MySQL 8 从库 binlog 同步：从库只读计时、全部以主库结果返回、不写从库）；读策略可在代理运行中随时切换并立即生效（binlog_test 固定按主库返回并忽略 read_mode）', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
+    { key: 'proxy', title: '代理设置', desc: '代理监听地址/端口、控制台地址/端口、运行模式与读策略；0.2.47 支持 mirror_test 与 binlog_test（Wodenbase 主库 + MySQL 8 从库 binlog 同步：从库只读计时、全部以主库结果返回、不写从库）；读策略可在代理运行中随时切换并立即生效（binlog_test 固定按主库返回并忽略 read_mode）', fields: ['mode','read_mode','listen_host','listen_port','web_host','web_port','stop_on_read_mismatch','proxy_sql_mode'], tag: 'PROXY', tagCls: 'info' },
     { key: 'primary', title: '主库设置（权威）', desc: '所有客户端 SQL 先在主库执行并返回结果；mirror_test 主库为 MySQL 8 并同步写入从库，binlog_test 主库为 Wodenbase、全部读写只走主库', fields: ['primary_alias','primary_engine','primary_host','primary_port','primary_user','primary_password','primary_db','primary_tls','primary_tls_ca','primary_sql_mode'], tag: 'PRIMARY', tagCls: 'ok' },
     { key: 'replica', title: '从库设置（同步/只读计时库）', desc: 'mirror_test 下用于同步写入与一致性比对；binlog_test 下为 MySQL 8 binlog 复制从库，代理只发送只读查询用于计时，绝不写入从库、不参与结果返回', fields: ['replica_alias','replica_engine','replica_host','replica_port','replica_user','replica_password','replica_db','replica_tls','replica_tls_ca','replica_sql_mode'], tag: 'REPLICA', tagCls: 'warn' },
     { key: 'general', title: '通用设置', desc: '通用参数（读比对/计时等待、写从库超时）；binlog_test 不写从库，写从库超时与差异停止不生效', fields: ['read_join_ms','write_timeout_ms'], tag: 'GENERAL', tagCls: 'neutral' }

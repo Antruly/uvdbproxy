@@ -95,7 +95,8 @@ struct SqlQueryFilter {
   std::string time_to_utc;
   // Latency filter. latency_side chooses mysql_ms (default / "primary") or
   // "replica" (replica_ms). latency_bucket is a symbolic tier such as
-  // lt100ms, ms100_500, ms500_1s, ge100ms, ge500ms, ge1000ms; min_ms/max_ms
+  // lt10ms, lt50ms, lt100ms, ms100_500, ms500_1s, ge100ms, ge500ms,
+  // ge1000ms; min_ms/max_ms
   // are inclusive explicit bounds (0 = unset) applied to the same metric.
   std::string latency_side;
   std::string latency_bucket;

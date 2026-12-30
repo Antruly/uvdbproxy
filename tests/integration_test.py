@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests for uvdbproxy 0.2.46.
+"""Integration tests for uvdbproxy 0.2.47.
 
 Starts the real binary against a temporary data directory and exercises the
 HTTP console, the auth file, and the MySQL handshake. Only loopback and local
@@ -802,7 +802,7 @@ def test_startup_guards(binary, tmp):
         p.start()
         out = p.output()
         check(p.proc.returncode != 0, "%s exits non-zero" % mode)
-        check(("mode %s is planned but not implemented in 0.2.46" % mode) in out,
+        check(("mode %s is planned but not implemented in 0.2.47" % mode) in out,
               "%s prints the not-implemented error" % mode)
 
     # Unknown replica engine refuses while parsing.
@@ -1023,7 +1023,11 @@ def test_analytics_features(binary, tmp):
         (_utc_ts(today_date, 12, 0, 0), "SELECT today_mid", 1000, 1200,
          "inconsistent"),
         (_utc_ts(tomorrow_date, 0, 0, 0), "SELECT tomorrow", 5, 5, "success"),
-        # Latency boundary rows (today local 01:00..01:05).
+        # Latency boundary rows (today local 00:56..01:05).
+        (_utc_ts(today_date, 0, 56, 0), "SELECT lat9", 9, 5, "success"),
+        (_utc_ts(today_date, 0, 57, 0), "SELECT lat10", 10, 9, "success"),
+        (_utc_ts(today_date, 0, 58, 0), "SELECT lat49", 49, 50, "success"),
+        (_utc_ts(today_date, 0, 59, 0), "SELECT lat50", 50, 49, "success"),
         (_utc_ts(today_date, 1, 0, 0), "SELECT lat99", 99, 1000, "success"),
         (_utc_ts(today_date, 1, 1, 0), "SELECT lat100", 100, 999, "success"),
         (_utc_ts(today_date, 1, 2, 0), "SELECT lat499", 499, 500, "success"),
@@ -1337,6 +1341,10 @@ def test_analytics_features(binary, tmp):
                   "sql %s filter count %s != %s" %
                   (label, dd.get("total"), expected))
 
+        expect_sql_count("latency_bucket=lt10ms",
+                         sum(1 for r in today_rows if r[2] < 10), "lt10ms")
+        expect_sql_count("latency_bucket=lt50ms",
+                         sum(1 for r in today_rows if r[2] < 50), "lt50ms")
         expect_sql_count("latency_bucket=lt100ms",
                          sum(1 for r in today_rows if r[2] < 100), "lt100ms")
         expect_sql_count("latency_bucket=ge100ms",
@@ -1351,6 +1359,12 @@ def test_analytics_features(binary, tmp):
         expect_sql_count("duration=lt100ms",
                          sum(1 for r in today_rows if r[2] < 100),
                          "legacy duration=lt100ms")
+        expect_sql_count("duration=lt10ms",
+                         sum(1 for r in today_rows if r[2] < 10),
+                         "legacy duration=lt10ms")
+        expect_sql_count("latency_bucket=lt50ms&latency_side=replica",
+                         sum(1 for r in today_rows if r[3] < 50),
+                         "replica lt50ms")
         expect_sql_count("latency_bucket=ge500ms&latency_side=replica",
                          sum(1 for r in today_rows if r[3] >= 500),
                          "replica ge500ms")

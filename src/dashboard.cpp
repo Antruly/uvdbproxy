@@ -979,7 +979,7 @@ void Dashboard::route_setup(uvcpp::uvcpp_http_request& req,
               "{\"ok\":false,\"error\":\"两次代理密码不一致\"}", "");
     return;
   }
-  // The upstream account 0.2.46 maps this proxy user to. It is never a secret
+  // The upstream account 0.2.47 maps this proxy user to. It is never a secret
   // and always comes from the configured primary user, so the auth file's
   // upstream_user mirrors proxy.primary.user.
   const std::string upstream_user = cfg_.primary.user;
@@ -1136,7 +1136,7 @@ std::string Dashboard::build_status_json() {
                                       cfg.mirror.host + ":" +
                                       std::to_string(cfg.mirror.port) +
                                       " db=" + cfg.mirror.db);
-  // `mirror` is kept as an alias so the 0.2.46 console and any existing
+  // `mirror` is kept as an alias so the 0.2.47 console and any existing
   // scripts that read the pre-rename field keep working.
   os << ",\"mirror\":" << json_quote(cfg.mirror.user + "@" +
                                      cfg.mirror.host + ":" +
@@ -1539,7 +1539,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "mode") {
       if (value != "mirror_test" && value != "binlog_test") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.46 仅支持 mode=mirror_test 或 binlog_test\"}",
+                  "{\"ok\":false,\"error\":\"0.2.47 仅支持 mode=mirror_test 或 binlog_test\"}",
                   "");
         return;
       }
@@ -1580,7 +1580,7 @@ void Dashboard::route_config_put(uvcpp::uvcpp_http_request& req,
     } else if (member.first == "primary_engine") {
       if (value != "mysql" && value != "wodenbase") {
         send_json(resp, 400,
-                  "{\"ok\":false,\"error\":\"0.2.46 主库引擎只能是 mysql 或 wodenbase\"}",
+                  "{\"ok\":false,\"error\":\"0.2.47 主库引擎只能是 mysql 或 wodenbase\"}",
                   "");
         return;
       }
@@ -5050,7 +5050,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 
   std::ostringstream os;
   os << "{\"format\":\"uvdbproxy-analysis-export\",\"format_version\":1"
-     << ",\"proxy_version\":\"0.2.46\""
+     << ",\"proxy_version\":\"0.2.47\""
      << ",\"generated_at\":" << json_quote(iso_buf)
      << ",\"range\":" << json_quote(range)
      << ",\"date\":" << json_quote(export_date)
@@ -5086,7 +5086,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
                                                              : "false")
      << ",\"problem_status\":"
      << (rows.total_problem_status > top_limit ? "true" : "false") << "}"
-     << ",\"proxy\":{\"version\":\"0.2.46\",\"mode\":" << json_quote(cfg.mode)
+     << ",\"proxy\":{\"version\":\"0.2.47\",\"mode\":" << json_quote(cfg.mode)
      << ",\"target_db\":" << json_quote(cfg.target_db)
      << ",\"sql_mode\":" << json_quote(cfg.sql_mode)
      << ",\"read_mode\":" << json_quote(cfg.read_mode)

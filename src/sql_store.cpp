@@ -1454,8 +1454,14 @@ bool SqlStore::parse_latency_bucket(const std::string& raw, uint64_t* min_ms,
     v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   uint64_t lo = 0, hi = 0;
-  if (v == "lt100" || v == "lt100ms" || v == "<100" || v == "<100ms" ||
-      v == "lt_100ms" || v == "ms_lt100") {
+  if (v == "lt10" || v == "lt10ms" || v == "<10" || v == "<10ms" ||
+      v == "lt_10ms" || v == "ms_lt10") {
+    hi = 9;
+  } else if (v == "lt50" || v == "lt50ms" || v == "<50" || v == "<50ms" ||
+             v == "lt_50ms" || v == "ms_lt50") {
+    hi = 49;
+  } else if (v == "lt100" || v == "lt100ms" || v == "<100" || v == "<100ms" ||
+             v == "lt_100ms" || v == "ms_lt100") {
     hi = 99;
   } else if (v == "ms100_500" || v == "100_500ms" || v == "100-500ms" ||
              v == "100ms-500ms" || v == "100_500" || v == "100ms_500ms") {

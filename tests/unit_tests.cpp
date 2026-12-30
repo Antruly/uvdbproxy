@@ -318,7 +318,7 @@ void test_config_guard() {
   CHECK(mdp::load_config(&cfg, &err, nullptr, split));
   const std::string split_err = mdp::validate_startup(cfg, true);
   CHECK(split_err.find("mode read_write_split is planned but not implemented "
-                       "in 0.2.46") != std::string::npos);
+                       "in 0.2.47") != std::string::npos);
 
   mdp::ConfigOverrides failover = cli;
   failover.has_mode = true;
@@ -1638,6 +1638,64 @@ void test_sql_latency_buckets_and_filters() {
   rmdir(dir.c_str());
 }
 
+void test_sql_latency_lt10_lt50() {
+  uint64_t lo = 1, hi = 1;
+  CHECK(SqlStore::parse_latency_bucket("lt10ms", &lo, &hi));
+  CHECK_EQ(lo, 0);
+  CHECK_EQ(hi, 9);
+  CHECK(SqlStore::parse_latency_bucket("<50ms", &lo, &hi));
+  CHECK_EQ(lo, 0);
+  CHECK_EQ(hi, 49);
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    const uint64_t pm[7] = {0, 9, 10, 49, 50, 99, 100};
+    const uint64_t rm[7] = {9, 10, 50, 49, 99, 100, 0};
+    for (int i = 0; i < 7; ++i) {
+      SqlRecord r;
+      r.ts = "2026-12-15T00:00:0" + std::to_string(i) + ".000Z";
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.sql = "SELECT " + std::to_string(i) + " FROM t" + std::to_string(i);
+      r.table_count = 1;
+      r.status = "success";
+      r.mysql_ms = pm[i];
+      r.replica_ms = rm[i];
+      store.enqueue(r);
+    }
+    store.flush();
+    auto count_query = [&](const std::string& bucket, const std::string& side,
+                           const std::string& duration) -> int64_t {
+      SqlQueryFilter f;
+      f.range = "all";
+      f.latency_bucket = bucket;
+      f.latency_side = side;
+      f.duration = duration;
+      SqlQueryPage p;
+      std::string e;
+      CHECK(store.query(f, &p, &e));
+      return p.total;
+    };
+    CHECK_EQ(count_query("lt10ms", "primary", ""), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("lt50ms", "primary", ""), static_cast<int64_t>(4));
+    CHECK_EQ(count_query("lt100ms", "primary", ""), static_cast<int64_t>(6));
+    CHECK_EQ(count_query("<10ms", "primary", ""), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("", "primary", "lt10ms"), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("", "primary", "lt50ms"), static_cast<int64_t>(4));
+    CHECK_EQ(count_query("lt10ms", "replica", ""), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("lt50ms", "replica", ""), static_cast<int64_t>(4));
+    CHECK_EQ(count_query("ge100ms", "primary", ""), static_cast<int64_t>(1));
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 void test_sql_analysis_timeout() {
   const std::string dir = temp_dir();
   const std::string db_path = dir + "/sql-timing.sqlite3";
@@ -1958,6 +2016,7 @@ int main() {
   test_sql_time_ranges_local_boundaries();
   test_sql_date_and_days();
   test_sql_latency_buckets_and_filters();
+  test_sql_latency_lt10_lt50();
   test_sql_analysis_timeout();
   test_binlog_sync_helpers();
   test_binlog_config_parse();

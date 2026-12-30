@@ -1,6 +1,6 @@
 # SQL 数据分析、昨日对比与后台缓存
 
-本文件说明 0.2.46 新增的时间范围、昨日/今日对比、细粒度延时桶、快速延时筛选，以及后台分析 worker 与缓存语义。
+本文件说明 0.2.46 新增（0.2.47 增补 `<10ms` / `<50ms` 快速筛选）的时间范围、昨日/今日对比、细粒度延时桶、快速延时筛选，以及后台分析 worker 与缓存语义。
 
 ## 1. 时间范围
 
@@ -31,7 +31,7 @@
 
 `/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/export.json`、`/api/analysis/compare` 及其 CSV 导出支持：
 
-- `latency_bucket`：`lt100ms`、`ms100_500`、`ms500_1s`、`ge100ms`、`ge500ms`、`ge1000ms`（兼容别名 `lt100`、`100-500ms`、`500ms-1s`、`ge1s`、`>=1s` 等）。
+- `latency_bucket`：`lt10ms`（0–9ms）、`lt50ms`（0–49ms）、`lt100ms`、`ms100_500`、`ms500_1s`、`ge100ms`、`ge500ms`、`ge1000ms`（兼容别名 `lt10`、`<10ms`、`lt50`、`<50ms`、`lt100`、`100-500ms`、`500ms-1s`、`ge1s`、`>=1s` 等）。
 - `min_ms` / `max_ms`：显式闭区间（单位 ms，`0` 表示不设限），可与 `latency_bucket` 叠加取交集。
 - `side` / `latency_side`：`primary`（默认，按 `mysql_ms`）或 `replica`（按 `replica_ms`）。
 - 原有 `duration`（`lt1`、`1`..`10` 秒档）与 `replica_duration` 保持兼容；它们同样接受新的桶名。
