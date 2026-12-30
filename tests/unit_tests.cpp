@@ -1319,6 +1319,171 @@ void test_sql_time_ranges_local_boundaries() {
   tzset();
 }
 
+std::string local_date_ts(int y, int m, int d, int hour, int minute,
+                          int second) {
+  std::tm local{};
+  local.tm_year = y - 1900;
+  local.tm_mon = m - 1;
+  local.tm_mday = d;
+  local.tm_hour = hour;
+  local.tm_min = minute;
+  local.tm_sec = second;
+  local.tm_isdst = -1;
+  const std::time_t t = std::mktime(&local);
+  return iso_from_time_t(t);
+}
+
+void test_sql_date_and_days() {
+  const char* old_tz = std::getenv("TZ");
+  std::string saved_tz = old_tz != nullptr ? old_tz : "";
+  setenv("TZ", "CST-8", 1);
+  tzset();
+
+  // Local-day bounds across a year boundary; invalid calendar dates fail.
+  std::string lo, hi, norm;
+  CHECK(SqlStore::local_date_bounds_for_date("2025-12-31", &lo, &hi, &norm));
+  CHECK_EQ(lo, std::string("2025-12-30T16:00:00"));
+  CHECK_EQ(hi, std::string("2025-12-31T16:00:00"));
+  CHECK_EQ(norm, std::string("2025-12-31"));
+  CHECK(SqlStore::local_date_bounds_for_date("2026-01-01", &lo, &hi, &norm));
+  CHECK_EQ(lo, std::string("2025-12-31T16:00:00"));
+  CHECK_EQ(hi, std::string("2026-01-01T16:00:00"));
+  CHECK(!SqlStore::local_date_bounds_for_date("2026-02-30", &lo, &hi, &norm));
+  CHECK(!SqlStore::local_date_bounds_for_date("not-a-date", &lo, &hi, &norm));
+
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    auto add = [&](const std::string& ts, uint64_t mysql_ms,
+                   uint64_t replica_ms, const std::string& status) {
+      SqlRecord r;
+      r.ts = ts;
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.sql = "SELECT " + std::to_string(mysql_ms);
+      r.table_count = 1;
+      r.status = status;
+      r.mysql_ms = mysql_ms;
+      r.replica_ms = replica_ms;
+      store.enqueue(r);
+    };
+    // CST local 2025-12-31 00:30 is UTC 2025-12-30T16:30 (previous UTC day).
+    add(local_date_ts(2025, 12, 31, 0, 30, 0), 10, 20, "success");
+    // Cross-year local date 2026-01-01.
+    add(local_date_ts(2026, 1, 1, 0, 30, 0), 100, 50, "success");
+    add(local_date_ts(2026, 1, 1, 12, 0, 0), 300, 250, "inconsistent");
+    add(local_date_ts(2026, 1, 2, 0, 0, 0), 5, 600, "error");
+    store.flush();
+
+    // date=... overrides range and uses local day boundaries.
+    SqlQueryFilter f;
+    SqlQueryPage page;
+    f.date = "2025-12-31";
+    f.range = "today";
+    CHECK(store.query(f, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(1));
+    CHECK_EQ(page.records[0].record.mysql_ms, static_cast<uint64_t>(10));
+    f.date = "2026-01-01";
+    f.range = "all";
+    CHECK(store.query(f, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(2));
+    // Invalid date does not fall back to range and matches nothing.
+    f.date = "2026-02-30";
+    CHECK(store.query(f, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(0));
+
+    // Daily summaries: every date in the inclusive range gets an entry,
+    // empty dates are all zero, and percentiles match nearest-rank semantics.
+    std::vector<SqlDaySummary> days;
+    CHECK(store.analyze_days("2025-12-31", "2026-01-03", &days, &err));
+    CHECK_EQ(days.size(), static_cast<std::size_t>(4));
+    CHECK_EQ(days[0].date, std::string("2025-12-31"));
+    CHECK_EQ(days[0].total, static_cast<uint64_t>(1));
+    CHECK_EQ(days[0].p50_ms, static_cast<uint64_t>(10));
+    CHECK_EQ(days[0].p95_ms, static_cast<uint64_t>(10));
+    CHECK_EQ(days[0].replica_p50_ms, static_cast<uint64_t>(20));
+    CHECK_EQ(days[0].status_counts[0], static_cast<uint64_t>(1));
+    CHECK_EQ(days[1].date, std::string("2026-01-01"));
+    CHECK_EQ(days[1].total, static_cast<uint64_t>(2));
+    CHECK_EQ(days[1].sum_ms, static_cast<uint64_t>(400));
+    CHECK_EQ(days[1].p50_ms, static_cast<uint64_t>(100));
+    CHECK_EQ(days[1].p95_ms, static_cast<uint64_t>(300));
+    CHECK_EQ(days[1].max_ms, static_cast<uint64_t>(300));
+    CHECK_EQ(days[1].duration_buckets_fine[1], static_cast<uint64_t>(2));
+    CHECK_EQ(days[1].duration_buckets_fine[2], static_cast<uint64_t>(0));
+    CHECK_EQ(days[1].status_counts[0], static_cast<uint64_t>(1));
+    CHECK_EQ(days[1].status_counts[1], static_cast<uint64_t>(1));
+    CHECK_EQ(days[1].replica_p50_ms, static_cast<uint64_t>(50));
+    CHECK_EQ(days[1].replica_p95_ms, static_cast<uint64_t>(250));
+    CHECK_EQ(days[2].date, std::string("2026-01-02"));
+    CHECK_EQ(days[2].total, static_cast<uint64_t>(1));
+    CHECK_EQ(days[2].status_counts[3], static_cast<uint64_t>(1));
+    CHECK_EQ(days[2].replica_max_ms, static_cast<uint64_t>(600));
+    CHECK_EQ(days[3].date, std::string("2026-01-03"));
+    CHECK_EQ(days[3].total, static_cast<uint64_t>(0));
+    CHECK_EQ(days[3].p50_ms, static_cast<uint64_t>(0));
+    CHECK_EQ(days[3].replica_p95_ms, static_cast<uint64_t>(0));
+
+    // 31 days accepted; 32 days and malformed dates rejected.
+    CHECK(store.analyze_days("2025-12-04", "2026-01-03", &days, &err));
+    CHECK_EQ(days.size(), static_cast<std::size_t>(31));
+    CHECK(!store.analyze_days("2025-12-03", "2026-01-03", &days, &err));
+    CHECK(!store.analyze_days("2025-12-31", "not-a-date", &days, &err));
+    CHECK(!store.analyze_days("2026-01-02", "2026-01-01", &days, &err));
+
+    // Compare/timeseries store filters also honor date.
+    SqlCompareFilter cf;
+    cf.date = "2026-01-01";
+    SqlComparePage cp;
+    CHECK(store.compare_query(cf, 0, 0, &cp, &err));
+    CHECK_EQ(cp.total, static_cast<int64_t>(2));
+    SqlTimeseriesFilter tf;
+    tf.date = "2026-01-01";
+    tf.bucket = 60;
+    std::vector<SqlTimeseriesAggRow> aggs;
+    int64_t tmax = 0;
+    CHECK(store.timeseries_query(tf, 0, &aggs, &tmax, &err));
+    CHECK(!aggs.empty());
+
+    // Manual run history also honors date (overrides range).
+    ManualSqlRun run1;
+    run1.ts = local_date_ts(2025, 12, 31, 1, 0, 0);
+    run1.mode = "custom";
+    run1.sql = "SELECT 1";
+    run1.read_only = true;
+    run1.db = "analytics_db";
+    CHECK(store.insert_manual_run(&run1, &err));
+    ManualSqlRun run2;
+    run2.ts = local_date_ts(2026, 1, 1, 1, 0, 0);
+    run2.mode = "replay";
+    run2.sql = "SELECT 2";
+    run2.read_only = true;
+    CHECK(store.insert_manual_run(&run2, &err));
+    std::vector<ManualSqlRun> runs;
+    int64_t run_total = 0;
+    CHECK(store.list_manual_runs_dated("all", "2025-12-31", 50, 0, &runs,
+                                       &run_total, &err));
+    CHECK_EQ(run_total, static_cast<int64_t>(1));
+    CHECK(runs.size() == 1 && runs[0].sql == "SELECT 1");
+    CHECK(store.list_manual_runs_dated("all", "2026-01-01", 50, 0, &runs,
+                                       &run_total, &err));
+    CHECK_EQ(run_total, static_cast<int64_t>(1));
+    CHECK(runs.size() == 1 && runs[0].sql == "SELECT 2");
+
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+  if (old_tz != nullptr) setenv("TZ", saved_tz.c_str(), 1);
+  else unsetenv("TZ");
+  tzset();
+}
+
 void test_sql_latency_buckets_and_filters() {
   const std::string dir = temp_dir();
   const std::string db_path = dir + "/sql-timing.sqlite3";
@@ -1791,6 +1956,7 @@ int main() {
   test_sql_served_by_store();
   test_sql_analysis_per_template();
   test_sql_time_ranges_local_boundaries();
+  test_sql_date_and_days();
   test_sql_latency_buckets_and_filters();
   test_sql_analysis_timeout();
   test_binlog_sync_helpers();

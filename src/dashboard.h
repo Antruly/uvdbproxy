@@ -157,6 +157,8 @@ class Dashboard {
                       uvcpp::uvcpp_http_response& resp);
   void route_analysis_day_compare(uvcpp::uvcpp_http_request& req,
                                   uvcpp::uvcpp_http_response& resp);
+  void route_analysis_days(uvcpp::uvcpp_http_request& req,
+                           uvcpp::uvcpp_http_response& resp);
   void route_analysis_compare(uvcpp::uvcpp_http_request& req,
                               uvcpp::uvcpp_http_response& resp);
   void route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
@@ -255,7 +257,7 @@ class Dashboard {
   // otherwise return a loading/empty skeleton or a stale snapshot while the
   // worker refreshes in the background.
   enum class BgJobType {
-    kAnalysis, kCompare, kDayCompare, kSqlList, kTimeseries
+    kAnalysis, kCompare, kDayCompare, kDays, kSqlList, kTimeseries
   };
   struct BgJob {
     BgJobType type = BgJobType::kAnalysis;
@@ -266,6 +268,8 @@ class Dashboard {
     SqlCompareFilter compare_filter;
     std::string target_date;
     std::string baseline_date;
+    std::string from_date;
+    std::string to_date;
     SqlTimeseriesFilter ts_filter;
     bool ts_id_mode = false;
     std::string ts_inner_key;

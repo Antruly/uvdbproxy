@@ -2,6 +2,17 @@
 
 ## 未发布（0.2.45 后续）
 
+- 按天查看执行数据：
+  - 所有时间范围接口（`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/compare`、`/api/analysis/compare/export.csv`、`/api/analysis/export.json`、`/api/analysis/timeseries`、`/api/analysis/timeseries/samples`、`/api/analysis/manual/runs`）新增 `date=YYYY-MM-DD`：按服务器本地时区自然日 `[date 00:00, 次日 00:00)` 换算 UTC 边界；与 `range` 同时给出时 `date` 优先；非法日期返回 400；异步快照/缓存 key 包含 `date`。
+  - 新增 `GET /api/analysis/days?from=YYYY-MM-DD&to=YYYY-MM-DD`：默认最近 7 天（含今天）、最多 31 天、本地自然日；返回每日 `date/total/avg_ms/p50_ms/p95_ms/max_ms/slow(ge100ms/ge500ms/ge1000ms)/success/status_counts`、完整 `primary`/`replica` 分块与 `replica_vs_primary` 加速比/提升百分比，无数据日补 0；复用后台单 worker + 有界快照，带 `ready/loading/stale/refreshing/as_of/as_of_id/refresh_interval_ms/cache_hit`，支持 `refresh=1`；新增覆盖索引 `idx_sql_records_days`，一次聚合扫描 + 两次按耗时有序索引流式计算每日 P50/P95。
+- 控制台 UI 整体重做（仍为单文件 `web/console.html` 嵌入、无外链资源）：
+  - 一级导航调整为 总览 / 代理控制 / 数据比对 / 查询与分析 / Binlog 同步 / 日志与告警 / 用户管理 / 设置；保留旧 hash 入口（`#analytics`/`#data` 映射到查询与分析的概览/数据列表子视图，`#logs` 映射日志与告警）。
+  - 「查询与分析」合并为共享顶部固定日期/范围与筛选栏的工作区：日期选择（前一天/后一天/今天/昨天/自定义日期）、最近 7/30/365 天/全部、主从视角、延时档位、类型/状态/关键字/归类模式与刷新；顶部 KPI（总数/P50/P95/慢 SQL ≥1s/≥500ms/≥100ms/多表占比）、昨日 vs 今日（按选中日期对比前一日，涨跌用箭头+文字+颜色）、每日执行概览表（点击日期切换全局日期）、概览/慢 SQL 排行/主从耗时比对/耗时趋势/手动执行回放/SQL 数据列表标签页；SQL 详情/复制/回放统一抽屉，嵌入 `servedByFilter`/`readModeQuick`/`dataRange` 等兼容控件。
+  - 数据比对页改为按 `j_*`/`s_*`/`c_*`/`t_*`/`l_*`/`e_*` 等前缀分组的语义化树形视图（`role=tree`、分组折叠/展开全部、搜索、状态 chips 含待处理/运行中、节点内联单表进度与详情、视图跳过无操作、长表名换行不溢出）；全局进度/详情卡片位于正常文档流；保留全部比对/同步/重新同步/导出/待执行 SQL/手动跳过/重试积压/清除错误状态接口语义。
+  - 新增「日志与告警」页（代理事件统计/筛选/搜索/详情抽屉 + Binlog 告警/操作列表）；Binlog 同步页重排为状态条/连接/线程/延迟位点/控制/源设置/事件/日志区；设置页仅保留代理/主库/从库/通用四组，保留密码掩码切换、测试连接、sql_mode 与锁定提示。
+  - 前端统一设计系统（CSS 变量/亮暗主题/响应式 1440/1024/720）、无重复 DOM id、异步接口骨架与短间隔轮询（页面隐藏/切换停止）、`ready=false` 自动收敛、图表使用校验通过的分类色板并提供数据表视图、Esc 关闭抽屉与焦点恢复。
+- 测试与文档：补充 `date`/`days` 单元与集成测试、控制台静态与真实浏览器（Firefox headless BiDi）回归；更新 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README、`docs/ARCHITECTURE.md` 与 CHANGELOG；版本号保持不变。
+
 - 新增 `yesterday` 时间范围与本地自然日边界：`today`/`yesterday` 按服务器本地时区换算为 UTC `ts >= ? AND ts < ?`（覆盖 CST 00:00–08:00 记录），`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/compare`、`/api/analysis/compare/export.csv`、`/api/analysis/export.json`、`/api/analysis/timeseries`、`/api/analysis/timeseries/samples`、`/api/analysis/manual/runs` 均支持；默认范围仍为今天。
 - 新增 `GET /api/analysis/day-compare` 昨日 vs 今日对比接口：返回本地日期标签、主库/从库两侧 `total/sum_ms/avg_ms/p50_ms/p95_ms/max_ms/success/status_counts`、慢 SQL 计数与占比（≥100ms/≥500ms/≥1s）、昨日→今日绝对变化/百分比/方向（避免除零，`baseline_zero`），以及 Wodenbase vs MySQL 的 `speedup`/`improvement_pct`（今日、昨日及变化）；无效日期或无数据返回 0；数据分析页新增「昨日 vs 今日」卡片。
 - 延时分析增强：`SqlAnalysis` 增加 `sum_ms`/`avg_ms` 与六档细粒度分桶（`lt100ms`/`ms100_500ms`/`ms500_1s`/`s1_5`/`s5_10`/`gte10s`，保留 `ms100_1s` 等旧 key，新增 `ge100ms`/`ge500ms`/`ge1000ms`）；`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/export.json`、`/api/analysis/compare` 支持 `latency_bucket`（`lt100ms`/`ms100_500`/`ms500_1s`/`ge100ms`/`ge500ms`/`ge1000ms`）、`min_ms`/`max_ms`、`side=primary|replica`，兼容 `duration`/`replica_duration`；数据列表与分析页新增快速筛选并随导出携带；筛选作用于统计、Top 慢 SQL、分页与导出。

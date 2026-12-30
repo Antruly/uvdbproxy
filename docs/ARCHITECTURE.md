@@ -38,6 +38,6 @@
 - 结果对比：内容、行数、排序差异、affected_rows
 - 读策略：`read_mode=primary|replica|race`（主库读/从库读/主从竞速；锁定或代理关闭时强制主库）
 - 配置存储：管理员哈希、代理用户、主库/从库、监听、模式、读策略
-- 控制台：初始化、登录、控制、SQL 数据、分析
+- 控制台：初始化、登录、总览/代理控制、数据比对树形视图、查询与分析（日期/范围联动）、Binlog 同步、日志与告警、用户、设置四组
 - SQL 计时：有界队列、独立 worker、批量 SQLite（含 `served_by` 返回来源字段）
-- 分析查询：dashboard 独立后台单 worker + 有界快照缓存（stale-while-revalidate / single-flight），分析只读连接与列表读连接分离，SQLite 进度超时/取消保护；详见 [`docs/ANALYTICS.md`](ANALYTICS.md)
+- 分析查询：dashboard 独立后台单 worker + 有界快照缓存（stale-while-revalidate / single-flight），分析只读连接与列表读连接分离，SQLite 进度超时/取消保护；支持本地自然日 `date=YYYY-MM-DD` 与 `/api/analysis/days` 每日概览（覆盖索引单次聚合 + 有序索引流式分位）；详见 [`docs/ANALYTICS.md`](ANALYTICS.md)

@@ -894,6 +894,11 @@ bool SqlStore::ensure_schema(sqlite3* db, std::string* err) {
       "ON sql_records(replica_ms, id, ts);"
       "CREATE INDEX IF NOT EXISTS idx_sql_records_analytics_replica "
       "ON sql_records(ts, status, kind, table_count, replica_ms);"
+      // Covering index for per-day rollups (GET /api/analysis/days): the
+      // aggregate pass reads ts/mysql_ms/replica_ms/status without touching
+      // the wide SQL/error columns.
+      "CREATE INDEX IF NOT EXISTS idx_sql_records_days "
+      "ON sql_records(ts, mysql_ms, replica_ms, status);"
       "CREATE TABLE IF NOT EXISTS manual_sql_runs ("
       "id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "ts TEXT NOT NULL,"
@@ -1218,7 +1223,17 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
   };
   if (with_filters) {
     std::string filter_lower, filter_upper;
-    if (time_range_bound(filter.range, &filter_lower, &filter_upper)) {
+    if (!filter.date.empty()) {
+      // An explicit local calendar day takes priority over range. An invalid
+      // date matches nothing rather than silently widening to all records.
+      if (SqlStore::local_date_bounds_for_date(filter.date, &filter_lower,
+                                               &filter_upper, nullptr)) {
+        add("ts >= ?", filter_lower);
+        add("ts < ?", filter_upper);
+      } else {
+        add_raw("1=0");
+      }
+    } else if (time_range_bound(filter.range, &filter_lower, &filter_upper)) {
       add("ts >= ?", filter_lower);
       if (!filter_upper.empty()) add("ts < ?", filter_upper);
     }
@@ -2417,6 +2432,223 @@ bool SqlStore::analyze_filtered(const SqlQueryFilter& filter, SqlAnalysis* out,
                         include_top_slow, analysis_timeout_ms_.load());
 }
 
+bool SqlStore::analyze_days(const std::string& from_date,
+                            const std::string& to_date,
+                            std::vector<SqlDaySummary>* out,
+                            std::string* err) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (err != nullptr) err->clear();
+  if (from_date.size() != 10 || to_date.size() != 10 || from_date > to_date) {
+    if (err != nullptr) *err = "invalid day range";
+    return false;
+  }
+  // Resolve inclusive local-day bounds. At most 31 days per request.
+  std::vector<std::string> dates, lowers, uppers;
+  auto next_date = [](const std::string& d) -> std::string {
+    std::tm tm{};
+    tm.tm_year = std::atoi(d.substr(0, 4).c_str()) - 1900;
+    tm.tm_mon = std::atoi(d.substr(5, 2).c_str()) - 1;
+    tm.tm_mday = std::atoi(d.substr(8, 2).c_str()) + 1;
+    tm.tm_isdst = -1;
+    if (std::mktime(&tm) == static_cast<std::time_t>(-1)) return std::string();
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
+    return std::string(buf);
+  };
+  std::string cur = from_date;
+  for (int guard = 0; guard <= 31; ++guard) {
+    std::string lo, hi, norm;
+    if (!SqlStore::local_date_bounds_for_date(cur, &lo, &hi, &norm)) {
+      if (err != nullptr) *err = "invalid date: " + cur;
+      return false;
+    }
+    dates.push_back(norm);
+    lowers.push_back(lo);
+    uppers.push_back(hi);
+    if (norm == to_date) break;
+    if (dates.size() >= 31) {
+      if (err != nullptr) *err = "date range too large (max 31 days)";
+      return false;
+    }
+    cur = next_date(norm);
+    if (cur.empty()) {
+      if (err != nullptr) *err = "invalid date range";
+      return false;
+    }
+  }
+  if (dates.empty() || dates.back() != to_date) {
+    if (err != nullptr) *err = "invalid day range";
+    return false;
+  }
+  const std::size_t n = dates.size();
+  std::vector<SqlDaySummary> result(n);
+  for (std::size_t i = 0; i < n; ++i) result[i].date = dates[i];
+
+  std::lock_guard<std::mutex> lock(analysis_mu_);
+  sqlite3* db = analysis_db_;
+  if (db == nullptr) {
+    if (err != nullptr) *err = "sqlite store is not open";
+    return false;
+  }
+  analysis_cancel_.store(false);
+  ReadProgressGuard progress(db, analysis_timeout_ms_.load(), &analysis_cancel_);
+  auto fail_error = [&](const char* what) {
+    if (err != nullptr) {
+      *err = progress.expired() || progress.cancelled()
+                 ? progress.error(what)
+                 : sqlite3_errmsg(db);
+    }
+  };
+  auto find_day = [&](const std::string& ts) -> int {
+    int lo = 0;
+    int hi = static_cast<int>(n) - 1;
+    while (lo <= hi) {
+      const int mid = lo + (hi - lo) / 2;
+      if (ts < lowers[static_cast<std::size_t>(mid)]) {
+        hi = mid - 1;
+      } else if (ts >= uppers[static_cast<std::size_t>(mid)]) {
+        lo = mid + 1;
+      } else {
+        return mid;
+      }
+    }
+    return -1;
+  };
+  auto fine_bucket = [](uint64_t ms) -> int {
+    if (ms < 100) return 0;
+    if (ms < 500) return 1;
+    if (ms < 1000) return 2;
+    if (ms < 5000) return 3;
+    if (ms < 10000) return 4;
+    return 5;
+  };
+
+  // Pass 1: one covering-index scan for counts/sums/buckets/status/max for
+  // every requested day.
+  {
+    const std::string sql =
+        "SELECT ts, mysql_ms, replica_ms, CASE status "
+        "WHEN 'success' THEN 0 WHEN 'inconsistent' THEN 1 "
+        "WHEN 'row_order' THEN 2 WHEN 'error' THEN 3 "
+        "WHEN 'skipped' THEN 4 WHEN 'tolerated' THEN 5 ELSE -1 END "
+        "FROM sql_records INDEXED BY idx_sql_records_days "
+        "WHERE ts >= ? AND ts < ? ORDER BY ts";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      fail_error("days aggregate prepare");
+      return false;
+    }
+    bind_text(st, 1, lowers.front());
+    bind_text(st, 2, uppers.back());
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+      const std::string ts = column_text(st, 0);
+      const uint64_t mysql_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(st, 1));
+      const uint64_t replica_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(st, 2));
+      const int status = sqlite3_column_int(st, 3);
+      const int idx = find_day(ts);
+      if (idx < 0) continue;
+      SqlDaySummary& d = result[static_cast<std::size_t>(idx)];
+      ++d.total;
+      d.sum_ms += mysql_ms;
+      if (mysql_ms > d.max_ms) d.max_ms = mysql_ms;
+      ++d.duration_buckets_fine[fine_bucket(mysql_ms)];
+      if (status >= 0 && status < 6) ++d.status_counts[status];
+      d.replica_sum_ms += replica_ms;
+      if (replica_ms > d.replica_max_ms) d.replica_max_ms = replica_ms;
+      ++d.replica_duration_buckets_fine[fine_bucket(replica_ms)];
+    }
+    if (rc != SQLITE_DONE) {
+      fail_error("days aggregate");
+      sqlite3_finalize(st);
+      return false;
+    }
+    sqlite3_finalize(st);
+  }
+
+  // Pass 2/3: nearest-rank p50/p95 per day. Stream the ms-ordered covering
+  // indexes (no per-day vectors / no large allocations) and record the value
+  // when each day's rank is reached.
+  auto percentiles_for = [&](const std::string& metric,
+                             const std::string& index_name,
+                             bool replica) -> bool {
+    struct State {
+      uint64_t r50 = 0;
+      uint64_t r95 = 0;
+      uint64_t seen = 0;
+      bool has50 = false;
+      bool has95 = false;
+    };
+    std::vector<State> states(n);
+    std::size_t remaining = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const uint64_t total = result[i].total;
+      if (total == 0) {
+        states[i].has50 = states[i].has95 = true;
+        continue;
+      }
+      states[i].r50 = (total * 50 + 99) / 100;
+      states[i].r95 = (total * 95 + 99) / 100;
+      if (states[i].r50 == 0) states[i].r50 = 1;
+      if (states[i].r95 == 0) states[i].r95 = 1;
+      ++remaining;
+    }
+    if (remaining == 0) return true;
+    const std::string sql =
+        std::string("SELECT ts, ") + metric +
+        " FROM sql_records INDEXED BY " + index_name +
+        " WHERE ts >= ? AND ts < ? ORDER BY " + metric + " ASC";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      fail_error("days percentile prepare");
+      return false;
+    }
+    bind_text(st, 1, lowers.front());
+    bind_text(st, 2, uppers.back());
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+      const std::string ts = column_text(st, 0);
+      const uint64_t ms =
+          static_cast<uint64_t>(sqlite3_column_int64(st, 1));
+      const int idx = find_day(ts);
+      if (idx < 0) continue;
+      State& s = states[static_cast<std::size_t>(idx)];
+      if (s.has50 && s.has95) continue;
+      ++s.seen;
+      SqlDaySummary& d = result[static_cast<std::size_t>(idx)];
+      if (!s.has50 && s.seen == s.r50) {
+        if (replica) d.replica_p50_ms = ms;
+        else d.p50_ms = ms;
+        s.has50 = true;
+      }
+      if (!s.has95 && s.seen == s.r95) {
+        if (replica) d.replica_p95_ms = ms;
+        else d.p95_ms = ms;
+        s.has95 = true;
+      }
+      if (s.has50 && s.has95) {
+        if (--remaining == 0) break;
+      }
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+      fail_error("days percentile");
+      sqlite3_finalize(st);
+      return false;
+    }
+    sqlite3_finalize(st);
+    return true;
+  };
+  if (!percentiles_for("mysql_ms", "idx_sql_records_ms_id_ts", false) ||
+      !percentiles_for("replica_ms", "idx_sql_records_replica_ms_id_ts", true)) {
+    return false;
+  }
+  *out = std::move(result);
+  return true;
+}
+
 void SqlStore::cancel_analysis() { analysis_cancel_.store(true); }
 
 void SqlStore::set_analysis_timeout_ms(int ms) {
@@ -2553,6 +2785,7 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
   qf.status = filter.status;
   qf.q = filter.q;
   qf.range = filter.range;
+  qf.date = filter.date;
   qf.group_key = filter.group_key;
   WhereClause where = build_where(qf, true, "");
   auto add = [&](const std::string& cond) {
@@ -2761,6 +2994,7 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
 
   SqlQueryFilter qf;
   qf.range = filter.range;
+  qf.date = filter.date;
   qf.q = filter.q;
   WhereClause where = build_where(qf, true, "");
   std::vector<std::string> bind;
@@ -2881,6 +3115,7 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
   uint64_t span = filter.bucket > 0 ? filter.bucket : 1;
   SqlQueryFilter qf;
   qf.range = filter.range;
+  qf.date = filter.date;
   qf.q = filter.q;
   WhereClause where = build_where(qf, true, "");
   std::vector<std::string> bind;
@@ -3194,6 +3429,14 @@ ManualSqlRun read_manual_run_row(sqlite3_stmt* st) {
 bool SqlStore::list_manual_runs(const std::string& range, int limit, int offset,
                                 std::vector<ManualSqlRun>* out, int64_t* total,
                                 std::string* err) {
+  return list_manual_runs_dated(range, "", limit, offset, out, total, err);
+}
+
+bool SqlStore::list_manual_runs_dated(const std::string& range,
+                                      const std::string& date, int limit,
+                                      int offset,
+                                      std::vector<ManualSqlRun>* out,
+                                      int64_t* total, std::string* err) {
   if (out == nullptr) return false;
   out->clear();
   if (total != nullptr) *total = 0;
@@ -3207,7 +3450,12 @@ bool SqlStore::list_manual_runs(const std::string& range, int limit, int offset,
   if (offset < 0) offset = 0;
   WhereClause w;
   std::string bound, upper_bound;
-  if (time_range_bound(range, &bound, &upper_bound)) {
+  if (!date.empty() && SqlStore::local_date_bounds_for_date(
+                           date, &bound, &upper_bound, nullptr)) {
+    w.sql = "ts >= ? AND ts < ?";
+    w.args.push_back(bound);
+    w.args.push_back(upper_bound);
+  } else if (time_range_bound(range, &bound, &upper_bound)) {
     w.sql = "ts >= ?";
     w.args.push_back(bound);
     if (!upper_bound.empty()) {

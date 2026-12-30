@@ -86,6 +86,9 @@ struct SqlQueryFilter {
   // Time window: today | yesterday | 24h | 7d | 30d | 365d | all
   // (empty = no time filter). today/yesterday use local-day boundaries.
   std::string range;
+  // Optional local-server-timezone calendar day (YYYY-MM-DD). When set it
+  // overrides `range` and selects [date 00:00, next day 00:00) local time.
+  std::string date;
   // Optional explicit UTC time window [time_from_utc, time_to_utc); used by
   // day-compare and callers that already resolved local-day boundaries.
   std::string time_from_utc;
@@ -149,6 +152,8 @@ struct SqlAnalysis {
 
 struct SqlCompareFilter {
   std::string range;
+  // Optional local calendar day (YYYY-MM-DD); overrides `range` when set.
+  std::string date;
   std::string kind;
   std::string status;
   std::string q;
@@ -188,6 +193,8 @@ struct SqlComparePage {
 
 struct SqlTimeseriesFilter {
   std::string range;
+  // Optional local calendar day (YYYY-MM-DD); overrides `range` when set.
+  std::string date;
   std::vector<std::string> kinds;  // empty = all
   std::string status;              // "" or one/comma-separated statuses
   std::string q;
@@ -200,6 +207,23 @@ struct SqlTimeseriesFilter {
   // time mode in addition to `range`.
   int64_t from_sec = 0;
   int64_t to_sec = 0;
+};
+
+// Per-local-day aggregate used by GET /api/analysis/days.
+struct SqlDaySummary {
+  std::string date;
+  uint64_t total = 0;
+  uint64_t sum_ms = 0;
+  uint64_t p50_ms = 0;
+  uint64_t p95_ms = 0;
+  uint64_t max_ms = 0;
+  uint64_t replica_sum_ms = 0;
+  uint64_t replica_p50_ms = 0;
+  uint64_t replica_p95_ms = 0;
+  uint64_t replica_max_ms = 0;
+  uint64_t duration_buckets_fine[6] = {0, 0, 0, 0, 0, 0};
+  uint64_t replica_duration_buckets_fine[6] = {0, 0, 0, 0, 0, 0};
+  uint64_t status_counts[6] = {0, 0, 0, 0, 0, 0};
 };
 
 struct SqlTimeseriesAggRow {
@@ -272,6 +296,11 @@ class SqlStore {
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err,
                int per_sql_limit = 0, bool group_sql = false);
+  // One-pass-per-metric inclusive local-day summaries for [from_date,to_date].
+  // Dates are "YYYY-MM-DD" in the server's local timezone; every date in the
+  // range gets an entry (all-zero when there are no matching rows).
+  bool analyze_days(const std::string& from_date, const std::string& to_date,
+                    std::vector<SqlDaySummary>* out, std::string* err);
   bool analyze_filtered(const SqlQueryFilter& filter, SqlAnalysis* out,
                         std::string* err, int top_limit = 10,
                         bool include_top_slow = true);
@@ -329,6 +358,12 @@ class SqlStore {
   bool list_manual_runs(const std::string& range, int limit, int offset,
                         std::vector<ManualSqlRun>* out, int64_t* total,
                         std::string* err);
+  // Same as list_manual_runs, but a non-empty local date (YYYY-MM-DD)
+  // overrides `range` and selects that calendar day.
+  bool list_manual_runs_dated(const std::string& range, const std::string& date,
+                              int limit, int offset,
+                              std::vector<ManualSqlRun>* out, int64_t* total,
+                              std::string* err);
   bool get_manual_run(int64_t id, ManualSqlRun* out, std::string* err);
   // Backlog of statements that reached MySQL while the replica was locked or
   // failed. All statement kinds are included so replay can run in exact order:

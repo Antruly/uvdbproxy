@@ -534,6 +534,13 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_analysis_day_compare(req, resp);
   });
+  server_->get("/api/analysis/days", [this](uvcpp::uvcpp_http_request& req,
+                                             uvcpp::uvcpp_http_response& resp,
+                                             uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_analysis_days(req, resp);
+  });
   server_->get("/api/analysis/compare", [this](uvcpp::uvcpp_http_request& req,
                                                 uvcpp::uvcpp_http_response& resp,
                                                 uvcpp::uvcpp_tcp_client*) {
@@ -3285,6 +3292,7 @@ std::string compare_row_to_json(const SqlCompareRow& row) {
 SqlCompareFilter parse_compare_filter(const std::string& url) {
   SqlCompareFilter f;
   f.range = normalize_time_range(url_decode(query_value(url, "range", "today")), "today");
+  f.date = url_decode(query_value(url, "date", ""));
   f.kind = url_decode(query_value(url, "kind", ""));
   f.status = url_decode(query_value(url, "status", ""));
   f.q = url_decode(query_value(url, "q", ""));
@@ -3338,7 +3346,7 @@ SqlCompareFilter parse_compare_filter(const std::string& url) {
 
 std::string compare_filter_key(const SqlCompareFilter& f) {
   std::ostringstream os;
-  os << f.range << "|" << f.kind << "|" << f.status << "|" << f.q << "|"
+  os << f.range << "|" << f.date << "|" << f.kind << "|" << f.status << "|" << f.q << "|"
      << f.faster << "|" << f.latency_basis << "|" << f.min_pct << "|"
      << f.min_diff_ms << "|" << f.min_ms << "|" << f.max_ms << "|"
      << f.per_sql_limit << "|" << (f.group_sql ? "1" : "0") << "|"
@@ -3350,6 +3358,7 @@ std::string compare_filter_key(const SqlCompareFilter& f) {
 SqlTimeseriesFilter parse_timeseries_filter(const std::string& url, bool* id_mode) {
   SqlTimeseriesFilter f;
   f.range = normalize_time_range(url_decode(query_value(url, "range", "today")), "today");
+  f.date = url_decode(query_value(url, "date", ""));
   const std::string kinds = url_decode(query_value(url, "kinds", ""));
   if (!kinds.empty()) {
     std::string cur;
@@ -3391,7 +3400,7 @@ SqlTimeseriesFilter parse_timeseries_filter(const std::string& url, bool* id_mod
 
 std::string timeseries_filter_key(const SqlTimeseriesFilter& f) {
   std::ostringstream os;
-  os << f.range << "|" << f.status << "|" << f.q << "|" << f.metric << "|"
+  os << f.range << "|" << f.date << "|" << f.status << "|" << f.q << "|" << f.metric << "|"
      << (f.id_mode ? "id" : "time") << "|" << f.bucket << "|" << f.min_ms
      << "|" << f.max_ms << "|" << f.from_sec << "|" << f.to_sec << "|";
   for (const std::string& k : f.kinds) os << k << ",";
@@ -3412,6 +3421,24 @@ std::string normalize_time_range(const std::string& raw, const std::string& def)
   }
   return def;
 }
+
+enum class DateParamResult { kAbsent, kValid, kInvalid };
+
+// Parses the optional ?date=YYYY-MM-DD parameter using server-local calendar
+// days. Unknown/invalid values are reported so callers can return HTTP 400.
+DateParamResult parse_optional_date(const std::string& url,
+                                    std::string* normalized) {
+  if (normalized != nullptr) normalized->clear();
+  const std::string raw = url_decode(query_value(url, "date", ""));
+  if (raw.empty()) return DateParamResult::kAbsent;
+  std::string lower, upper, norm;
+  if (!SqlStore::local_date_bounds_for_date(raw, &lower, &upper, &norm)) {
+    return DateParamResult::kInvalid;
+  }
+  if (normalized != nullptr) *normalized = norm;
+  return DateParamResult::kValid;
+}
+
 }  // namespace
 
 
@@ -3517,6 +3544,7 @@ std::string build_analysis_payload(const SqlQueryFilter& filter, int top_limit,
       a.total > 0 ? static_cast<double>(a.sum_ms) / a.total : 0.0;
   std::ostringstream os;
   os << "{\"ok\":true,\"range\":" << json_quote(filter.range)
+     << ",\"date\":" << json_quote(filter.date)
      << ",\"side\":" << json_quote(side)
      << ",\"latency_bucket\":" << json_quote(filter.latency_bucket)
      << ",\"min_ms\":" << filter.min_ms
@@ -3555,6 +3583,7 @@ std::string build_compare_payload(const SqlCompareFilter& filter,
                                   int64_t max_id, const SqlComparePage& page) {
   std::ostringstream os;
   os << "{\"ok\":true,\"cache_hit\":false,\"max_id\":" << max_id
+     << ",\"date\":" << json_quote(filter.date)
      << ",\"total\":" << page.total << ",\"limit\":" << filter.limit
      << ",\"offset\":" << filter.offset
      << ",\"per_sql_limit\":" << filter.per_sql_limit
@@ -3575,6 +3604,7 @@ std::string build_sql_page_payload(const SqlQueryFilter& filter,
   const std::string side = filter.latency_side == "replica" ? "replica"
                                                              : "primary";
   os << "{\"ok\":true,\"range\":" << json_quote(filter.range)
+     << ",\"date\":" << json_quote(filter.date)
      << ",\"side\":" << json_quote(side)
      << ",\"latency_bucket\":" << json_quote(filter.latency_bucket)
      << ",\"min_ms\":" << filter.min_ms
@@ -3844,6 +3874,102 @@ std::string shift_date_string(const std::string& date, int days) {
   return std::string(buf);
 }
 
+DaySideStats day_side_stats_from_summary(const SqlDaySummary& s,
+                                         bool replica) {
+  DaySideStats out;
+  out.total = s.total;
+  out.sum_ms = replica ? s.replica_sum_ms : s.sum_ms;
+  out.p50_ms = replica ? s.replica_p50_ms : s.p50_ms;
+  out.p95_ms = replica ? s.replica_p95_ms : s.p95_ms;
+  out.max_ms = replica ? s.replica_max_ms : s.max_ms;
+  const uint64_t* fine = replica ? s.replica_duration_buckets_fine
+                                 : s.duration_buckets_fine;
+  for (int i = 0; i < 6; ++i) {
+    out.fine[i] = fine[i];
+    out.status[i] = s.status_counts[i];
+  }
+  return out;
+}
+
+void append_days_entry_json(std::ostringstream& os, const std::string& date,
+                            const SqlDaySummary* summary) {
+  SqlDaySummary zero;
+  zero.date = date;
+  const SqlDaySummary& s = summary != nullptr ? *summary : zero;
+  const DaySideStats p = day_side_stats_from_summary(s, false);
+  const DaySideStats r = day_side_stats_from_summary(s, true);
+  const uint64_t ge100 = p.fine[1] + p.fine[2] + p.fine[3] + p.fine[4] + p.fine[5];
+  const uint64_t ge500 = p.fine[2] + p.fine[3] + p.fine[4] + p.fine[5];
+  const uint64_t ge1000 = p.fine[3] + p.fine[4] + p.fine[5];
+  const double p_avg = p.total > 0 ? static_cast<double>(p.sum_ms) / p.total : 0.0;
+  auto pct = [&](uint64_t n) {
+    return p.total > 0 ? static_cast<double>(n) * 100.0 / p.total : 0.0;
+  };
+  os << "{\"date\":" << json_quote(date)
+     << ",\"total\":" << p.total
+     << ",\"sum_ms\":" << p.sum_ms
+     << ",\"avg_ms\":" << fmt_fixed2(p_avg)
+     << ",\"p50_ms\":" << p.p50_ms
+     << ",\"p95_ms\":" << p.p95_ms
+     << ",\"max_ms\":" << p.max_ms
+     << ",\"success\":" << p.status[0]
+     << ",\"success_pct\":" << fmt_fixed2(pct(p.status[0]))
+     << ",\"status_counts\":";
+  append_status_counts_json(os, p.status);
+  os << ",\"slow\":{\"ge100ms\":" << ge100
+     << ",\"ge500ms\":" << ge500
+     << ",\"ge1000ms\":" << ge1000 << "}"
+     << ",\"slow_pct\":{\"ge100ms\":" << fmt_fixed2(pct(ge100))
+     << ",\"ge500ms\":" << fmt_fixed2(pct(ge500))
+     << ",\"ge1000ms\":" << fmt_fixed2(pct(ge1000)) << "}"
+     << ",\"slow_ge100ms\":" << ge100
+     << ",\"slow_ge500ms\":" << ge500
+     << ",\"slow_ge1000ms\":" << ge1000
+     << ",\"slow_pct_ge100ms\":" << fmt_fixed2(pct(ge100))
+     << ",\"slow_pct_ge500ms\":" << fmt_fixed2(pct(ge500))
+     << ",\"slow_pct_ge1000ms\":" << fmt_fixed2(pct(ge1000))
+     << ",\"primary\":";
+  append_day_side_json(os, p);
+  os << ",\"replica\":";
+  append_day_side_json(os, r);
+  os << ",\"replica_vs_primary\":";
+  append_replica_vs_primary_day(os, p, r);
+  os << "}";
+}
+
+std::string build_days_payload(const std::string& from_date,
+                               const std::string& to_date,
+                               const std::vector<SqlDaySummary>& summaries) {
+  std::size_t idx = 0;
+  std::string cur = from_date;
+  std::ostringstream os;
+  os << "{\"ok\":true,\"from\":" << json_quote(from_date)
+     << ",\"to\":" << json_quote(to_date) << ",\"days\":[";
+  bool first = true;
+  for (int guard = 0; guard < 32 && !cur.empty(); ++guard) {
+    if (!first) os << ",";
+    first = false;
+    const SqlDaySummary* found = nullptr;
+    if (idx < summaries.size() && summaries[idx].date == cur) {
+      found = &summaries[idx++];
+    } else {
+      for (const auto& sm : summaries) {
+        if (sm.date == cur) {
+          found = &sm;
+          break;
+        }
+      }
+    }
+    append_days_entry_json(os, cur, found);
+    if (cur == to_date) break;
+    const std::string next = shift_date_string(cur, 1);
+    if (next.empty()) break;
+    cur = next;
+  }
+  os << "]}";
+  return os.str();
+}
+
 void parse_latency_filter_params(const std::string& url, SqlQueryFilter* filter) {
   std::string side = url_decode(query_value(url, "latency_side", ""));
   if (side.empty()) side = url_decode(query_value(url, "side", "primary"));
@@ -4047,6 +4173,17 @@ std::string Dashboard::run_bg_job(const BgJob& job, std::string* error,
     it->second.json = os.str();
     return it->second.json;
   }
+  if (job.type == BgJobType::kDays) {
+    std::vector<SqlDaySummary> days;
+    std::string err;
+    if (!store->analyze_days(job.from_date, job.to_date, &days, &err)) {
+      if (error != nullptr) *error = err.empty() ? "days analysis failed" : err;
+      return std::string();
+    }
+    if (max_id != nullptr) *max_id = store->max_record_id();
+    if (as_of != nullptr) *as_of = iso8601_now();
+    return build_days_payload(job.from_date, job.to_date, days);
+  }
   // Day compare: target date (default local today) vs previous local day.
   std::string t_date, b_date, t_lower, t_upper, b_lower, b_upper;
   if (!job.target_date.empty()) {
@@ -4186,7 +4323,9 @@ void Dashboard::analysis_worker_loop() {
                             ? "sql-list"
                             : (job.type == BgJobType::kTimeseries
                                    ? "timeseries"
-                                   : "day-compare")));
+                                   : (job.type == BgJobType::kDays
+                                          ? "days"
+                                          : "day-compare"))));
       std::fprintf(stderr,
                    "[dashboard-analytics] slow job=%s range=%s elapsed_ms=%lld "
                    "as_of_id=%lld ok=%d\n",
@@ -4311,6 +4450,9 @@ Dashboard::BgFetchResult Dashboard::fetch_bg_result(const BgJob& job,
         << job.ts_filter.bucket
         << ",\"max_id\":0,\"truncated\":false,\"points\":[]}";
     skeleton = tos.str();
+  } else if (job.type == BgJobType::kDays) {
+    skeleton = build_days_payload(job.from_date, job.to_date,
+                                  std::vector<SqlDaySummary>());
   } else {
     std::string tdate, bdate, tl, tu, bl, bu;
     if (!job.target_date.empty()) {
@@ -4336,6 +4478,14 @@ Dashboard::BgFetchResult Dashboard::fetch_bg_result(const BgJob& job,
 void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
                           uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   if (store == nullptr || !store->is_open()) {
     send_json(resp, 200,
               "{\"ok\":true,\"total\":0,\"limit\":50,\"offset\":0,"
@@ -4361,11 +4511,13 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
   filter.group_key = url_decode(query_value(req.url, "group_key", ""));
   filter.range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  filter.date = filter_date;
   parse_latency_filter_params(req.url, &filter);
   const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
                              query_u64(req.url, "force_refresh", 0) != 0;
   std::ostringstream key_os;
-  key_os << "sqllist|" << filter.range << "|" << filter.latency_side << "|"
+  key_os << "sqllist|" << filter.range << "|" << filter.date << "|"
+         << filter.latency_side << "|"
          << filter.latency_bucket << "|" << filter.min_ms << "|"
          << filter.max_ms << "|" << filter.kind << "|" << filter.status << "|"
          << filter.served_by << "|" << filter.table_scope << "|"
@@ -4389,8 +4541,17 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   const std::string range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   SqlQueryFilter filter;
   filter.range = range;
+  filter.date = filter_date;
   filter.kind = url_decode(query_value(req.url, "kind", ""));
   filter.status = url_decode(query_value(req.url, "status", ""));
   filter.served_by = url_decode(query_value(req.url, "served_by", ""));
@@ -4411,7 +4572,7 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   const std::string side =
       filter.latency_side == "replica" ? "replica" : "primary";
   std::ostringstream key_os;
-  key_os << "analysis|" << range << "|" << side << "|"
+  key_os << "analysis|" << range << "|" << filter.date << "|" << side << "|"
          << filter.latency_bucket << "|" << filter.min_ms << "|"
          << filter.max_ms << "|" << filter.kind << "|" << filter.status << "|"
          << filter.served_by << "|" << filter.table_scope << "|"
@@ -4506,14 +4667,108 @@ void Dashboard::route_analysis_day_compare(uvcpp::uvcpp_http_request& req,
   send_json(resp, r.status, r.body, "");
 }
 
+void Dashboard::route_analysis_days(uvcpp::uvcpp_http_request& req,
+                                    uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string today;
+  if (!SqlStore::local_date_bounds_utc(0, nullptr, nullptr, &today)) {
+    send_json(resp, 500,
+              "{\"ok\":false,\"error\":\"无法解析本地日期\"}", "");
+    return;
+  }
+  auto parse_day = [](const std::string& raw, std::string* out) -> bool {
+    if (raw.empty()) return false;
+    std::string lo, hi, norm;
+    if (!SqlStore::local_date_bounds_for_date(raw, &lo, &hi, &norm)) {
+      return false;
+    }
+    *out = norm;
+    return true;
+  };
+  const std::string from_raw = url_decode(query_value(req.url, "from", ""));
+  const std::string to_raw = url_decode(query_value(req.url, "to", ""));
+  std::string to_date, from_date;
+  if (!to_raw.empty()) {
+    if (!parse_day(to_raw, &to_date)) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"to 参数无效，格式必须为 YYYY-MM-DD\"}",
+                "");
+      return;
+    }
+  } else {
+    to_date = today;
+  }
+  if (!from_raw.empty()) {
+    if (!parse_day(from_raw, &from_date)) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"from 参数无效，格式必须为 YYYY-MM-DD\"}",
+                "");
+      return;
+    }
+  } else {
+    from_date = shift_date_string(to_date, -6);
+  }
+  if (from_date.empty() || to_date.empty() || from_date > to_date) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"from 必须不晚于 to\"}", "");
+    return;
+  }
+  // Count inclusive days and enforce the 31-day ceiling.
+  int day_count = 0;
+  std::string cur = from_date;
+  while (!cur.empty() && cur <= to_date) {
+    ++day_count;
+    if (cur == to_date) break;
+    if (day_count >= 31) {
+      send_json(resp, 400,
+                "{\"ok\":false,\"error\":\"日期范围过大，最多 31 天\"}", "");
+      return;
+    }
+    cur = shift_date_string(cur, 1);
+  }
+  if (day_count > 31 || cur.empty()) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"日期范围过大，最多 31 天\"}", "");
+    return;
+  }
+  if (store == nullptr || !store->is_open()) {
+    const std::string body = decorate_meta(
+        build_days_payload(from_date, to_date,
+                           std::vector<SqlDaySummary>()),
+        true, false, false, false, false, "", 0, 0, "", true);
+    send_json(resp, 200, body, "");
+    return;
+  }
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  BgJob job;
+  job.type = BgJobType::kDays;
+  job.key = "days|" + from_date + "|" + to_date;
+  job.range = "days";
+  job.from_date = from_date;
+  job.to_date = to_date;
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
+}
+
 void Dashboard::route_analysis_compare(uvcpp::uvcpp_http_request& req,
                                        uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   if (store == nullptr || !store->is_open()) {
     send_json(resp, 200, "{\"ok\":true,\"total\":0,\"records\":[],\"cache_hit\":false}", "");
     return;
   }
-  const SqlCompareFilter filter = parse_compare_filter(req.url);
+  SqlCompareFilter filter = parse_compare_filter(req.url);
+  filter.date = filter_date;
   const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
                              query_u64(req.url, "force_refresh", 0) != 0;
   BgJob job;
@@ -4530,10 +4785,20 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
                                               uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   std::string body;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   std::string out_range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  if (!filter_date.empty()) out_range = filter_date;
   if (store != nullptr && store->is_open()) {
     SqlCompareFilter filter = parse_compare_filter(req.url);
+    filter.date = filter_date;
     filter.limit = 5000;
     filter.offset = 0;
     // CSV export always writes per-record rows; a grouped view must not turn
@@ -4589,8 +4854,17 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
   }
   const std::string range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  std::string export_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &export_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   SqlQueryFilter export_filter;
   export_filter.range = range;
+  export_filter.date = export_date;
   export_filter.kind = url_decode(query_value(req.url, "kind", ""));
   export_filter.status = url_decode(query_value(req.url, "status", ""));
   export_filter.served_by = url_decode(query_value(req.url, "served_by", ""));
@@ -4779,6 +5053,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
      << ",\"proxy_version\":\"0.2.45\""
      << ",\"generated_at\":" << json_quote(iso_buf)
      << ",\"range\":" << json_quote(range)
+     << ",\"date\":" << json_quote(export_date)
      << ",\"notes\":["
      << json_quote("本文件由 uvdbproxy 数据分析模块导出，用于排查 Wodenbase 慢 SQL、主从执行差异与问题 SQL。") << ","
      << json_quote("analysis 为区间内主库/从库基本分析汇总及 Top 慢 SQL；wodenbase_slow 提供按从库耗时、主从耗时差排序及问题状态的候选 SQL；schemas 为涉及表的 SHOW CREATE TABLE（含列与索引）。") << ","
@@ -4786,6 +5061,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
      << json_quote("各列表受 meta.limits 限制，meta.totals 给出区间真实命中数；密码类字段不会导出。")
      << "],\"meta\":{"
      << "\"range\":" << json_quote(range)
+     << ",\"date\":" << json_quote(export_date)
      << ",\"side\":"
      << json_quote(export_filter.latency_side == "replica" ? "replica"
                                                            : "primary")
@@ -4941,12 +5217,21 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 void Dashboard::route_analysis_timeseries(uvcpp::uvcpp_http_request& req,
                                           uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   if (store == nullptr || !store->is_open()) {
     send_json(resp, 200, "{\"ok\":true,\"points\":[]}", "");
     return;
   }
   bool id_mode = false;
-  const SqlTimeseriesFilter filter = parse_timeseries_filter(req.url, &id_mode);
+  SqlTimeseriesFilter filter = parse_timeseries_filter(req.url, &id_mode);
+  filter.date = filter_date;
   const std::string inner_key = "ts|" + timeseries_filter_key(filter);
   const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
                              query_u64(req.url, "force_refresh", 0) != 0;
@@ -4965,12 +5250,21 @@ void Dashboard::route_analysis_timeseries(uvcpp::uvcpp_http_request& req,
 void Dashboard::route_analysis_timeseries_samples(uvcpp::uvcpp_http_request& req,
                                                   uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   if (store == nullptr || !store->is_open()) {
     send_json(resp, 200, "{\"ok\":true,\"records\":[]}", "");
     return;
   }
   bool id_mode = false;
-  const SqlTimeseriesFilter filter = parse_timeseries_filter(req.url, &id_mode);
+  SqlTimeseriesFilter filter = parse_timeseries_filter(req.url, &id_mode);
+  filter.date = filter_date;
   const int64_t bucket = static_cast<int64_t>(query_u64(req.url, "key", 0));
   const uint64_t limit = query_u64(req.url, "limit", 50);
   std::vector<SqlRecordRow> rows;
@@ -5026,6 +5320,14 @@ void Dashboard::route_analysis_manual_status(uvcpp::uvcpp_http_request& req,
 void Dashboard::route_analysis_manual_runs(uvcpp::uvcpp_http_request& req,
                                            uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   if (store == nullptr || !store->is_open()) {
     send_json(resp, 200, "{\"ok\":true,\"total\":0,\"records\":[]}", "");
     return;
@@ -5040,7 +5342,8 @@ void Dashboard::route_analysis_manual_runs(uvcpp::uvcpp_http_request& req,
   std::vector<ManualSqlRun> rows;
   int64_t total = 0;
   std::string err;
-  if (!store->list_manual_runs(range, limit, offset, &rows, &total, &err)) {
+  if (!store->list_manual_runs_dated(range, filter_date, limit, offset, &rows,
+                                     &total, &err)) {
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
     return;
   }
@@ -5076,12 +5379,22 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
                                  uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   std::string body;
+  std::string filter_date;
+  const DateParamResult date_res = parse_optional_date(req.url, &filter_date);
+  if (date_res == DateParamResult::kInvalid) {
+    send_json(resp, 400,
+              "{\"ok\":false,\"error\":\"date 参数无效，格式必须为 YYYY-MM-DD\"}",
+              "");
+    return;
+  }
   std::string out_range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  if (!filter_date.empty()) out_range = filter_date;
   if (store != nullptr && store->is_open()) {
     SqlQueryFilter filter;
     filter.limit = 500;
     filter.offset = 0;
+    filter.date = filter_date;
     filter.kind = url_decode(query_value(req.url, "kind", ""));
     filter.status = url_decode(query_value(req.url, "status", ""));
     filter.served_by = url_decode(query_value(req.url, "served_by", ""));

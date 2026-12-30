@@ -1117,6 +1117,187 @@ def test_analytics_features(binary, tmp):
               len(yest_rows),
               "analysis export range=yesterday carries yesterday data")
 
+        # ---- 1b. explicit local calendar day (date=YYYY-MM-DD) ----
+        ymd_yest = yest_date.isoformat()
+        ymd_today = today_date.isoformat()
+        st, _, body = p.http(
+            "GET", "/api/sql?date=%s&range=today&limit=50" % ymd_yest,
+            cookie=cookie)
+        dd = json.loads(body)
+        sqls = set(r["sql"] for r in dd.get("records", []))
+        check(st == 200 and dd.get("date") == ymd_yest and
+              dd.get("total") == len(yest_rows) and
+              sqls == {"SELECT yest_start", "SELECT yest_mid"},
+              "sql date overrides range and uses local day (%s)" % sqls)
+        st, _, body = p.http(
+            "GET", "/api/sql?date=%s&range=yesterday&limit=50" % ymd_today,
+            cookie=cookie)
+        sd = json.loads(body)
+        check(st == 200 and sd.get("date") == ymd_today and
+              sd.get("total") == len(today_rows),
+              "sql cache key distinguishes date values (%s)" %
+              sd.get("total"))
+        st, _, body = p.http(
+            "GET", "/api/analysis?date=%s&range=today" % ymd_yest,
+            cookie=cookie)
+        da = json.loads(body)
+        check(st == 200 and da.get("ready") is True and
+              da.get("date") == ymd_yest and
+              da.get("total") == len(yest_rows),
+              "analysis date overrides range and returns date metadata")
+        # Distinct date values must not collide in the async snapshot cache.
+        st, _, body = p.http(
+            "GET", "/api/analysis?date=%s&range=today" % ymd_today,
+            cookie=cookie)
+        dt = json.loads(body)
+        check(st == 200 and dt.get("ready") is True and
+              dt.get("date") == ymd_today and
+              dt.get("total") == len(today_rows),
+              "analysis cache key distinguishes date values (%s vs %s)" %
+              (da.get("total"), dt.get("total")))
+        st, hdrs, body = p.http(
+            "GET", "/api/sql/export.csv?date=%s&range=today" % ymd_yest,
+            cookie=cookie)
+        txt = body.decode("utf-8", "replace")
+        check(st == 200 and ymd_yest in hdrs.get(
+                  "content-disposition", "") and
+              '"SELECT yest_mid"' in txt and "today_early" not in txt,
+              "sql CSV export supports date")
+        st, hdrs, body = p.http(
+            "GET", "/api/analysis/compare?date=%s" % ymd_yest,
+            cookie=cookie)
+        dcmp = json.loads(body)
+        check(st == 200 and dcmp.get("ready") is True and
+              dcmp.get("date") == ymd_yest and dcmp.get("total", 0) >= 1,
+              "compare endpoint supports date")
+        st, hdrs, body = p.http(
+            "GET", "/api/analysis/compare/export.csv?date=%s" % ymd_yest,
+            cookie=cookie)
+        check(st == 200 and ymd_yest in hdrs.get(
+                  "content-disposition", "") and
+              b"SELECT yest_mid" in body,
+              "compare CSV export supports date")
+        st, _, body = p.http(
+            "GET", "/api/analysis/timeseries?date=%s&bucket=3600" % ymd_yest,
+            cookie=cookie)
+        tsd = json.loads(body)
+        check(st == 200 and tsd.get("ready") is True and
+              sum(pt.get("total", {}).get("count", 0)
+                  for pt in tsd.get("points", [])) == len(yest_rows),
+              "timeseries supports date")
+        st, _, body = p.http(
+            "GET", "/api/analysis/timeseries/samples?date=%s&key=0" %
+            ymd_yest, cookie=cookie)
+        check(st == 200 and json.loads(body).get("ok") is True,
+              "timeseries samples supports date")
+        st, _, body = p.http(
+            "GET", "/api/analysis/manual/runs?date=%s" % ymd_yest,
+            cookie=cookie)
+        check(st == 200 and json.loads(body).get("ok") is True,
+              "manual runs endpoint supports date")
+        st, _, body = p.http(
+            "GET", "/api/analysis/export.json?date=%s&limit=50&top=20" %
+            ymd_yest, cookie=cookie)
+        exd = json.loads(body)
+        check(st == 200 and exd.get("meta", {}).get("date") == ymd_yest and
+              exd.get("summary", {}).get("primary", {}).get("total") ==
+              len(yest_rows),
+              "analysis export supports date")
+        for path in ("/api/sql?date=2026-02-30",
+                     "/api/sql/export.csv?date=bad",
+                     "/api/analysis?date=2026-13-01",
+                     "/api/analysis/compare?date=bad",
+                     "/api/analysis/compare/export.csv?date=bad",
+                     "/api/analysis/export.json?date=bad",
+                     "/api/analysis/timeseries?date=bad",
+                     "/api/analysis/timeseries/samples?date=bad",
+                     "/api/analysis/manual/runs?date=bad"):
+            st, _, body = p.http("GET", path, cookie=cookie)
+            check(st == 400, "invalid date returns 400: %s (%s)" %
+                  (path, st))
+
+        # ---- 1c. daily overview /api/analysis/days ----
+        def wait_days(query="", timeout=8.0):
+            deadline = time.time() + timeout
+            last = None
+            while time.time() < deadline:
+                sep = "&" if query else ""
+                st_, _, body_ = p.http(
+                    "GET", "/api/analysis/days" + ("?" + query if query else ""),
+                    cookie=cookie)
+                if st_ == 200:
+                    try:
+                        last = json.loads(body_)
+                    except Exception:
+                        last = None
+                    if (last and last.get("ready") is True and
+                            last.get("refreshing") is not True):
+                        return last
+                time.sleep(0.1)
+            return last
+
+        days = wait_days()
+        check(days is not None and days.get("ok") is True,
+              "days endpoint returns daily summary")
+        check(all(k in days for k in ("ready", "loading", "stale",
+                                      "refreshing", "as_of", "as_of_id",
+                                      "refresh_interval_ms")),
+              "days response exposes async snapshot metadata")
+        check(days.get("from") == (today_date - datetime.timedelta(days=6)).isoformat() and
+              days.get("to") == ymd_today and
+              len(days.get("days", [])) == 7,
+              "days defaults to last 7 days including today")
+        by_date = {d.get("date"): d for d in days.get("days", [])}
+        dy = by_date.get(ymd_yest, {})
+        dtoday = by_date.get(ymd_today, {})
+        check(dy.get("total") == len(yest_rows) and
+              dtoday.get("total") == len(today_rows),
+              "days totals match seeded rows (%s/%s)" %
+              (dy.get("total"), dtoday.get("total")))
+        check("avg_ms" in dtoday and "p50_ms" in dtoday and
+              "p95_ms" in dtoday and "max_ms" in dtoday and
+              "slow" in dtoday and "status_counts" in dtoday and
+              "replica_vs_primary" in dtoday,
+              "days entry carries latency/slow/status/comparison fields")
+        exp_slow1000 = sum(1 for r in today_rows if r[2] >= 1000)
+        check(dtoday.get("slow", {}).get("ge1000ms") == exp_slow1000 and
+              dtoday.get("replica", {}).get("total") == len(today_rows) and
+              "avg_speedup" in dtoday.get("replica_vs_primary", {}),
+              "days slow counts and replica comparison are computed")
+        empty_day = by_date.get(
+            (today_date - datetime.timedelta(days=5)).isoformat(), {})
+        check(empty_day.get("total") == 0 and
+              empty_day.get("p95_ms") == 0 and
+              empty_day.get("replica_vs_primary", {}).get("available")
+              is False,
+              "days returns zero-valued entries for empty days")
+        # Explicit range and cross-month/year dates are accepted; max 31 days.
+        days_explicit = wait_days(
+            "from=%s&to=%s" % (before_date.isoformat(), ymd_today))
+        check(days_explicit is not None and
+              len(days_explicit.get("days", [])) == 3 and
+              {d.get("date") for d in days_explicit.get("days", [])} ==
+              {before_date.isoformat(), ymd_yest, ymd_today},
+              "days explicit from/to returns inclusive range")
+        end31 = today_date
+        start31 = end31 - datetime.timedelta(days=30)
+        days31 = wait_days(
+            "from=%s&to=%s" % (start31.isoformat(), end31.isoformat()))
+        check(days31 is not None and len(days31.get("days", [])) == 31,
+              "days accepts a 31-day range")
+        start32 = end31 - datetime.timedelta(days=31)
+        st, _, body = p.http(
+            "GET", "/api/analysis/days?from=%s&to=%s" %
+            (start32.isoformat(), end31.isoformat()), cookie=cookie)
+        check(st == 400, "days rejects ranges over 31 days (%s)" % st)
+        st, _, body = p.http("GET", "/api/analysis/days?from=bad",
+                             cookie=cookie)
+        check(st == 400, "days rejects invalid from date (%s)" % st)
+        st, _, body = p.http(
+            "GET", "/api/analysis/days?from=%s&to=%s" %
+            (ymd_today, ymd_yest), cookie=cookie)
+        check(st == 400, "days rejects reversed range (%s)" % st)
+
         # ---- 2. fine duration buckets and latency filters ----
         st, _, body = p.http("GET", "/api/analysis?range=today",
                              cookie=cookie)
