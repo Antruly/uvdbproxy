@@ -1014,7 +1014,7 @@
 
         <article class="card" id="dayCompareCard" style="margin-bottom:14px">
           <div class="card-head">
-            <div><h2>昨日 vs 今日</h2><p id="dayCompareSub">按选中日期对比前一日 · 主库（MySQL）与从库（Wodenbase）平均耗时、P95、慢 SQL 数量及提升幅度</p></div>
+            <div><h2 id="dayCompareTitle">昨日 vs 今日</h2><p id="dayCompareSub">按选中日期对比前一日 · 主库（MySQL）与从库（Wodenbase）平均耗时、P95、慢 SQL 数量及提升幅度</p></div>
             <div class="head-actions">
               <span class="muted" id="dayCompareStatus" style="font-size:12px">加载中…</span>
               <button class="btn" id="dayCompareRefresh">刷新</button>
@@ -4292,6 +4292,10 @@
     if (status) {
       const asOf = d.as_of ? ('截至 ' + formatTimeShort(d.as_of)) : '已更新';
       status.textContent = asOf + (d.as_of_id ? (' · #' + d.as_of_id) : '') + (d.stale ? ' · 旧快照刷新中' : (d.refreshing ? ' · 后台刷新中' : ''));
+    }
+    const title = $('dayCompareTitle');
+    if (title) {
+      title.textContent = (d.target_date && d.target_date === todayYmd()) ? '昨日 vs 今日' : '所选日期 vs 前一日';
     }
     const sub = $('dayCompareSub');
     if (sub) {
