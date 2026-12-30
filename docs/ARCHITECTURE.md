@@ -40,3 +40,4 @@
 - 配置存储：管理员哈希、代理用户、主库/从库、监听、模式、读策略
 - 控制台：初始化、登录、控制、SQL 数据、分析
 - SQL 计时：有界队列、独立 worker、批量 SQLite（含 `served_by` 返回来源字段）
+- 分析查询：dashboard 独立后台单 worker + 有界快照缓存（stale-while-revalidate / single-flight），分析只读连接与列表读连接分离，SQLite 进度超时/取消保护；详见 [`docs/ANALYTICS.md`](ANALYTICS.md)

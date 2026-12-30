@@ -88,6 +88,29 @@ std::string hex(const std::string& s) {
   return out;
 }
 
+std::string iso_from_time_t(std::time_t t) {
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.000Z",
+                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                tm.tm_min, tm.tm_sec);
+  return std::string(buf);
+}
+
+std::string local_day_ts(int day_offset, int hour, int minute, int second) {
+  std::time_t now = std::time(nullptr);
+  std::tm local{};
+  localtime_r(&now, &local);
+  local.tm_mday += day_offset;
+  local.tm_hour = hour;
+  local.tm_min = minute;
+  local.tm_sec = second;
+  local.tm_isdst = -1;
+  const std::time_t t = std::mktime(&local);
+  return iso_from_time_t(t);
+}
+
 // --- 1. hashing / native password ----------------------------------------
 
 void test_crypto() {
@@ -1210,6 +1233,285 @@ void test_sql_analysis_per_template() {
 }
 
 
+void test_sql_time_ranges_local_boundaries() {
+  const char* old_tz = std::getenv("TZ");
+  std::string saved_tz = old_tz != nullptr ? old_tz : "";
+  setenv("TZ", "CST-8", 1);  // fixed UTC+8 (local 00:00 = UTC 16:00 previous day)
+  tzset();
+
+  std::string lo, hi;
+  auto prefix19 = [](const std::string& ts) { return ts.substr(0, 19); };
+  CHECK(SqlStore::time_range_bounds("yesterday", &lo, &hi));
+  CHECK_EQ(lo, prefix19(local_day_ts(-1, 0, 0, 0)));
+  CHECK_EQ(hi, prefix19(local_day_ts(0, 0, 0, 0)));
+  CHECK(SqlStore::time_range_bounds("today", &lo, &hi));
+  CHECK_EQ(lo, prefix19(local_day_ts(0, 0, 0, 0)));
+  CHECK_EQ(hi, prefix19(local_day_ts(1, 0, 0, 0)));
+
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    auto add = [&](const std::string& ts, uint64_t ms) {
+      SqlRecord r;
+      r.ts = ts;
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.sql = "SELECT " + std::to_string(ms);
+      r.table_count = 1;
+      r.status = "success";
+      r.mysql_ms = ms;
+      r.replica_ms = ms;
+      store.enqueue(r);
+    };
+    add(local_day_ts(-2, 23, 59, 59), 10);  // before yesterday
+    add(local_day_ts(-1, 0, 0, 0), 20);     // yesterday lower bound inclusive
+    add(local_day_ts(-1, 12, 0, 0), 21);
+    add(local_day_ts(0, 0, 0, 0), 30);      // today lower bound (excluded from yesterday)
+    add(local_day_ts(0, 0, 30, 0), 31);     // CST local 00:30 = UTC prev day 16:30
+    add(local_day_ts(0, 12, 0, 0), 32);
+    add(local_day_ts(1, 0, 0, 0), 40);      // tomorrow upper bound (excluded from today)
+    store.flush();
+
+    SqlQueryFilter f;
+    SqlQueryPage page;
+    f.range = "yesterday";
+    CHECK(store.query(f, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(2));
+    CHECK_EQ(page.records[0].record.mysql_ms, static_cast<uint64_t>(21));
+    CHECK_EQ(page.records[1].record.mysql_ms, static_cast<uint64_t>(20));
+
+    f.range = "today";
+    CHECK(store.query(f, &page, &err));
+    CHECK_EQ(page.total, static_cast<int64_t>(3));
+    bool saw_local_early = false;
+    for (const auto& row : page.records) {
+      if (row.record.mysql_ms == 31) {
+        saw_local_early = true;
+        // 00:30 CST is 16:30 UTC on the previous calendar date.
+        CHECK(row.record.ts.find("T16:30:00") != std::string::npos);
+      }
+    }
+    CHECK(saw_local_early);
+
+    // analysis range=yesterday uses the same [before-yesterday end, today start)
+    SqlAnalysis a;
+    CHECK(store.analyze("yesterday", &a, &err));
+    CHECK_EQ(a.total, static_cast<uint64_t>(2));
+
+    // Explicit date bounds (local) match yesterday today.
+    std::string date, dlo, dhi, dn;
+    CHECK(SqlStore::local_date_bounds_utc(-1, &dlo, &dhi, &date));
+    CHECK(SqlStore::local_date_bounds_for_date(date, &lo, &hi, &dn));
+    CHECK_EQ(lo, dlo);
+    CHECK_EQ(hi, dhi);
+    CHECK_EQ(dn, date);
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+  if (old_tz != nullptr) setenv("TZ", saved_tz.c_str(), 1);
+  else unsetenv("TZ");
+  tzset();
+}
+
+void test_sql_latency_buckets_and_filters() {
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store;
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    const uint64_t mvals[8] = {99, 100, 499, 500, 999, 1000, 5000, 10000};
+    const uint64_t rvals[8] = {1000, 999, 500, 499, 100, 99, 10000, 100};
+    for (int i = 0; i < 8; ++i) {
+      SqlRecord r;
+      r.ts = "2026-12-15T00:00:0" + std::to_string(i) + ".000Z";
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.sql = "SELECT " + std::to_string(i) + " FROM t" + std::to_string(i);
+      r.table_count = 1;
+      r.status = "success";
+      r.mysql_ms = mvals[i];
+      r.replica_ms = rvals[i];
+      store.enqueue(r);
+    }
+    store.flush();
+
+    SqlAnalysis a;
+    CHECK(store.analyze("all", &a, &err));
+    CHECK_EQ(a.total, static_cast<uint64_t>(8));
+    CHECK_EQ(a.duration_buckets_fine[0], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets_fine[1], static_cast<uint64_t>(2));
+    CHECK_EQ(a.duration_buckets_fine[2], static_cast<uint64_t>(2));
+    CHECK_EQ(a.duration_buckets_fine[3], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets_fine[4], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets_fine[5], static_cast<uint64_t>(1));
+    uint64_t fine_sum = 0, replica_fine_sum = 0;
+    for (int i = 0; i < 6; ++i) {
+      fine_sum += a.duration_buckets_fine[i];
+      replica_fine_sum += a.replica_duration_buckets_fine[i];
+    }
+    CHECK_EQ(fine_sum, a.total);
+    CHECK_EQ(replica_fine_sum, a.replica_total);
+    // Legacy 5-bucket compatibility.
+    CHECK_EQ(a.duration_buckets[0], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets[1], static_cast<uint64_t>(4));
+    CHECK_EQ(a.duration_buckets[2], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets[3], static_cast<uint64_t>(1));
+    CHECK_EQ(a.duration_buckets[4], static_cast<uint64_t>(1));
+    CHECK_EQ(a.sum_ms, static_cast<uint64_t>(18197));
+    CHECK_EQ(a.replica_sum_ms, static_cast<uint64_t>(13297));
+
+    auto count_query = [&](const std::string& bucket, const std::string& side,
+                           uint64_t min_ms, uint64_t max_ms) -> int64_t {
+      SqlQueryFilter f;
+      f.range = "all";
+      f.latency_bucket = bucket;
+      f.latency_side = side;
+      f.min_ms = min_ms;
+      f.max_ms = max_ms;
+      SqlQueryPage p;
+      std::string e;
+      CHECK(store.query(f, &p, &e));
+      return p.total;
+    };
+    CHECK_EQ(count_query("lt100ms", "primary", 0, 0), static_cast<int64_t>(1));
+    CHECK_EQ(count_query("ge100ms", "primary", 0, 0), static_cast<int64_t>(7));
+    CHECK_EQ(count_query("ge500ms", "primary", 0, 0), static_cast<int64_t>(5));
+    CHECK_EQ(count_query("ge1000ms", "primary", 0, 0), static_cast<int64_t>(3));
+    CHECK_EQ(count_query("ge1s", "primary", 0, 0), static_cast<int64_t>(3));
+    CHECK_EQ(count_query("ms100_500", "primary", 0, 0), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("ms500_1s", "primary", 0, 0), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("", "primary", 100, 499), static_cast<int64_t>(2));
+    // Replica side uses replica_ms, independent of mysql_ms.
+    CHECK_EQ(count_query("lt100ms", "replica", 0, 0), static_cast<int64_t>(1));
+    CHECK_EQ(count_query("ge500ms", "replica", 0, 0), static_cast<int64_t>(4));
+    CHECK_EQ(count_query("ms500_1s", "replica", 0, 0), static_cast<int64_t>(2));
+    CHECK_EQ(count_query("ge100ms", "replica", 0, 0), static_cast<int64_t>(7));
+
+    // Legacy duration tokens remain compatible and can combine.
+    {
+      SqlQueryFilter f;
+      f.range = "all";
+      f.duration = "lt1";
+      SqlQueryPage p;
+      CHECK(store.query(f, &p, &err));
+      CHECK_EQ(p.total, static_cast<int64_t>(5));
+      f.duration = "1";
+      CHECK(store.query(f, &p, &err));
+      CHECK_EQ(p.total, static_cast<int64_t>(3));
+      f.duration = "lt100ms";
+      CHECK(store.query(f, &p, &err));
+      CHECK_EQ(p.total, static_cast<int64_t>(1));
+    }
+
+    // Analysis filters apply to stats, buckets and top_slow; side=replica uses
+    // replica_ms as the predicate metric.
+    {
+      SqlQueryFilter f;
+      f.range = "all";
+      f.latency_bucket = "ge500ms";
+      f.latency_side = "primary";
+      SqlAnalysis fa;
+      CHECK(store.analyze_filtered(f, &fa, &err, 10, true));
+      CHECK_EQ(fa.total, static_cast<uint64_t>(5));
+      uint64_t fsum = 0;
+      for (int i = 0; i < 6; ++i) fsum += fa.duration_buckets_fine[i];
+      CHECK_EQ(fsum, fa.total);
+      CHECK_EQ(fa.duration_buckets_fine[0], static_cast<uint64_t>(0));
+      CHECK_EQ(fa.duration_buckets_fine[1], static_cast<uint64_t>(0));
+      CHECK(fa.top_slow.size() == 5);
+      for (const auto& row : fa.top_slow) {
+        CHECK(row.record.mysql_ms >= 500);
+      }
+      // group_sql / per_sql_limit continue to work on filtered rows.
+      f.group_sql = true;
+      SqlAnalysis fg;
+      CHECK(store.analyze_filtered(f, &fg, &err, 10, true));
+      CHECK_EQ(fg.total, static_cast<uint64_t>(5));
+      CHECK_EQ(fg.top_slow.size(), static_cast<std::size_t>(5));
+      f.group_sql = false;
+      f.per_sql_limit = 1;
+      SqlAnalysis fp;
+      CHECK(store.analyze_filtered(f, &fp, &err, 10, true));
+      CHECK_EQ(fp.total, static_cast<uint64_t>(5));
+      CHECK(fp.top_slow.size() >= static_cast<std::size_t>(1));
+
+      f.latency_side = "replica";
+      f.per_sql_limit = 0;
+      SqlAnalysis ra;
+      CHECK(store.analyze_filtered(f, &ra, &err, 10, true));
+      CHECK_EQ(ra.total, static_cast<uint64_t>(4));
+      CHECK_EQ(ra.replica_duration_buckets_fine[0], static_cast<uint64_t>(0));
+
+      // Grouped list query with latency filter and group_key expansion.
+      SqlQueryFilter gf;
+      gf.range = "all";
+      gf.latency_bucket = "ge1000ms";
+      gf.group_sql = true;
+      SqlQueryPage gp;
+      CHECK(store.query(gf, &gp, &err));
+      CHECK_EQ(gp.total, static_cast<int64_t>(3));
+      CHECK_EQ(gp.records.size(), static_cast<std::size_t>(3));
+      const std::string gk = gp.records[0].group_key;
+      gf.group_sql = false;
+      gf.group_key = gk;
+      SqlQueryPage expanded;
+      CHECK(store.query(gf, &expanded, &err));
+      CHECK_EQ(expanded.total, static_cast<int64_t>(1));
+    }
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
+void test_sql_analysis_timeout() {
+  const std::string dir = temp_dir();
+  const std::string db_path = dir + "/sql-timing.sqlite3";
+  {
+    SqlStore store(40000);
+    std::string err;
+    CHECK(store.open(db_path, &err));
+    for (int i = 0; i < 20000; ++i) {
+      SqlRecord r;
+      r.ts = "2026-12-15T00:00:00.000Z";
+      r.connection_id = 1;
+      r.kind = "SELECT";
+      r.sql = "SELECT " + std::to_string(i) + " FROM t" + std::to_string(i);
+      r.table_count = 1;
+      r.status = "success";
+      r.mysql_ms = static_cast<uint64_t>(i % 2000);
+      r.replica_ms = static_cast<uint64_t>((i * 7) % 2000);
+      store.enqueue(r);
+    }
+    store.flush();
+    store.set_analysis_timeout_ms(1);
+    SqlAnalysis a;
+    const bool ok = store.analyze("all", &a, &err);
+    CHECK(!ok);
+    CHECK(err.find("timed out") != std::string::npos ||
+          err.find("cancelled") != std::string::npos);
+    store.set_analysis_timeout_ms(8000);
+    SqlAnalysis ok_a;
+    std::string ok_err;
+    CHECK(store.analyze("all", &ok_a, &ok_err));
+    CHECK_EQ(ok_a.total, static_cast<uint64_t>(20000));
+    store.close();
+  }
+  std::remove(db_path.c_str());
+  std::remove((db_path + "-wal").c_str());
+  std::remove((db_path + "-shm").c_str());
+  rmdir(dir.c_str());
+}
+
 // --- binlog config / log helpers / persistent log store --------------------
 
 void test_binlog_sync_helpers() {
@@ -1353,7 +1655,7 @@ void test_binlog_log_store() {
   CHECK_EQ(file_mode_bits(path), 0600);
 
   BinlogLogRecord r1;
-  r1.ts = "2026-12-24T00:00:01.000Z";
+  r1.ts = iso8601_now();
   r1.level = "info";
   r1.kind = "monitor";
   r1.thread = "control";
@@ -1369,7 +1671,7 @@ void test_binlog_log_store() {
   store.append(r1);
 
   BinlogLogRecord r2;
-  r2.ts = "2026-12-24T00:00:02.000Z";
+  r2.ts = iso8601_now();
   r2.level = "error";
   r2.kind = "replication";
   r2.thread = "sql";
@@ -1488,6 +1790,9 @@ int main() {
   test_sql_pending_cutoff();
   test_sql_served_by_store();
   test_sql_analysis_per_template();
+  test_sql_time_ranges_local_boundaries();
+  test_sql_latency_buckets_and_filters();
+  test_sql_analysis_timeout();
   test_binlog_sync_helpers();
   test_binlog_config_parse();
   test_binlog_log_store();

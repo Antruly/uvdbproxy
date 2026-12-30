@@ -483,6 +483,7 @@ int main(int argc, char** argv) {
 
   loop.run();
   if (ctx.binlog_sync() != nullptr) ctx.binlog_sync()->stop();
+  if (dashboard != nullptr) dashboard->shutdown();
   tx_outbox.close();
   sql_store.close();
   std::cout << "shutting down\n" << std::flush;

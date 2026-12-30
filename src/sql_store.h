@@ -83,10 +83,25 @@ struct SqlQueryFilter {
   bool group_sql = false;
   // "" (all) | "single" (0/1 table) | "multi" (>1 table)
   std::string table_scope;
-  // Time window: today | 24h | 7d | 30d | 365d | all (empty = no time filter)
+  // Time window: today | yesterday | 24h | 7d | 30d | 365d | all
+  // (empty = no time filter). today/yesterday use local-day boundaries.
   std::string range;
+  // Optional explicit UTC time window [time_from_utc, time_to_utc); used by
+  // day-compare and callers that already resolved local-day boundaries.
+  std::string time_from_utc;
+  std::string time_to_utc;
+  // Latency filter. latency_side chooses mysql_ms (default / "primary") or
+  // "replica" (replica_ms). latency_bucket is a symbolic tier such as
+  // lt100ms, ms100_500, ms500_1s, ge100ms, ge500ms, ge1000ms; min_ms/max_ms
+  // are inclusive explicit bounds (0 = unset) applied to the same metric.
+  std::string latency_side;
+  std::string latency_bucket;
+  uint64_t min_ms = 0;
+  uint64_t max_ms = 0;
   int limit = 50;
   int offset = 0;
+  // Analysis-only: per SQL-template row cap (0 = unlimited).
+  int per_sql_limit = 0;
 };
 
 struct SqlQueryPage {
@@ -99,14 +114,17 @@ struct SqlQueryPage {
 
 struct SqlAnalysis {
   uint64_t total = 0;
+  uint64_t sum_ms = 0;
   // success, inconsistent, row_order, error, skipped, tolerated
   uint64_t status_counts[6] = {0, 0, 0, 0, 0, 0};
   // SELECT, UPDATE, INSERT, DELETE, DDL, OTHER
   uint64_t kind_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t single_table = 0;
   uint64_t multi_table = 0;
-  // <100ms, 100ms-1s, 1-5s, 5-10s, >=10s
+  // Legacy 5 buckets: <100ms, 100ms-1s, 1-5s, 5-10s, >=10s
   uint64_t duration_buckets[5] = {0, 0, 0, 0, 0};
+  // Fine buckets: <100ms, 100-500ms, 500ms-1s, 1-5s, 5-10s, >=10s
+  uint64_t duration_buckets_fine[6] = {0, 0, 0, 0, 0, 0};
   uint64_t p50_ms = 0;
   uint64_t p95_ms = 0;
   uint64_t max_ms = 0;
@@ -114,11 +132,15 @@ struct SqlAnalysis {
   uint64_t dropped = 0;
   // Replica-side basic analysis, same shape but measured with replica_ms.
   uint64_t replica_total = 0;
+  uint64_t replica_sum_ms = 0;
   uint64_t replica_status_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t replica_kind_counts[6] = {0, 0, 0, 0, 0, 0};
   uint64_t replica_single_table = 0;
   uint64_t replica_multi_table = 0;
   uint64_t replica_duration_buckets[5] = {0, 0, 0, 0, 0};
+  uint64_t replica_duration_buckets_fine[6] = {0, 0, 0, 0, 0, 0};
+  bool top_slow_estimated = false;
+  bool replica_top_slow_estimated = false;
   uint64_t replica_p50_ms = 0;
   uint64_t replica_p95_ms = 0;
   uint64_t replica_max_ms = 0;
@@ -241,12 +263,44 @@ class SqlStore {
   // Wait until all records enqueued so far have been flushed to SQLite.
   void flush();
   uint64_t dropped_count() const { return dropped_.load(); }
+  // Largest rowid committed by this store's background writer (cheap atomic;
+  // lets the dashboard detect new records without touching SQLite on the
+  // HTTP event-loop thread).
+  int64_t written_max_id() const { return written_max_id_.load(); }
 
   bool query(const SqlQueryFilter& filter, SqlQueryPage* out,
              std::string* err);
   bool analyze(const std::string& range, SqlAnalysis* out, std::string* err,
                int per_sql_limit = 0, bool group_sql = false);
+  bool analyze_filtered(const SqlQueryFilter& filter, SqlAnalysis* out,
+                        std::string* err, int top_limit = 10,
+                        bool include_top_slow = true);
+  // Abort a heavy analysis query when its progress deadline expires. A value
+  // <= 0 restores the default (8000 ms).
+  void set_analysis_timeout_ms(int ms);
+  int analysis_timeout_ms() const;
+  // Ask an in-flight analysis on the dedicated analysis connection to abort
+  // (used during orderly shutdown). The next analyze_filtered() call clears it.
+  void cancel_analysis();
   int64_t max_record_id();
+  // Resolve a public range name to UTC ISO bounds. today/yesterday yield both
+  // lower (inclusive) and upper (exclusive) local-day bounds; rolling ranges
+  // (24h/7d/30d/365d) yield only a lower bound; all/empty yields none.
+  static bool time_range_bounds(const std::string& range, std::string* lower,
+                                std::string* upper);
+  // Local-server-timezone day boundaries shifted by day_offset from today.
+  // Dates/labels are "YYYY-MM-DD"; bounds are UTC ISO strings (no suffix,
+  // matching sql_records.ts lexicographic comparisons).
+  static bool local_date_bounds_utc(int day_offset, std::string* lower,
+                                    std::string* upper, std::string* date_out);
+  static bool local_date_bounds_for_date(const std::string& date,
+                                         std::string* lower,
+                                         std::string* upper,
+                                         std::string* date_out);
+  // Parses a symbolic latency tier into inclusive min_ms/max_ms bounds
+  // (0 means unset). Returns false for an unknown token.
+  static bool parse_latency_bucket(const std::string& value, uint64_t* min_ms,
+                                   uint64_t* max_ms);
   // Comparison rows where both primary and replica executed and timings are
   // positive. `after_id` is used by incremental UI caches.
   bool compare_query(const SqlCompareFilter& filter, int64_t after_id,
@@ -266,6 +320,10 @@ class SqlStore {
   bool export_analysis_rows(const std::string& range, int record_limit,
                             int top_limit, SqlAnalysisExportRows* out,
                             std::string* err);
+  bool export_analysis_rows_filtered(const SqlQueryFilter& filter,
+                                     int record_limit, int top_limit,
+                                     SqlAnalysisExportRows* out,
+                                     std::string* err);
   // Separate manual execution/replay history table.
   bool insert_manual_run(ManualSqlRun* run, std::string* err);
   bool list_manual_runs(const std::string& range, int limit, int offset,
@@ -329,13 +387,19 @@ class SqlStore {
   void writer_loop();
   void write_batch(const std::vector<SqlRecord>& batch);
   bool ensure_schema(sqlite3* db, std::string* err);
-  bool analyze_locked(const std::string& range, SqlAnalysis* out,
-                      std::string* err, int per_sql_limit = 0,
-                      bool group_sql = false);
+  bool analyze_locked(sqlite3* db, const SqlQueryFilter& filter,
+                      SqlAnalysis* out, std::string* err, int top_limit,
+                      bool include_top_slow, int timeout_ms);
 
   std::string path_;
   sqlite3* write_db_ = nullptr;
   sqlite3* read_db_ = nullptr;
+  // Dedicated read connection for heavy analysis so /api/sql list queries
+  // (read_db_/read_mu_) are not blocked behind a multi-second analysis scan.
+  sqlite3* analysis_db_ = nullptr;
+  std::mutex analysis_mu_;
+  std::atomic<int> analysis_timeout_ms_{8000};
+  std::atomic<bool> analysis_cancel_{false};
   std::mutex read_mu_;
   std::mutex mu_;
   std::condition_variable cv_;
@@ -346,6 +410,7 @@ class SqlStore {
   std::atomic<uint64_t> dropped_{0};
   std::atomic<uint64_t> enqueued_{0};
   std::atomic<uint64_t> written_{0};
+  std::atomic<int64_t> written_max_id_{0};
   std::size_t max_queue_ = 10000;
 };
 

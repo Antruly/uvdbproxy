@@ -900,6 +900,7 @@
           </div>
           <select class="filter" id="dataRange" aria-label="时间范围">
             <option value="today" selected>今天</option>
+            <option value="yesterday">昨天</option>
             <option value="24h">最近 24 小时</option>
             <option value="7d">最近一周</option>
             <option value="30d">最近一月</option>
@@ -941,6 +942,12 @@
           </select>
           <select class="filter" id="durationFilter" aria-label="主库耗时">
             <option value="">主库：全部耗时</option>
+            <option value="lt100ms">主库 &lt; 100ms</option>
+            <option value="ge100ms">主库 ≥ 100ms</option>
+            <option value="ge500ms">主库 ≥ 500ms</option>
+            <option value="ge1000ms">主库 ≥ 1s</option>
+            <option value="ms100_500">主库 100–500ms</option>
+            <option value="ms500_1s">主库 500ms–1s</option>
             <option value="lt1">主库 &lt; 1s</option>
             <option value="1">主库 ≥ 1s</option>
             <option value="2">主库 ≥ 2s</option>
@@ -951,6 +958,12 @@
           </select>
           <select class="filter" id="replicaDurationFilter" aria-label="从库耗时">
             <option value="">从库：全部耗时</option>
+            <option value="lt100ms">从库 &lt; 100ms</option>
+            <option value="ge100ms">从库 ≥ 100ms</option>
+            <option value="ge500ms">从库 ≥ 500ms</option>
+            <option value="ge1000ms">从库 ≥ 1s</option>
+            <option value="ms100_500">从库 100–500ms</option>
+            <option value="ms500_1s">从库 500ms–1s</option>
             <option value="lt1">从库 &lt; 1s</option>
             <option value="1">从库 ≥ 1s</option>
             <option value="2">从库 ≥ 2s</option>
@@ -968,6 +981,10 @@
           <button class="chip" data-filter="diff">不一致</button>
           <button class="chip" data-filter="order">排序差异</button>
           <button class="chip" data-filter="tolerated">行数差异</button>
+          <button class="chip" data-filter="lt100ms">&lt;100ms</button>
+          <button class="chip" data-filter="ge100ms">≥100ms</button>
+          <button class="chip" data-filter="ge500ms">≥500ms</button>
+          <button class="chip" data-filter="ge1s">≥1s</button>
           <button class="chip" data-filter="fast">主库 &lt;1s</button>
           <button class="chip" data-filter="slow">主库 ≥1s</button>
           <button class="chip" data-filter="replica_slow">从库 ≥1s</button>
@@ -1003,8 +1020,18 @@
               <option value="primary">主库视角</option>
               <option value="replica">从库视角</option>
             </select>
+            <select class="filter" id="aLatency" aria-label="延时筛选" title="按当前主库/从库视角的耗时过滤统计与慢 SQL 排行">
+              <option value="">全部耗时</option>
+              <option value="lt100ms">&lt;100ms</option>
+              <option value="ms100_500">100–500ms</option>
+              <option value="ms500_1s">500ms–1s</option>
+              <option value="ge100ms">≥100ms</option>
+              <option value="ge500ms">≥500ms</option>
+              <option value="ge1000ms">≥1s</option>
+            </select>
             <select class="filter" id="aRange" aria-label="时间范围">
               <option value="today" selected>今天</option>
+              <option value="yesterday">昨天</option>
               <option value="7d">最近一周</option>
               <option value="30d">最近一月</option>
               <option value="365d">最近一年</option>
@@ -1050,6 +1077,17 @@
             <div class="kpi-foot"><span class="tag info" id="aMultiFoot">- 条</span></div>
           </article>
         </div>
+
+        <article class="card" id="dayCompareCard" style="margin-top:14px">
+          <div class="card-head">
+            <div><h2>昨日 vs 今日</h2><p>本地自然日对比 · 主库（MySQL）与从库（Wodenbase）平均耗时、P95、慢 SQL 数量及提升幅度</p></div>
+            <div class="head-actions">
+              <span class="muted" id="dayCompareStatus" style="font-size:12px">加载中…</span>
+              <button class="btn" id="dayCompareRefresh">刷新</button>
+            </div>
+          </div>
+          <div class="card-pad" id="dayCompareBody"><div class="empty-inline">加载中…</div></div>
+        </article>
 
         <div class="analytics-grid" style="margin-top:14px">
           <article class="card status-card">
@@ -3149,10 +3187,20 @@
       '<div class="donut-legend">' +
       (total ? legend : '<div class="empty-inline">今日暂无 SQL 记录</div>') + '</div>';
   }
+  let overviewAnalysisTimer = null;
   async function loadOverviewAnalysis() {
+    if (overviewAnalysisTimer) { clearTimeout(overviewAnalysisTimer); overviewAnalysisTimer = null; }
     try {
       const a = await api('/api/analysis?range=today');
-      renderKindDonut(a);
+      if (a.ready === false) {
+        const el = $('overviewKindDonut');
+        if (el) el.innerHTML = '<div class="empty-inline">后台计算中…</div>';
+      } else {
+        renderKindDonut(a);
+      }
+      if ((a.ready === false || a.refreshing === true) && currentPage === 'overview') {
+        overviewAnalysisTimer = setTimeout(() => { overviewAnalysisTimer = null; loadOverviewAnalysis(); }, 1200);
+      }
     } catch (e) {
       if (e.message === 'unauthorized') return;
       const el = $('overviewKindDonut');
@@ -3177,7 +3225,7 @@
     refreshStatusLogs();
     if (page === 'overview') loadOverviewAnalysis();
     else if (page === 'data') loadData();
-    else if (page === 'analytics') { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); }
+    else if (page === 'analytics') { loadAnalysis(); loadCompare(); loadDayCompare(); loadChart(); loadManualHistory(); }
     else if (page === 'replica') loadReplicaTables(true);
     else if (page === 'binlog') { refreshBinlogSnapshot(); loadBinlogLogs(); loadBinlogEvents(); }
     else if (page === 'users') loadUsers();
@@ -3243,6 +3291,10 @@
     if (status === 'skipped') return 'skipped';
     if (status === 'manual_skip') return 'manual_skip';
     if (replicaDuration === '1' && !duration) return 'replica_slow';
+    if (duration === 'lt100ms') return 'lt100ms';
+    if (duration === 'ge100ms') return 'ge100ms';
+    if (duration === 'ge500ms') return 'ge500ms';
+    if (duration === 'ge1000ms') return 'ge1s';
     if (duration === 'lt1') return 'fast';
     if (duration === '1') return 'slow';
     if (tables === 'multi') return 'multi';
@@ -3262,6 +3314,10 @@
     else if (filter === 'diff') $('statusFilter').value = 'inconsistent';
     else if (filter === 'order') $('statusFilter').value = 'row_order';
     else if (filter === 'tolerated') $('statusFilter').value = 'tolerated';
+    else if (filter === 'lt100ms') $('durationFilter').value = 'lt100ms';
+    else if (filter === 'ge100ms') $('durationFilter').value = 'ge100ms';
+    else if (filter === 'ge500ms') $('durationFilter').value = 'ge500ms';
+    else if (filter === 'ge1s') $('durationFilter').value = 'ge1000ms';
     else if (filter === 'fast') $('durationFilter').value = 'lt1';
     else if (filter === 'slow') $('durationFilter').value = '1';
     else if (filter === 'replica_slow') $('replicaDurationFilter').value = '1';
@@ -3403,12 +3459,28 @@
     const badge = $('sqlNavBadge');
     if (badge) badge.textContent = data.store_unavailable ? '-' : compactCount(dataTotal);
   }
-  async function loadData() {
+  let dataTimer = null;
+  let dataSeq = 0;
+  async function loadData(force) {
+    if (dataTimer) { clearTimeout(dataTimer); dataTimer = null; }
+    const seq = ++dataSeq;
     try {
-      const data = await api('/api/sql?' + dataQuery(true, true));
+      let dq = dataQuery(true, true);
+      if (force) dq += (dq ? '&' : '') + 'refresh=1';
+      const data = await api('/api/sql?' + dq);
+      if (seq !== dataSeq) return;
+      if (data.ready === false) {
+        $('dataBody').innerHTML = '<tr><td colspan="8" class="empty-inline">后台查询中…稍后自动刷新</td></tr>';
+        $('dataPageInfo').textContent = '后台查询中…';
+        dataTimer = setTimeout(() => { dataTimer = null; loadData(); }, 800);
+        return;
+      }
       dataTotal = Number(data.total) || 0;
       dataLimit = Number(data.limit) || dataLimit || 50;
       renderDataTable(data);
+      if (data.refreshing === true) {
+        dataTimer = setTimeout(() => { dataTimer = null; loadData(); }, 1000);
+      }
     } catch (e) {
       if (e.message === 'unauthorized') return;
       $('dataBody').innerHTML = '<tr><td colspan="8" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
@@ -3523,6 +3595,7 @@
   }
   function rangeLabel(range) {
     if (range === 'today') return '今天';
+    if (range === 'yesterday') return '昨天';
     if (range === '24h') return '最近 24 小时';
     if (range === '7d') return '最近一周';
     if (range === '30d') return '最近一月';
@@ -3563,9 +3636,11 @@
     $('aSlowFoot').textContent = '占比 ' + pct(slow) + '%';
     $('aMultiPctKpi').textContent = total > 0 ? String(Math.round(multi * 100 / total)) : '0';
     $('aMultiFoot').textContent = fmtNum(multi) + ' 条';
-    const label = rangeLabel(a.range) + ' · ' + sideName;
+    let label = rangeLabel(a.range) + ' · ' + sideName;
+    if (a.as_of) label += ' · 截至 ' + formatTimeShort(a.as_of);
+    if (a.refreshing) label += ' · 刷新中';
     $('aRangeLabel').textContent = label;
-    $('aRangeShort').textContent = label;
+    $('aRangeShort').textContent = rangeLabel(a.range) + ' · ' + sideName;
     $('aP50Label').textContent = 'P50 ' + sideName + '耗时';
     $('aP95Label').textContent = 'P95 ' + sideName + '耗时';
     $('aMaxLabel').textContent = '最大' + sideName + '耗时';
@@ -3599,13 +3674,25 @@
       { label: 'DDL', value: Number(kc.DDL) || 0, cls: 'info' },
       { label: 'OTHER', value: Number(kc.OTHER) || 0, cls: '' }
     ], total);
-    renderBars($('aDurationBars'), [
-      { label: '<100ms', value: Number(db.lt100ms) || 0, cls: '' },
-      { label: '100ms–1s', value: Number(db.ms100_1s) || 0, cls: 'info' },
-      { label: '1–5s', value: Number(db.s1_5) || 0, cls: 'warn' },
-      { label: '5–10s', value: Number(db.s5_10) || 0, cls: 'warn' },
-      { label: '≥10s', value: Number(db.gte10s) || 0, cls: 'danger' }
-    ], total);
+    const ms100_500 = db.ms100_500ms !== undefined ? Number(db.ms100_500ms) || 0 : null;
+    const ms500_1s = db.ms500_1s !== undefined ? Number(db.ms500_1s) || 0 : null;
+    const durationEntries = ms100_500 !== null && ms500_1s !== null
+      ? [
+          { label: '<100ms', value: Number(db.lt100ms) || 0, cls: '' },
+          { label: '100–500ms', value: ms100_500, cls: 'info' },
+          { label: '500ms–1s', value: ms500_1s, cls: 'info' },
+          { label: '1–5s', value: Number(db.s1_5) || 0, cls: 'warn' },
+          { label: '5–10s', value: Number(db.s5_10) || 0, cls: 'warn' },
+          { label: '≥10s', value: Number(db.gte10s) || 0, cls: 'danger' }
+        ]
+      : [
+          { label: '<100ms', value: Number(db.lt100ms) || 0, cls: '' },
+          { label: '100ms–1s', value: Number(db.ms100_1s) || 0, cls: 'info' },
+          { label: '1–5s', value: Number(db.s1_5) || 0, cls: 'warn' },
+          { label: '5–10s', value: Number(db.s5_10) || 0, cls: 'warn' },
+          { label: '≥10s', value: Number(db.gte10s) || 0, cls: 'danger' }
+        ];
+    renderBars($('aDurationBars'), durationEntries, total);
 
     const denom = single + multi;
     const singlePct = denom > 0 ? single * 100 / denom : 0;
@@ -3658,19 +3745,40 @@
     }
   }
   let currentAnalysis = null;
-  async function loadAnalysis() {
-    const range = $('aRange').value || 'today';
+  let analysisTimer = null;
+  let analysisSeq = 0;
+  async function loadAnalysis(force) {
+    if (analysisTimer) { clearTimeout(analysisTimer); analysisTimer = null; }
+    const seq = ++analysisSeq;
+    const range = ($('aRange') && $('aRange').value) || 'today';
+    const side = ($('aTarget') && $('aTarget').value) === 'replica' ? 'replica' : 'primary';
+    const latency = ($('aLatency') && $('aLatency').value) || '';
     const grouped = analyticsGrouped();
     const perSqlEl = $('aPerSql');
     const perSql = perSqlEl ? String(perSqlEl.value || '0') : '0';
     const p = new URLSearchParams();
     p.set('range', range);
+    p.set('side', side);
+    if (latency) p.set('latency_bucket', latency);
     if (grouped) p.set('group_sql', '1');
     else p.set('per_sql_limit', perSql);
+    if (force) p.set('refresh', '1');
     try {
       const a = await api('/api/analysis?' + p.toString());
+      if (seq !== analysisSeq) return;
       currentAnalysis = a;
-      renderAnalytics(a);
+      if (a.ready === false) {
+        ['aStatusBars', 'aKindBars', 'aDurationBars'].forEach(id => {
+          const el = $(id);
+          if (el) el.innerHTML = '<div class="empty-inline">后台计算中…</div>';
+        });
+        $('aTopBody').innerHTML = '<tr><td colspan="4" class="empty-inline">后台计算中…稍后自动刷新</td></tr>';
+      } else {
+        renderAnalytics(a);
+      }
+      if (a.ready === false || a.refreshing === true) {
+        analysisTimer = setTimeout(() => { analysisTimer = null; loadAnalysis(false); }, 900);
+      }
     } catch (e) {
       if (e.message === 'unauthorized') return;
       ['aStatusBars', 'aKindBars', 'aDurationBars'].forEach(id => {
@@ -3678,6 +3786,100 @@
         if (el) el.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
       });
       $('aTopBody').innerHTML = '<tr><td colspan="4" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
+    }
+  }
+
+  // ---------- yesterday vs today comparison card ----------
+  let dayCompareTimer = null;
+  let dayCompareSeq = 0;
+  function dayDeltaHtml(d, isLatency, higherIsBad) {
+    if (!d) return '-';
+    const abs = Number(d.abs) || 0;
+    const pct = Number(d.pct) || 0;
+    let cls = 'neutral';
+    if (isLatency) cls = d.faster ? 'ok' : (d.direction === 'slower' ? 'danger' : 'neutral');
+    else if (higherIsBad) cls = abs > 0 ? 'danger' : (abs < 0 ? 'ok' : 'neutral');
+    const sign = abs > 0 ? '+' : '';
+    const pctText = d.baseline_zero ? '基准 0' : ((pct > 0 ? '+' : '') + pct.toFixed(1) + '%');
+    const absText = isLatency
+      ? (sign + formatMs(Math.abs(abs)))
+      : (sign + fmtNum(Math.abs(abs)));
+    return '<span class="tag ' + cls + '">' + esc(pctText) + ' · ' + esc(absText) + '</span>';
+  }
+  function daySideTable(title, sideKey, d) {
+    const today = (d.today && d.today[sideKey]) || {};
+    const yest = (d.yesterday && d.yesterday[sideKey]) || {};
+    const delta = (d.delta && d.delta[sideKey]) || {};
+    const ts = (d.today && d.today.slow) || {};
+    const ys = (d.yesterday && d.yesterday.slow) || {};
+    const tp = (d.today && d.today.slow_pct) || {};
+    const yp = (d.yesterday && d.yesterday.slow_pct) || {};
+    const row = (label, tVal, yVal, dObj, isLatency, higherIsBad) =>
+      '<tr><td>' + esc(label) + '</td><td class="num">' + tVal + '</td><td class="num">' + yVal + '</td><td>' +
+      dayDeltaHtml(dObj, isLatency, higherIsBad) + '</td></tr>';
+    return '<article class="card"><div class="card-head"><div><h2>' + esc(title) + '</h2><p>今日 / 昨日 / 昨日→今日变化</p></div></div>' +
+      '<div class="table-wrap"><table class="stat-table"><thead><tr><th>指标</th><th>今天</th><th>昨天</th><th>变化</th></tr></thead><tbody>' +
+      row('执行总数', fmtNum(today.total), fmtNum(yest.total), delta.total, false, false) +
+      row('平均耗时', formatMs(today.avg_ms), formatMs(yest.avg_ms), delta.avg_ms, true, true) +
+      row('P50 耗时', formatMs(today.p50_ms), formatMs(yest.p50_ms), delta.p50_ms, true, true) +
+      row('P95 耗时', formatMs(today.p95_ms), formatMs(yest.p95_ms), delta.p95_ms, true, true) +
+      row('最大耗时', formatMs(today.max_ms), formatMs(yest.max_ms), delta.max_ms, true, true) +
+      row('慢 SQL ≥100ms', fmtNum(ts.ge100ms) + ' <span class="muted">(' + esc(tp.ge100ms || 0) + '%)</span>', fmtNum(ys.ge100ms) + ' <span class="muted">(' + esc(yp.ge100ms || 0) + '%)</span>', delta.slow_ge100ms, false, true) +
+      row('慢 SQL ≥500ms', fmtNum(ts.ge500ms) + ' <span class="muted">(' + esc(tp.ge500ms || 0) + '%)</span>', fmtNum(ys.ge500ms) + ' <span class="muted">(' + esc(yp.ge500ms || 0) + '%)</span>', delta.slow_ge500ms, false, true) +
+      row('慢 SQL ≥1s', fmtNum(ts.ge1000ms) + ' <span class="muted">(' + esc(tp.ge1000ms || 0) + '%)</span>', fmtNum(ys.ge1000ms) + ' <span class="muted">(' + esc(yp.ge1000ms || 0) + '%)</span>', delta.slow_ge1000ms, false, true) +
+      row('成功', fmtNum(today.success) + ' <span class="muted">(' + esc(today.success_pct || 0) + '%)</span>', fmtNum(yest.success) + ' <span class="muted">(' + esc(yest.success_pct || 0) + '%)</span>', delta.success, false, false) +
+      '</tbody></table></div></article>';
+  }
+  function renderDayCompare(d) {
+    const body = $('dayCompareBody');
+    const status = $('dayCompareStatus');
+    if (!body) return;
+    if (!d || d.ready === false) {
+      if (status) status.textContent = '后台计算中…';
+      body.innerHTML = '<div class="empty-inline">昨日/今日数据加载中…（后台计算，稍后自动刷新）</div>';
+      return;
+    }
+    if (status) {
+      const asOf = d.as_of ? ('截至 ' + formatTimeShort(d.as_of)) : '已更新';
+      status.textContent = asOf + (d.as_of_id ? (' · #' + d.as_of_id) : '') + (d.stale ? ' · 旧快照刷新中' : (d.refreshing ? ' · 后台刷新中' : ''));
+    }
+    const rvp = d.replica_vs_primary || {};
+    const rt = (rvp.today && rvp.today.avg_ms) || {};
+    const ry = (rvp.yesterday && rvp.yesterday.avg_ms) || {};
+    const rd = rvp.delta || {};
+    const impToday = Number(rt.improvement_pct) || 0;
+    const impYest = Number(ry.improvement_pct) || 0;
+    const impCls = impToday >= 0 ? 'ok' : 'danger';
+    const rvpHtml = '<div class="card-pad" style="border-top:1px solid var(--border);padding-top:12px">' +
+      '<strong>Wodenbase 相比 MySQL：</strong>' +
+      '<span class="tag ' + impCls + '">今日平均耗时' + (impToday >= 0 ? '提升 ' : '增加 ') + Math.abs(impToday).toFixed(1) + '%</span> ' +
+      '<span class="muted">倍率 ' + esc(Number(rt.speedup || 0).toFixed(2)) + '× · 昨日 ' +
+      (impYest >= 0 ? '提升 ' : '增加 ') + Math.abs(impYest).toFixed(1) + '%（' + esc(Number(ry.speedup || 0).toFixed(2)) + '×）· 两日基数 ' +
+      esc(rt.primary || 0) + 'ms vs ' + esc(rt.replica || 0) + 'ms / ' + esc(ry.primary || 0) + 'ms vs ' + esc(ry.replica || 0) + 'ms</span>' +
+      '<div class="muted" style="margin-top:4px">提升百分比 = (MySQL 平均 − Wodenbase 平均) / MySQL 平均；正数表示 Wodenbase 更快；两日提升变化 ' +
+      esc(Number(rd.avg_ms_improvement_pct_change || 0).toFixed(2)) + ' 个百分点</div></div>';
+    body.innerHTML = '<div class="grid-two even">' +
+      daySideTable('主库（MySQL）', 'primary', d) +
+      daySideTable('从库 / Wodenbase', 'replica', d) +
+      '</div>' + rvpHtml;
+  }
+  async function loadDayCompare(force) {
+    if (dayCompareTimer) { clearTimeout(dayCompareTimer); dayCompareTimer = null; }
+    const seq = ++dayCompareSeq;
+    const status = $('dayCompareStatus');
+    if (status && force) status.textContent = '刷新中…';
+    try {
+      const d = await api('/api/analysis/day-compare' + (force ? '?refresh=1' : ''));
+      if (seq !== dayCompareSeq) return;
+      renderDayCompare(d);
+      if (d.ready === false || d.refreshing === true) {
+        dayCompareTimer = setTimeout(() => { dayCompareTimer = null; loadDayCompare(false); }, 900);
+      }
+    } catch (e) {
+      if (e.message === 'unauthorized') return;
+      if (status) status.textContent = '加载失败';
+      const body = $('dayCompareBody');
+      if (body) body.innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
     }
   }
 
@@ -3707,7 +3909,11 @@
     btn.textContent = '生成中…';
     try {
       const range = ($('aRange') && $('aRange').value) || 'today';
-      const r = await fetch('/api/analysis/export.json?range=' + encodeURIComponent(range), { cache: 'no-store' });
+      const side = ($('aTarget') && $('aTarget').value) === 'replica' ? 'replica' : 'primary';
+      const latency = ($('aLatency') && $('aLatency').value) || '';
+      let expUrl = '/api/analysis/export.json?range=' + encodeURIComponent(range) + '&side=' + encodeURIComponent(side);
+      if (latency) expUrl += '&latency_bucket=' + encodeURIComponent(latency);
+      const r = await fetch(expUrl, { cache: 'no-store' });
       if (r.status === 401) { location.href = '/login'; return; }
       if (!r.ok) {
         let msg = 'HTTP ' + r.status;
@@ -3946,11 +4152,26 @@
       (grouped ? '；当前按 SQL 模板归类展示' : (perSqlCap > 0 ? '；同类 SQL 每类最多 ' + perSqlCap + ' 条' : '')));
     updateCompareSelectionNote();
   }
-  async function loadCompare() {
+  let compareTimer = null;
+  let compareSeq = 0;
+  async function loadCompare(force) {
+    if (compareTimer) { clearTimeout(compareTimer); compareTimer = null; }
+    const seq = ++compareSeq;
     $('cmpBody').innerHTML = '<tr><td colspan="11" class="empty-inline">加载中…</td></tr>';
     try {
-      const d = await api('/api/analysis/compare?' + compareFilterQuery());
+      let q = compareFilterQuery();
+      if (force) q += '&refresh=1';
+      const d = await api('/api/analysis/compare?' + q);
+      if (seq !== compareSeq) return;
+      if (d.ready === false) {
+        $('cmpBody').innerHTML = '<tr><td colspan="11" class="empty-inline">后台计算中…稍后自动刷新</td></tr>';
+        compareTimer = setTimeout(() => { compareTimer = null; loadCompare(false); }, 900);
+        return;
+      }
       renderCompare(d);
+      if (d.refreshing === true) {
+        compareTimer = setTimeout(() => { compareTimer = null; loadCompare(false); }, 1000);
+      }
     } catch (e) {
       if (e.message === 'unauthorized') return;
       $('cmpBody').innerHTML = '<tr><td colspan="11" class="empty-inline">加载失败：' + esc(e.message) + '</td></tr>';
@@ -4258,7 +4479,11 @@
       if (el) drawLineChart(el, item.spec);
     });
   }
-  async function loadChart(keepZoom) {
+  let chartTimer = null;
+  let chartSeq = 0;
+  async function loadChart(keepZoom, force) {
+    if (chartTimer) { clearTimeout(chartTimer); chartTimer = null; }
+    const seq = ++chartSeq;
     const keep = keepZoom === true && chartZoom !== null;
     if (!keep) {
       chartZoom = null;
@@ -4268,7 +4493,17 @@
     const info = $('chartInfo');
     $('chartCacheNote').textContent = '加载中…';
     try {
-      const d = await api('/api/analysis/timeseries?' + chartFilterQuery(true, true));
+      let cq = chartFilterQuery(true, true);
+      if (force) cq += '&refresh=1';
+      const d = await api('/api/analysis/timeseries?' + cq);
+      if (seq !== chartSeq) return;
+      if (d.ready === false) {
+        $('chartWrap').innerHTML = '<div class="empty-inline">后台聚合中…稍后自动刷新</div>';
+        $('chartCacheNote').textContent = '后台聚合中…';
+        info.textContent = '后台聚合中…';
+        chartTimer = setTimeout(() => { chartTimer = null; loadChart(keep); }, 900);
+        return;
+      }
       const points = Array.isArray(d.points) ? d.points : [];
       if (!keep && (d.mode || 'time') === 'time' && points.length) {
         let minKey = Infinity, maxKey = -Infinity;
@@ -4313,6 +4548,9 @@
       $('chartCacheNote').textContent = d.cache_hit ? '缓存命中' : (d.incremental ? '增量更新' : '已刷新');
       currentChartFilter = chartFilterQuery(true, false);
       updateChartZoomLabel();
+      if (d.refreshing === true) {
+        chartTimer = setTimeout(() => { chartTimer = null; loadChart(keep); }, 1000);
+      }
     } catch (e) {
       if (e.message === 'unauthorized') return;
       $('chartWrap').innerHTML = '<div class="empty-inline">加载失败：' + esc(e.message) + '</div>';
@@ -5996,7 +6234,7 @@
   });
   $('dataRange').addEventListener('change', () => { dataOffset = 0; loadData(); });
   if ($('dataGroupSql')) $('dataGroupSql').addEventListener('change', () => { dataOffset = 0; loadData(); });
-  $('dataRefresh').addEventListener('click', () => { dataOffset = 0; loadData(); });
+  $('dataRefresh').addEventListener('click', () => { dataOffset = 0; loadData(true); });
   $('dataPrev').addEventListener('click', () => {
     dataOffset = Math.max(0, dataOffset - dataLimit);
     loadData();
@@ -6008,12 +6246,14 @@
     }
   });
 
-  $('analysisRefresh').addEventListener('click', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
+  $('analysisRefresh').addEventListener('click', () => { loadAnalysis(true); loadCompare(true); loadDayCompare(true); loadChart(false, true); loadManualHistory(); });
   $('aRange').addEventListener('change', () => { loadAnalysis(); loadCompare(); loadChart(); loadManualHistory(); });
+  if ($('aLatency')) $('aLatency').addEventListener('change', () => { loadAnalysis(); });
+  if ($('dayCompareRefresh')) $('dayCompareRefresh').addEventListener('click', () => { loadDayCompare(true); });
   if ($('aGroupSql')) $('aGroupSql').addEventListener('change', () => { syncAnalyticsGroupControl(); loadAnalysis(); loadCompare(); });
   if ($('aPerSql')) $('aPerSql').addEventListener('change', () => { loadAnalysis(); loadCompare(); });
   syncAnalyticsGroupControl();
-  if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis) renderAnalytics(currentAnalysis); });
+  if ($('aTarget')) $('aTarget').addEventListener('change', () => { if (currentAnalysis && currentAnalysis.ready !== false) renderAnalytics(currentAnalysis); loadAnalysis(); });
   if ($('analysisExport')) $('analysisExport').addEventListener('click', exportAnalysisBundle);
   if ($('cmpApply')) $('cmpApply').addEventListener('click', loadCompare);
   if ($('cmpRefresh')) $('cmpRefresh').addEventListener('click', loadCompare);
@@ -6037,7 +6277,7 @@
   });
   if ($('chartMode')) $('chartMode').addEventListener('change', () => { updateChartBucketOptions(); loadChart(); });
   if ($('chartApply')) $('chartApply').addEventListener('click', () => loadChart());
-  if ($('chartRefresh')) $('chartRefresh').addEventListener('click', () => loadChart(true));
+  if ($('chartRefresh')) $('chartRefresh').addEventListener('click', () => loadChart(true, true));
   if ($('chartBucket')) $('chartBucket').addEventListener('change', () => loadChart());
   if ($('chartMetric')) $('chartMetric').addEventListener('change', () => loadChart());
   if ($('chartStatus')) $('chartStatus').addEventListener('change', () => loadChart());
@@ -6247,9 +6487,9 @@
       refreshStatusLogs();
     } else if (currentPage === 'data') {
       dataOffset = 0;
-      loadData();
+      loadData(true);
     } else if (currentPage === 'analytics') {
-      loadAnalysis();
+      loadAnalysis(true); loadCompare(true); loadDayCompare(true);
     } else if (currentPage === 'replica') {
       loadReplicaTables(true);
       loadPendingSql();

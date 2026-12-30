@@ -8,6 +8,7 @@
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <set>
@@ -150,12 +151,31 @@ bool host_allowed(const std::string& value, const std::string& bound_host,
 Dashboard::Dashboard(ProxyContext* ctx) : auth_(ctx != nullptr ? ctx->auth() : nullptr), ctx_(ctx), manual_(ctx != nullptr ? ctx->sql_store() : nullptr) {}
 
 Dashboard::~Dashboard() {
+  shutdown();
   // The HTTP server owns its own libuv loop and runs on a helper thread. The
   // process normally exits via the proxy loop; detach and intentionally leak
   // rather than destroying an object that thread may still be using. The OS
   // reclaims it at exit.
   if (thread_.joinable()) thread_.detach();
   server_ = nullptr;
+}
+
+void Dashboard::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(bg_mu_);
+    bg_stop_.store(true);
+    bg_queue_.clear();
+  }
+  bg_cv_.notify_all();
+  if (ctx_ != nullptr && ctx_->sql_store() != nullptr) {
+    ctx_->sql_store()->cancel_analysis();
+  }
+  if (analysis_worker_.joinable()) analysis_worker_.join();
+  {
+    std::lock_guard<std::mutex> lock(bg_mu_);
+    bg_inflight_.clear();
+    bg_started_ = false;
+  }
 }
 
 std::size_t Dashboard::session_count() { return sessions_.size(); }
@@ -507,6 +527,13 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
     if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
     route_analysis(req, resp);
   });
+  server_->get("/api/analysis/day-compare", [this](uvcpp::uvcpp_http_request& req,
+                                                   uvcpp::uvcpp_http_response& resp,
+                                                   uvcpp::uvcpp_tcp_client*) {
+    std::string user;
+    if (!session_ok(req, &user)) { unauthorized(resp, true); return; }
+    route_analysis_day_compare(req, resp);
+  });
   server_->get("/api/analysis/compare", [this](uvcpp::uvcpp_http_request& req,
                                                 uvcpp::uvcpp_http_response& resp,
                                                 uvcpp::uvcpp_tcp_client*) {
@@ -851,6 +878,30 @@ bool Dashboard::start(const Config& cfg, std::string* err) {
   if (listen_rc != 0) {
     *err = "dashboard listen failed: code " + std::to_string(listen_rc);
     return false;
+  }
+  if (const char* env = std::getenv("UVDBPROXY_ANALYSIS_REFRESH_MS")) {
+    long v = std::strtol(env, nullptr, 10);
+    if (v >= 200 && v <= 60000) bg_refresh_ms_ = static_cast<uint64_t>(v);
+  }
+  if (const char* env = std::getenv("UVDBPROXY_ANALYSIS_COLD_WAIT_MS")) {
+    long v = std::strtol(env, nullptr, 10);
+    if (v >= 0 && v <= 1000) bg_cold_wait_ms_ = static_cast<uint64_t>(v);
+  }
+  if (ctx_ != nullptr && ctx_->sql_store() != nullptr) {
+    if (const char* env = std::getenv("UVDBPROXY_ANALYSIS_TIMEOUT_MS")) {
+      long v = std::strtol(env, nullptr, 10);
+      if (v >= 10 && v <= 120000) {
+        ctx_->sql_store()->set_analysis_timeout_ms(static_cast<int>(v));
+      }
+    }
+  }
+  if (!bg_started_) {
+    {
+      std::lock_guard<std::mutex> lock(bg_mu_);
+      bg_stop_.store(false);
+    }
+    analysis_worker_ = std::thread([this]() { analysis_worker_loop(); });
+    bg_started_ = true;
   }
   ws_start();
   thread_ = std::thread([this]() { server_->run(); });
@@ -3239,6 +3290,10 @@ SqlCompareFilter parse_compare_filter(const std::string& url) {
   f.q = url_decode(query_value(url, "q", ""));
   f.faster = url_decode(query_value(url, "faster", ""));
   f.latency_basis = url_decode(query_value(url, "latency_basis", "slow"));
+  const std::string side_param = url_decode(query_value(url, "side", ""));
+  if (side_param == "primary" || side_param == "replica") {
+    f.latency_basis = side_param;
+  }
   if (f.latency_basis != "fast" && f.latency_basis != "primary" &&
       f.latency_basis != "replica" && f.latency_basis != "slow") {
     f.latency_basis = "slow";
@@ -3251,6 +3306,14 @@ SqlCompareFilter parse_compare_filter(const std::string& url) {
   f.min_diff_ms = query_u64(url, "min_diff_ms", 0);
   f.min_ms = query_u64(url, "min_ms", 0);
   f.max_ms = query_u64(url, "max_ms", 0);
+  const std::string bucket = url_decode(query_value(url, "latency_bucket", ""));
+  if (!bucket.empty()) {
+    uint64_t bmin = 0, bmax = 0;
+    if (SqlStore::parse_latency_bucket(bucket, &bmin, &bmax)) {
+      if (bmin > f.min_ms) f.min_ms = bmin;
+      if (bmax > 0 && (f.max_ms == 0 || bmax < f.max_ms)) f.max_ms = bmax;
+    }
+  }
   f.limit = static_cast<int>(query_u64(url, "limit", 100));
   if (f.limit <= 0) f.limit = 100;
   if (f.limit > 500) f.limit = 500;
@@ -3343,13 +3406,932 @@ std::string normalize_time_range(const std::string& raw, const std::string& def)
   if (r == "week") r = "7d";
   else if (r == "month") r = "30d";
   else if (r == "year" || r == "1y") r = "365d";
-  if (r == "today" || r == "24h" || r == "7d" || r == "30d" ||
-      r == "365d" || r == "all") {
+  if (r == "today" || r == "yesterday" || r == "24h" || r == "7d" ||
+      r == "30d" || r == "365d" || r == "all") {
     return r;
   }
   return def;
 }
 }  // namespace
+
+
+namespace {
+
+std::string fmt_fixed2(double v) {
+  std::ostringstream os;
+  os.setf(std::ios::fixed);
+  os << std::setprecision(2) << (std::isfinite(v) ? v : 0.0);
+  return os.str();
+}
+
+void append_duration_buckets_json(std::ostringstream& os, const uint64_t* fine) {
+  const uint64_t ge100 = fine[1] + fine[2] + fine[3] + fine[4] + fine[5];
+  const uint64_t ge500 = fine[2] + fine[3] + fine[4] + fine[5];
+  const uint64_t ge1000 = fine[3] + fine[4] + fine[5];
+  os << "{\"lt100ms\":" << fine[0]
+     << ",\"ms100_500ms\":" << fine[1]
+     << ",\"ms500_1s\":" << fine[2]
+     << ",\"ms100_1s\":" << (fine[1] + fine[2])
+     << ",\"s1_5\":" << fine[3]
+     << ",\"s5_10\":" << fine[4]
+     << ",\"gte10s\":" << fine[5]
+     << ",\"ge100ms\":" << ge100
+     << ",\"ge500ms\":" << ge500
+     << ",\"ge1000ms\":" << ge1000 << "}";
+}
+
+void append_status_counts_json(std::ostringstream& os, const uint64_t* status) {
+  os << "{\"success\":" << status[0]
+     << ",\"inconsistent\":" << status[1]
+     << ",\"row_order\":" << status[2]
+     << ",\"error\":" << status[3]
+     << ",\"skipped\":" << status[4]
+     << ",\"tolerated\":" << status[5] << "}";
+}
+
+void append_kind_counts_json(std::ostringstream& os, const uint64_t* kind) {
+  os << "{\"SELECT\":" << kind[0]
+     << ",\"UPDATE\":" << kind[1]
+     << ",\"INSERT\":" << kind[2]
+     << ",\"DELETE\":" << kind[3]
+     << ",\"DDL\":" << kind[4]
+     << ",\"OTHER\":" << kind[5] << "}";
+}
+
+void append_analysis_side_json(std::ostringstream& os, const SqlAnalysis& a,
+                               bool replica, int per_sql_limit,
+                               bool group_sql) {
+  const uint64_t total = replica ? a.replica_total : a.total;
+  const uint64_t sum = replica ? a.replica_sum_ms : a.sum_ms;
+  const uint64_t* status = replica ? a.replica_status_counts : a.status_counts;
+  const uint64_t* kind = replica ? a.replica_kind_counts : a.kind_counts;
+  const uint64_t single = replica ? a.replica_single_table : a.single_table;
+  const uint64_t multi = replica ? a.replica_multi_table : a.multi_table;
+  const uint64_t* fine = replica ? a.replica_duration_buckets_fine
+                                 : a.duration_buckets_fine;
+  const uint64_t p50 = replica ? a.replica_p50_ms : a.p50_ms;
+  const uint64_t p95 = replica ? a.replica_p95_ms : a.p95_ms;
+  const uint64_t max_ms = replica ? a.replica_max_ms : a.max_ms;
+  const auto& top = replica ? a.replica_top_slow : a.top_slow;
+  const bool estimated = replica ? a.replica_top_slow_estimated
+                                 : a.top_slow_estimated;
+  const double avg = total > 0 ? static_cast<double>(sum) /
+                                     static_cast<double>(total)
+                               : 0.0;
+  os << "{\"total\":" << total
+     << ",\"sum_ms\":" << sum
+     << ",\"avg_ms\":" << fmt_fixed2(avg)
+     << ",\"per_sql_limit\":" << per_sql_limit
+     << ",\"group_sql\":" << (group_sql ? "true" : "false")
+     << ",\"status_counts\":";
+  append_status_counts_json(os, status);
+  os << ",\"kind_counts\":";
+  append_kind_counts_json(os, kind);
+  os << ",\"single_table\":" << single
+     << ",\"multi_table\":" << multi
+     << ",\"duration_buckets\":";
+  append_duration_buckets_json(os, fine);
+  os << ",\"p50_ms\":" << p50 << ",\"p95_ms\":" << p95
+     << ",\"max_ms\":" << max_ms
+     << ",\"top_slow_group_estimated\":"
+     << (estimated ? "true" : "false")
+     << ",\"top_slow\":[";
+  for (std::size_t i = 0; i < top.size(); ++i) {
+    if (i) os << ",";
+    os << record_to_json(top[i]);
+  }
+  os << "]}";
+}
+
+std::string build_analysis_payload(const SqlQueryFilter& filter, int top_limit,
+                                   const SqlAnalysis& a) {
+  const int per_sql_limit = filter.per_sql_limit > 100
+                                ? 100
+                                : (filter.per_sql_limit > 0
+                                       ? filter.per_sql_limit
+                                       : 0);
+  const bool group_sql = filter.group_sql;
+  const std::string side = filter.latency_side == "replica" ? "replica"
+                                                             : "primary";
+  const double avg =
+      a.total > 0 ? static_cast<double>(a.sum_ms) / a.total : 0.0;
+  std::ostringstream os;
+  os << "{\"ok\":true,\"range\":" << json_quote(filter.range)
+     << ",\"side\":" << json_quote(side)
+     << ",\"latency_bucket\":" << json_quote(filter.latency_bucket)
+     << ",\"min_ms\":" << filter.min_ms
+     << ",\"max_ms\":" << filter.max_ms
+     << ",\"top_limit\":" << top_limit
+     << ",\"per_sql_limit\":" << per_sql_limit
+     << ",\"group_sql\":" << (group_sql ? "true" : "false")
+     << ",\"total\":" << a.total
+     << ",\"sum_ms\":" << a.sum_ms
+     << ",\"avg_ms\":" << fmt_fixed2(avg)
+     << ",\"status_counts\":";
+  append_status_counts_json(os, a.status_counts);
+  os << ",\"kind_counts\":";
+  append_kind_counts_json(os, a.kind_counts);
+  os << ",\"single_table\":" << a.single_table
+     << ",\"multi_table\":" << a.multi_table
+     << ",\"duration_buckets\":";
+  append_duration_buckets_json(os, a.duration_buckets_fine);
+  os << ",\"p50_ms\":" << a.p50_ms << ",\"p95_ms\":" << a.p95_ms
+     << ",\"max_ms\":" << a.max_ms
+     << ",\"dropped_queue\":" << a.dropped
+     << ",\"top_slow_group_estimated\":"
+     << (a.top_slow_estimated ? "true" : "false")
+     << ",\"top_slow\":[";
+  for (std::size_t i = 0; i < a.top_slow.size(); ++i) {
+    if (i) os << ",";
+    os << record_to_json(a.top_slow[i]);
+  }
+  os << "],\"replica\":";
+  append_analysis_side_json(os, a, true, per_sql_limit, group_sql);
+  os << "}";
+  return os.str();
+}
+
+std::string build_compare_payload(const SqlCompareFilter& filter,
+                                  int64_t max_id, const SqlComparePage& page) {
+  std::ostringstream os;
+  os << "{\"ok\":true,\"cache_hit\":false,\"max_id\":" << max_id
+     << ",\"total\":" << page.total << ",\"limit\":" << filter.limit
+     << ",\"offset\":" << filter.offset
+     << ",\"per_sql_limit\":" << filter.per_sql_limit
+     << ",\"group_sql\":"
+     << ((filter.group_sql && filter.group_key.empty()) ? "true" : "false")
+     << ",\"records\":[";
+  for (std::size_t i = 0; i < page.rows.size(); ++i) {
+    if (i) os << ",";
+    os << compare_row_to_json(page.rows[i]);
+  }
+  os << "]}";
+  return os.str();
+}
+
+std::string build_sql_page_payload(const SqlQueryFilter& filter,
+                                     const SqlQueryPage& page) {
+  std::ostringstream os;
+  const std::string side = filter.latency_side == "replica" ? "replica"
+                                                             : "primary";
+  os << "{\"ok\":true,\"range\":" << json_quote(filter.range)
+     << ",\"side\":" << json_quote(side)
+     << ",\"latency_bucket\":" << json_quote(filter.latency_bucket)
+     << ",\"min_ms\":" << filter.min_ms
+     << ",\"max_ms\":" << filter.max_ms
+     << ",\"total\":" << page.total
+     << ",\"limit\":" << page.limit << ",\"offset\":" << page.offset
+     << ",\"group_sql\":" << (page.group_sql ? "true" : "false")
+     << ",\"records\":[";
+  for (std::size_t i = 0; i < page.records.size(); ++i) {
+    if (i) os << ",";
+    os << record_to_json(page.records[i]);
+  }
+  os << "]}";
+  return os.str();
+}
+
+struct DaySideStats {
+  uint64_t total = 0;
+  uint64_t sum_ms = 0;
+  uint64_t p50_ms = 0;
+  uint64_t p95_ms = 0;
+  uint64_t max_ms = 0;
+  uint64_t fine[6] = {0, 0, 0, 0, 0, 0};
+  uint64_t status[6] = {0, 0, 0, 0, 0, 0};
+};
+
+DaySideStats day_side_stats(const SqlAnalysis& a, bool replica) {
+  DaySideStats s;
+  s.total = replica ? a.replica_total : a.total;
+  s.sum_ms = replica ? a.replica_sum_ms : a.sum_ms;
+  s.p50_ms = replica ? a.replica_p50_ms : a.p50_ms;
+  s.p95_ms = replica ? a.replica_p95_ms : a.p95_ms;
+  s.max_ms = replica ? a.replica_max_ms : a.max_ms;
+  const uint64_t* fine = replica ? a.replica_duration_buckets_fine
+                                 : a.duration_buckets_fine;
+  const uint64_t* status = replica ? a.replica_status_counts : a.status_counts;
+  for (int i = 0; i < 6; ++i) {
+    s.fine[i] = fine[i];
+    s.status[i] = status[i];
+  }
+  return s;
+}
+
+void append_day_side_json(std::ostringstream& os, const DaySideStats& s) {
+  const uint64_t ge100 = s.fine[1] + s.fine[2] + s.fine[3] + s.fine[4] + s.fine[5];
+  const uint64_t ge500 = s.fine[2] + s.fine[3] + s.fine[4] + s.fine[5];
+  const uint64_t ge1000 = s.fine[3] + s.fine[4] + s.fine[5];
+  const double avg = s.total > 0
+                         ? static_cast<double>(s.sum_ms) /
+                               static_cast<double>(s.total)
+                         : 0.0;
+  auto pct = [&](uint64_t n) {
+    return s.total > 0
+               ? static_cast<double>(n) * 100.0 /
+                     static_cast<double>(s.total)
+               : 0.0;
+  };
+  os << "{\"total\":" << s.total
+     << ",\"sum_ms\":" << s.sum_ms
+     << ",\"avg_ms\":" << fmt_fixed2(avg)
+     << ",\"p50_ms\":" << s.p50_ms
+     << ",\"p95_ms\":" << s.p95_ms
+     << ",\"max_ms\":" << s.max_ms
+     << ",\"success\":" << s.status[0]
+     << ",\"success_pct\":" << fmt_fixed2(pct(s.status[0]))
+     << ",\"slow\":{\"ge100ms\":" << ge100
+     << ",\"ge500ms\":" << ge500
+     << ",\"ge1000ms\":" << ge1000 << "}"
+     << ",\"slow_pct\":{\"ge100ms\":" << fmt_fixed2(pct(ge100))
+     << ",\"ge500ms\":" << fmt_fixed2(pct(ge500))
+     << ",\"ge1000ms\":" << fmt_fixed2(pct(ge1000)) << "}"
+     << ",\"slow_ge100ms\":" << ge100
+     << ",\"slow_ge500ms\":" << ge500
+     << ",\"slow_ge1000ms\":" << ge1000
+     << ",\"slow_pct_ge100ms\":" << fmt_fixed2(pct(ge100))
+     << ",\"slow_pct_ge500ms\":" << fmt_fixed2(pct(ge500))
+     << ",\"slow_pct_ge1000ms\":" << fmt_fixed2(pct(ge1000))
+     << ",\"status_counts\":";
+  append_status_counts_json(os, s.status);
+  os << "}";
+}
+
+void append_count_delta(std::ostringstream& os, uint64_t yest, uint64_t today) {
+  const long long abs = static_cast<long long>(today) -
+                        static_cast<long long>(yest);
+  const double pct = yest > 0 ? static_cast<double>(abs) * 100.0 /
+                                    static_cast<double>(yest)
+                              : 0.0;
+  const char* dir = abs > 0 ? "increase" : (abs < 0 ? "decrease" : "same");
+  os << "{\"yesterday\":" << yest << ",\"today\":" << today
+     << ",\"abs\":" << abs
+     << ",\"delta_abs\":" << abs
+     << ",\"pct\":" << fmt_fixed2(pct)
+     << ",\"delta_pct\":" << fmt_fixed2(pct)
+     << ",\"baseline_zero\":" << (yest == 0 ? "true" : "false")
+     << ",\"direction\":" << json_quote(dir) << "}";
+}
+
+void append_latency_delta(std::ostringstream& os, double yest, double today) {
+  const double abs = today - yest;
+  const double pct = yest > 0.0 ? abs * 100.0 / yest : 0.0;
+  const bool faster = today < yest;
+  const bool slower = today > yest;
+  const char* dir = faster ? "faster" : (slower ? "slower" : "same");
+  os << "{\"yesterday\":" << fmt_fixed2(yest)
+     << ",\"today\":" << fmt_fixed2(today)
+     << ",\"abs\":" << fmt_fixed2(abs)
+     << ",\"delta_abs\":" << fmt_fixed2(abs)
+     << ",\"pct\":" << fmt_fixed2(pct)
+     << ",\"delta_pct\":" << fmt_fixed2(pct)
+     << ",\"baseline_zero\":" << (yest <= 0.0 ? "true" : "false")
+     << ",\"direction\":" << json_quote(dir)
+     << ",\"faster\":" << (faster ? "true" : "false") << "}";
+}
+
+void append_day_delta_json(std::ostringstream& os, const DaySideStats& yest,
+                           const DaySideStats& today) {
+  const double y_avg = yest.total > 0
+                           ? static_cast<double>(yest.sum_ms) / yest.total
+                           : 0.0;
+  const double t_avg = today.total > 0
+                           ? static_cast<double>(today.sum_ms) / today.total
+                           : 0.0;
+  auto slow = [](const DaySideStats& s, int kind) {
+    if (kind == 0) return s.fine[1] + s.fine[2] + s.fine[3] + s.fine[4] + s.fine[5];
+    if (kind == 1) return s.fine[2] + s.fine[3] + s.fine[4] + s.fine[5];
+    return s.fine[3] + s.fine[4] + s.fine[5];
+  };
+  os << "{\"total\":";
+  append_count_delta(os, yest.total, today.total);
+  os << ",\"avg_ms\":";
+  append_latency_delta(os, y_avg, t_avg);
+  os << ",\"p50_ms\":";
+  append_latency_delta(os, static_cast<double>(yest.p50_ms),
+                       static_cast<double>(today.p50_ms));
+  os << ",\"p95_ms\":";
+  append_latency_delta(os, static_cast<double>(yest.p95_ms),
+                       static_cast<double>(today.p95_ms));
+  os << ",\"max_ms\":";
+  append_latency_delta(os, static_cast<double>(yest.max_ms),
+                       static_cast<double>(today.max_ms));
+  os << ",\"success\":";
+  append_count_delta(os, yest.status[0], today.status[0]);
+  os << ",\"slow_ge100ms\":";
+  append_count_delta(os, slow(yest, 0), slow(today, 0));
+  os << ",\"slow_ge500ms\":";
+  append_count_delta(os, slow(yest, 1), slow(today, 1));
+  os << ",\"slow_ge1000ms\":";
+  append_count_delta(os, slow(yest, 2), slow(today, 2));
+  os << "}";
+}
+
+void append_replica_vs_primary_day(std::ostringstream& os,
+                                   const DaySideStats& primary,
+                                   const DaySideStats& replica) {
+  const double p_avg = primary.total > 0
+                           ? static_cast<double>(primary.sum_ms) / primary.total
+                           : 0.0;
+  const double r_avg = replica.total > 0
+                           ? static_cast<double>(replica.sum_ms) / replica.total
+                           : 0.0;
+  const double imp =
+      p_avg > 0.0 ? (p_avg - r_avg) * 100.0 / p_avg : 0.0;
+  const double speedup = r_avg > 0.0 ? p_avg / r_avg : 0.0;
+  const bool available = primary.total > 0 && replica.total > 0 &&
+                         (p_avg > 0.0 || r_avg > 0.0);
+  const double p95_imp =
+      primary.p95_ms > 0
+          ? (static_cast<double>(primary.p95_ms) - replica.p95_ms) * 100.0 /
+                static_cast<double>(primary.p95_ms)
+          : 0.0;
+  const double p95_speedup =
+      replica.p95_ms > 0
+          ? static_cast<double>(primary.p95_ms) / replica.p95_ms
+          : 0.0;
+  os << "{\"available\":" << (available ? "true" : "false")
+     << ",\"primary_avg_ms\":" << fmt_fixed2(p_avg)
+     << ",\"replica_avg_ms\":" << fmt_fixed2(r_avg)
+     << ",\"avg_speedup\":" << fmt_fixed2(speedup)
+     << ",\"avg_improvement_pct\":" << fmt_fixed2(imp)
+     << ",\"avg_ms\":{\"primary\":" << fmt_fixed2(p_avg)
+     << ",\"replica\":" << fmt_fixed2(r_avg)
+     << ",\"diff_ms\":" << fmt_fixed2(r_avg - p_avg)
+     << ",\"speedup\":" << fmt_fixed2(speedup)
+     << ",\"improvement_pct\":" << fmt_fixed2(imp) << "}"
+     << ",\"p95_ms\":{\"primary\":" << primary.p95_ms
+     << ",\"replica\":" << replica.p95_ms
+     << ",\"diff_ms\":"
+     << (static_cast<long long>(replica.p95_ms) -
+         static_cast<long long>(primary.p95_ms))
+     << ",\"speedup\":" << fmt_fixed2(p95_speedup)
+     << ",\"improvement_pct\":" << fmt_fixed2(p95_imp) << "}}";
+}
+
+std::string build_day_compare_payload(
+    const std::string& today_date, const std::string& yest_date,
+    const std::string& today_lower, const std::string& today_upper,
+    const std::string& yest_lower, const std::string& yest_upper,
+    const SqlAnalysis& today_a, const SqlAnalysis& yest_a) {
+  const DaySideStats tp = day_side_stats(today_a, false);
+  const DaySideStats tr = day_side_stats(today_a, true);
+  const DaySideStats yp = day_side_stats(yest_a, false);
+  const DaySideStats yr = day_side_stats(yest_a, true);
+  const double t_p_avg = tp.total > 0 ? static_cast<double>(tp.sum_ms) / tp.total : 0.0;
+  const double t_r_avg = tr.total > 0 ? static_cast<double>(tr.sum_ms) / tr.total : 0.0;
+  const double y_p_avg = yp.total > 0 ? static_cast<double>(yp.sum_ms) / yp.total : 0.0;
+  const double y_r_avg = yr.total > 0 ? static_cast<double>(yr.sum_ms) / yr.total : 0.0;
+  const double t_imp = t_p_avg > 0.0 ? (t_p_avg - t_r_avg) * 100.0 / t_p_avg : 0.0;
+  const double y_imp = y_p_avg > 0.0 ? (y_p_avg - y_r_avg) * 100.0 / y_p_avg : 0.0;
+  const double t_speed = t_r_avg > 0.0 ? t_p_avg / t_r_avg : 0.0;
+  const double y_speed = y_r_avg > 0.0 ? y_p_avg / y_r_avg : 0.0;
+  std::ostringstream os;
+  os << "{\"ok\":true"
+     << ",\"target_date\":" << json_quote(today_date)
+     << ",\"baseline_date\":" << json_quote(yest_date)
+     << ",\"today\":{\"date\":" << json_quote(today_date)
+     << ",\"label\":\"今天\""
+     << ",\"window\":{\"start\":" << json_quote(today_lower)
+     << ",\"end\":" << json_quote(today_upper) << "}"
+     << ",\"primary\":";
+  append_day_side_json(os, tp);
+  os << ",\"replica\":";
+  append_day_side_json(os, tr);
+  os << "},\"yesterday\":{\"date\":" << json_quote(yest_date)
+     << ",\"label\":\"昨天\""
+     << ",\"window\":{\"start\":" << json_quote(yest_lower)
+     << ",\"end\":" << json_quote(yest_upper) << "}"
+     << ",\"primary\":";
+  append_day_side_json(os, yp);
+  os << ",\"replica\":";
+  append_day_side_json(os, yr);
+  os << "},\"delta\":{\"from\":\"yesterday\",\"to\":\"today\""
+     << ",\"primary\":";
+  append_day_delta_json(os, yp, tp);
+  os << ",\"replica\":";
+  append_day_delta_json(os, yr, tr);
+  os << "},\"replica_vs_primary\":{\"today\":";
+  append_replica_vs_primary_day(os, tp, tr);
+  os << ",\"yesterday\":";
+  append_replica_vs_primary_day(os, yp, yr);
+  os << ",\"delta\":{\"avg_ms_improvement_pct_change\":"
+     << fmt_fixed2(t_imp - y_imp)
+     << ",\"avg_ms_speedup_change\":" << fmt_fixed2(t_speed - y_speed)
+     << ",\"today_improvement_pct\":" << fmt_fixed2(t_imp)
+     << ",\"yesterday_improvement_pct\":" << fmt_fixed2(y_imp)
+     << ",\"today_speedup\":" << fmt_fixed2(t_speed)
+     << ",\"yesterday_speedup\":" << fmt_fixed2(y_speed) << "}}}";
+  return os.str();
+}
+
+std::string shift_date_string(const std::string& date, int days) {
+  std::string lower, upper, norm;
+  if (!SqlStore::local_date_bounds_for_date(date, &lower, &upper, &norm)) {
+    return std::string();
+  }
+  int y = std::atoi(date.substr(0, 4).c_str());
+  int m = std::atoi(date.substr(5, 2).c_str());
+  int d = std::atoi(date.substr(8, 2).c_str());
+  std::tm tm{};
+  tm.tm_year = y - 1900;
+  tm.tm_mon = m - 1;
+  tm.tm_mday = d + days;
+  tm.tm_isdst = -1;
+  if (std::mktime(&tm) == static_cast<std::time_t>(-1)) return std::string();
+  char buf[16];
+  std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
+  return std::string(buf);
+}
+
+void parse_latency_filter_params(const std::string& url, SqlQueryFilter* filter) {
+  std::string side = url_decode(query_value(url, "latency_side", ""));
+  if (side.empty()) side = url_decode(query_value(url, "side", "primary"));
+  filter->latency_side = side == "replica" ? "replica" : "primary";
+  filter->latency_bucket =
+      url_decode(query_value(url, "latency_bucket", ""));
+  if (filter->latency_bucket.empty()) {
+    filter->latency_bucket = url_decode(query_value(url, "latency", ""));
+  }
+  filter->min_ms = query_u64(url, "min_ms", 0);
+  filter->max_ms = query_u64(url, "max_ms", 0);
+}
+
+}  // namespace
+
+bool Dashboard::enqueue_bg_job_locked(const BgJob& job, uint64_t now_ms) {
+  (void)now_ms;
+  if (bg_stop_.load()) return false;
+  if (bg_inflight_.count(job.key) != 0) return false;
+  static const std::size_t kMaxInflight = 32;
+  if (bg_inflight_.size() >= kMaxInflight) return false;
+  bg_inflight_.insert(job.key);
+  auto it = bg_snapshots_.find(job.key);
+  if (it != bg_snapshots_.end()) it->second.last_error.clear();
+  bg_queue_.push_back(job);
+  bg_cv_.notify_one();
+  return true;
+}
+
+std::string Dashboard::decorate_meta(
+    const std::string& payload, bool ready, bool loading, bool stale,
+    bool refreshing, bool cache_hit, const std::string& as_of,
+    int64_t as_of_id, uint64_t age_ms, const std::string& last_error,
+    bool include_cache_hit) const {
+  std::ostringstream meta;
+  meta << "\"ready\":" << (ready ? "true" : "false")
+       << ",\"loading\":" << (loading ? "true" : "false")
+       << ",\"stale\":" << (stale ? "true" : "false")
+       << ",\"refreshing\":" << (refreshing ? "true" : "false")
+       << ",\"as_of\":" << json_quote(as_of)
+       << ",\"as_of_id\":" << as_of_id
+       << ",\"age_ms\":" << age_ms
+       << ",\"refresh_interval_ms\":" << bg_refresh_ms_;
+  if (include_cache_hit) {
+    meta << ",\"cache_hit\":" << (cache_hit ? "true" : "false");
+  }
+  if (!last_error.empty()) {
+    meta << ",\"last_error\":" << json_quote(last_error);
+  }
+  if (!payload.empty() && payload.back() == '}') {
+    return payload.substr(0, payload.size() - 1) + "," + meta.str() + "}";
+  }
+  return payload;
+}
+
+std::string Dashboard::run_bg_job(const BgJob& job, std::string* error,
+                                  int64_t* max_id, std::string* as_of) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  if (store == nullptr || !store->is_open()) {
+    if (error != nullptr) *error = "SQLite store unavailable";
+    return std::string();
+  }
+  if (bg_stop_.load()) {
+    if (error != nullptr) *error = "analysis cancelled";
+    return std::string();
+  }
+  if (job.type == BgJobType::kAnalysis) {
+    SqlAnalysis a;
+    std::string err;
+    const int64_t id = store->max_record_id();
+    if (!store->analyze_filtered(job.filter, &a, &err, job.top_limit, true)) {
+      if (error != nullptr) *error = err.empty() ? "analysis failed" : err;
+      return std::string();
+    }
+    if (max_id != nullptr) *max_id = id;
+    if (as_of != nullptr) *as_of = iso8601_now();
+    return build_analysis_payload(job.filter, job.top_limit, a);
+  }
+  if (job.type == BgJobType::kCompare) {
+    SqlComparePage page;
+    std::string err;
+    const int64_t id = store->max_record_id();
+    if (!store->compare_query(job.compare_filter, 0, 0, &page, &err)) {
+      if (error != nullptr) *error = err.empty() ? "compare failed" : err;
+      return std::string();
+    }
+    if (max_id != nullptr) *max_id = id;
+    if (as_of != nullptr) *as_of = iso8601_now();
+    return build_compare_payload(job.compare_filter, id, page);
+  }
+  if (job.type == BgJobType::kSqlList) {
+    SqlQueryPage page;
+    std::string err;
+    if (!store->query(job.filter, &page, &err)) {
+      if (error != nullptr) *error = err.empty() ? "sql list failed" : err;
+      return std::string();
+    }
+    if (max_id != nullptr) *max_id = store->max_record_id();
+    if (as_of != nullptr) *as_of = iso8601_now();
+    return build_sql_page_payload(job.filter, page);
+  }
+  if (job.type == BgJobType::kTimeseries) {
+    const SqlTimeseriesFilter& filter = job.ts_filter;
+    const bool id_mode = job.ts_id_mode;
+    const std::string key = job.ts_inner_key;
+    const uint64_t now = cache_now_ms();
+    const int64_t current_max = store->max_record_id();
+    std::lock_guard<std::mutex> lock(analysis_cache_mu_);
+    auto it = timeseries_cache_.find(key);
+    bool incremental = false;
+    if (it != timeseries_cache_.end()) {
+      if (now - it->second.built_ms > 120000) {
+        timeseries_cache_.erase(it);
+        it = timeseries_cache_.end();
+      } else if (it->second.max_id == current_max && !it->second.json.empty()) {
+        if (max_id != nullptr) *max_id = it->second.max_id;
+        if (as_of != nullptr) *as_of = iso8601_now();
+        return it->second.json;
+      }
+    }
+    if (it == timeseries_cache_.end()) {
+      if (timeseries_cache_.size() > 8) timeseries_cache_.clear();
+      it = timeseries_cache_.emplace(key, TsCacheEntry()).first;
+      it->second.built_ms = now;
+    }
+    const int64_t after_id = it->second.primed ? it->second.max_id : 0;
+    incremental = it->second.primed;
+    std::vector<SqlTimeseriesAggRow> aggs;
+    int64_t snapshot_max = 0;
+    std::string err;
+    if (!store->timeseries_query(filter, after_id, &aggs, &snapshot_max,
+                                 &err)) {
+      if (error != nullptr) *error = err.empty() ? "timeseries failed" : err;
+      if (!it->second.primed && it->second.json.empty()) {
+        timeseries_cache_.erase(it);
+      }
+      return std::string();
+    }
+    if (snapshot_max < it->second.max_id) {
+      it->second.buckets.clear();
+      it->second.max_id = 0;
+      it->second.primed = false;
+      aggs.clear();
+      if (!store->timeseries_query(filter, 0, &aggs, &snapshot_max, &err)) {
+        if (error != nullptr) *error = err.empty() ? "timeseries failed" : err;
+        return std::string();
+      }
+    }
+    for (const SqlTimeseriesAggRow& row : aggs) {
+      TsAgg& agg = it->second.buckets[row.bucket][row.kind];
+      agg.count += row.count;
+      agg.sum_ms += row.sum_ms;
+      agg.max_ms = std::max(agg.max_ms, row.max_ms);
+    }
+    if (snapshot_max > it->second.max_id) it->second.max_id = snapshot_max;
+    it->second.primed = true;
+    it->second.built_ms = now;
+    if (max_id != nullptr) *max_id = it->second.max_id;
+    if (as_of != nullptr) *as_of = iso8601_now();
+
+    const std::size_t total_buckets = it->second.buckets.size();
+    const std::size_t skip_buckets =
+        total_buckets > 3000 ? total_buckets - 3000 : 0;
+    std::ostringstream os;
+    os << "{\"ok\":true,\"cache_hit\":false,\"incremental\":"
+       << (incremental ? "true" : "false") << ",\"mode\":"
+       << json_quote(id_mode ? "id" : "time") << ",\"metric\":"
+       << json_quote(filter.metric) << ",\"bucket_size\":" << filter.bucket
+       << ",\"max_id\":" << it->second.max_id << ",\"truncated\":"
+       << (skip_buckets ? "true" : "false") << ",\"points\":[";
+    std::size_t emitted = 0, idx = 0;
+    for (const auto& bucket_pair : it->second.buckets) {
+      if (idx++ < skip_buckets) continue;
+      if (emitted++) os << ",";
+      const auto& series = bucket_pair.second;
+      uint64_t total_count = 0;
+      long double total_sum = 0;
+      uint64_t total_max = 0;
+      for (const auto& kv : series) {
+        total_count += kv.second.count;
+        total_sum += kv.second.sum_ms;
+        total_max = std::max(total_max, kv.second.max_ms);
+      }
+      os << "{\"key\":" << bucket_pair.first << ",\"total\":{\"count\":"
+         << total_count << ",\"avg_ms\":" << std::fixed
+         << std::setprecision(2)
+         << (total_count ? static_cast<double>(total_sum / total_count) : 0.0)
+         << ",\"max_ms\":" << total_max << "},\"series\":{";
+      bool first = true;
+      for (const auto& kv : series) {
+        if (!first) os << ",";
+        first = false;
+        os << json_quote(kv.first) << ":{\"count\":" << kv.second.count
+           << ",\"avg_ms\":" << std::fixed << std::setprecision(2)
+           << (kv.second.count ? static_cast<double>(kv.second.sum_ms / kv.second.count) : 0.0)
+           << ",\"max_ms\":" << kv.second.max_ms << "}";
+      }
+      os << "}}";
+    }
+    os << "]}";
+    it->second.json = os.str();
+    return it->second.json;
+  }
+  // Day compare: target date (default local today) vs previous local day.
+  std::string t_date, b_date, t_lower, t_upper, b_lower, b_upper;
+  if (!job.target_date.empty()) {
+    if (!SqlStore::local_date_bounds_for_date(job.target_date, &t_lower,
+                                              &t_upper, &t_date)) {
+      if (error != nullptr) *error = "invalid target date";
+      return std::string();
+    }
+  } else if (!SqlStore::local_date_bounds_utc(0, &t_lower, &t_upper, &t_date)) {
+    if (error != nullptr) *error = "cannot resolve local today";
+    return std::string();
+  }
+  if (!job.baseline_date.empty()) {
+    if (!SqlStore::local_date_bounds_for_date(job.baseline_date, &b_lower,
+                                              &b_upper, &b_date)) {
+      if (error != nullptr) *error = "invalid baseline date";
+      return std::string();
+    }
+  } else if (!SqlStore::local_date_bounds_utc(-1, &b_lower, &b_upper,
+                                              &b_date)) {
+    if (error != nullptr) *error = "cannot resolve local yesterday";
+    return std::string();
+  }
+  SqlQueryFilter tf;
+  tf.time_from_utc = t_lower;
+  tf.time_to_utc = t_upper;
+  SqlAnalysis ta, ya;
+  std::string err;
+  if (bg_stop_.load()) {
+    if (error != nullptr) *error = "analysis cancelled";
+    return std::string();
+  }
+  if (!store->analyze_filtered(tf, &ta, &err, 0, false)) {
+    if (error != nullptr) *error = err.empty() ? "day stats failed" : err;
+    return std::string();
+  }
+  if (bg_stop_.load()) {
+    if (error != nullptr) *error = "analysis cancelled";
+    return std::string();
+  }
+  tf.time_from_utc = b_lower;
+  tf.time_to_utc = b_upper;
+  if (!store->analyze_filtered(tf, &ya, &err, 0, false)) {
+    if (error != nullptr) *error = err.empty() ? "day stats failed" : err;
+    return std::string();
+  }
+  if (max_id != nullptr) *max_id = store->max_record_id();
+  if (as_of != nullptr) *as_of = iso8601_now();
+  return build_day_compare_payload(t_date, b_date, t_lower, t_upper, b_lower,
+                                   b_upper, ta, ya);
+}
+
+void Dashboard::analysis_worker_loop() {
+  for (;;) {
+    BgJob job;
+    {
+      std::unique_lock<std::mutex> lock(bg_mu_);
+      bg_cv_.wait(lock, [this]() {
+        return bg_stop_.load() || !bg_queue_.empty();
+      });
+      if (bg_stop_.load() && bg_queue_.empty()) return;
+      job = std::move(bg_queue_.front());
+      bg_queue_.pop_front();
+      bg_running_ = true;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    std::string payload, error, as_of;
+    int64_t max_id = 0;
+    try {
+      payload = run_bg_job(job, &error, &max_id, &as_of);
+    } catch (const std::exception& e) {
+      error = std::string("analysis worker error: ") + e.what();
+    } catch (...) {
+      error = "analysis worker error";
+    }
+    if (error.empty() && payload.empty()) error = "analysis produced no result";
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    {
+      std::lock_guard<std::mutex> lock(bg_mu_);
+      bg_running_ = false;
+      bg_inflight_.erase(job.key);
+      if (error.empty()) {
+        auto old_it = bg_snapshots_.find(job.key);
+        if (old_it != bg_snapshots_.end()) {
+          bg_snapshot_bytes_ -= old_it->second.payload.size();
+        }
+        BgSnapshot snap;
+        snap.valid = true;
+        snap.payload = std::move(payload);
+        snap.built_ms = cache_now_ms();
+        snap.as_of = as_of;
+        snap.as_of_id = max_id;
+        bg_snapshot_bytes_ += snap.payload.size();
+        bg_snapshots_[job.key] = std::move(snap);
+        bg_errors_.erase(job.key);
+      } else {
+        auto it = bg_snapshots_.find(job.key);
+        if (it != bg_snapshots_.end() && it->second.valid) {
+          it->second.last_error = error;
+        } else {
+          bg_errors_[job.key] = {error, cache_now_ms()};
+        }
+      }
+      // Bound cache entries and bytes (evict oldest snapshot first). Keep the
+      // just-computed entry even if it alone exceeds the soft byte budget so
+      // the waiting/requesting caller still receives it, then release it on a
+      // subsequent insert.
+      static const std::size_t kMaxSnapshotBytes = 32u * 1024u * 1024u;
+      while (bg_snapshots_.size() > 64 ||
+             (bg_snapshot_bytes_ > kMaxSnapshotBytes &&
+              bg_snapshots_.size() > 1)) {
+        auto oldest = bg_snapshots_.end();
+        for (auto it = bg_snapshots_.begin(); it != bg_snapshots_.end(); ++it) {
+          if (it->first == job.key) continue;
+          if (oldest == bg_snapshots_.end() ||
+              it->second.built_ms < oldest->second.built_ms) {
+            oldest = it;
+          }
+        }
+        if (oldest == bg_snapshots_.end()) break;
+        bg_snapshot_bytes_ -= oldest->second.payload.size();
+        bg_snapshots_.erase(oldest);
+      }
+      while (bg_errors_.size() > 64) bg_errors_.erase(bg_errors_.begin());
+      bg_cv_.notify_all();
+    }
+    if (elapsed_ms >= 500) {
+      const char* type =
+          job.type == BgJobType::kAnalysis
+              ? "analysis"
+              : (job.type == BgJobType::kCompare
+                     ? "compare"
+                     : (job.type == BgJobType::kSqlList
+                            ? "sql-list"
+                            : (job.type == BgJobType::kTimeseries
+                                   ? "timeseries"
+                                   : "day-compare")));
+      std::fprintf(stderr,
+                   "[dashboard-analytics] slow job=%s range=%s elapsed_ms=%lld "
+                   "as_of_id=%lld ok=%d\n",
+                   type, job.range.empty() ? "custom" : job.range.c_str(),
+                   static_cast<long long>(elapsed_ms),
+                   static_cast<long long>(max_id), error.empty() ? 1 : 0);
+    }
+  }
+}
+
+Dashboard::BgFetchResult Dashboard::fetch_bg_result(const BgJob& job,
+                                                    bool force_refresh,
+                                                    uint64_t cold_wait_ms) {
+  const uint64_t now = cache_now_ms();
+  std::unique_lock<std::mutex> lock(bg_mu_);
+  auto build_hit = [&](const BgSnapshot& snap, bool stale, bool refreshing,
+                       bool cache_hit) -> BgFetchResult {
+    std::string payload = snap.payload;
+    if ((job.type == BgJobType::kCompare ||
+         job.type == BgJobType::kTimeseries) && cache_hit) {
+      const std::string marker = "\"cache_hit\":false";
+      const std::size_t pos = payload.find(marker);
+      if (pos != std::string::npos) {
+        payload.replace(pos, marker.size(), "\"cache_hit\":true");
+      }
+    }
+    BgFetchResult r;
+    r.status = 200;
+    r.ready = true;
+    r.refreshing = refreshing;
+    r.stale = stale;
+    r.body = decorate_meta(
+        payload, true, false, stale, refreshing, cache_hit, snap.as_of,
+        snap.as_of_id, now >= snap.built_ms ? now - snap.built_ms : 0,
+        snap.last_error,
+        job.type != BgJobType::kCompare &&
+            job.type != BgJobType::kTimeseries);
+    return r;
+  };
+  auto it = bg_snapshots_.find(job.key);
+  if (it != bg_snapshots_.end() && it->second.valid) {
+    bool refreshing = bg_inflight_.count(job.key) != 0;
+    bool stale = now < it->second.built_ms ||
+                 now - it->second.built_ms >= bg_refresh_ms_;
+    SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+    if (!stale && store != nullptr && store->is_open() &&
+        store->written_max_id() > it->second.as_of_id) {
+      stale = true;
+    }
+    if (force_refresh || stale) {
+      if (!refreshing) {
+        enqueue_bg_job_locked(job, now);
+        refreshing = bg_inflight_.count(job.key) != 0;
+      }
+    }
+    return build_hit(it->second, stale, refreshing, true);
+  }
+  auto err_it = bg_errors_.find(job.key);
+  if (err_it != bg_errors_.end()) {
+    if (!force_refresh && now >= err_it->second.at_ms &&
+        now - err_it->second.at_ms < 2000) {
+      BgFetchResult r;
+      r.status = 500;
+      r.ready = false;
+      r.body = "{\"ok\":false,\"error\":" +
+               json_quote(err_it->second.error) + "}";
+      return r;
+    }
+    bg_errors_.erase(err_it);
+  }
+  const bool enqueued = enqueue_bg_job_locked(job, now);
+  if (enqueued && cold_wait_ms > 0 && !bg_running_) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(cold_wait_ms);
+    bg_cv_.wait_until(lock, deadline, [&]() {
+      if (bg_stop_.load()) return true;
+      auto s = bg_snapshots_.find(job.key);
+      if (s != bg_snapshots_.end() && s->second.valid) return true;
+      auto e = bg_errors_.find(job.key);
+      if (e != bg_errors_.end() && e->second.at_ms >= now) return true;
+      return false;
+    });
+  }
+  it = bg_snapshots_.find(job.key);
+  if (it != bg_snapshots_.end() && it->second.valid) {
+    const bool computed_for_us = enqueued && it->second.built_ms >= now;
+    return build_hit(it->second, false,
+                     bg_inflight_.count(job.key) != 0,
+                     !computed_for_us);
+  }
+  err_it = bg_errors_.find(job.key);
+  if (err_it != bg_errors_.end() && err_it->second.at_ms >= now) {
+    BgFetchResult r;
+    r.status = 500;
+    r.ready = false;
+    r.body = "{\"ok\":false,\"error\":" + json_quote(err_it->second.error) +
+             "}";
+    return r;
+  }
+  BgFetchResult r;
+  r.status = 200;
+  r.ready = false;
+  r.refreshing = bg_inflight_.count(job.key) != 0;
+  r.stale = false;
+  std::string skeleton;
+  if (job.type == BgJobType::kAnalysis) {
+    skeleton = build_analysis_payload(job.filter, job.top_limit, SqlAnalysis());
+  } else if (job.type == BgJobType::kCompare) {
+    skeleton = build_compare_payload(job.compare_filter, 0, SqlComparePage());
+  } else if (job.type == BgJobType::kSqlList) {
+    SqlQueryPage empty_page;
+    empty_page.limit = job.filter.limit;
+    empty_page.offset = job.filter.offset;
+    empty_page.group_sql = job.filter.group_sql;
+    skeleton = build_sql_page_payload(job.filter, empty_page);
+  } else if (job.type == BgJobType::kTimeseries) {
+    std::ostringstream tos;
+    tos << "{\"ok\":true,\"cache_hit\":false,\"incremental\":false"
+        << ",\"mode\":"
+        << json_quote(job.ts_id_mode ? "id" : "time") << ",\"metric\":"
+        << json_quote(job.ts_filter.metric) << ",\"bucket_size\":"
+        << job.ts_filter.bucket
+        << ",\"max_id\":0,\"truncated\":false,\"points\":[]}";
+    skeleton = tos.str();
+  } else {
+    std::string tdate, bdate, tl, tu, bl, bu;
+    if (!job.target_date.empty()) {
+      SqlStore::local_date_bounds_for_date(job.target_date, &tl, &tu, &tdate);
+    } else {
+      SqlStore::local_date_bounds_utc(0, &tl, &tu, &tdate);
+    }
+    if (!job.baseline_date.empty()) {
+      SqlStore::local_date_bounds_for_date(job.baseline_date, &bl, &bu, &bdate);
+    } else {
+      SqlStore::local_date_bounds_utc(-1, &bl, &bu, &bdate);
+    }
+    skeleton = build_day_compare_payload(tdate, bdate, tl, tu, bl, bu,
+                                         SqlAnalysis(), SqlAnalysis());
+  }
+  r.body = decorate_meta(
+      skeleton, false, true, false, r.refreshing, false, "", 0, 0, "",
+      job.type != BgJobType::kCompare &&
+          job.type != BgJobType::kTimeseries);
+  return r;
+}
 
 void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
                           uvcpp::uvcpp_http_response& resp) {
@@ -3379,25 +4361,27 @@ void Dashboard::route_sql(uvcpp::uvcpp_http_request& req,
   filter.group_key = url_decode(query_value(req.url, "group_key", ""));
   filter.range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
-
-  SqlQueryPage page;
-  std::string err;
-  if (!store->query(filter, &page, &err)) {
-    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
-              "");
-    return;
-  }
-  std::ostringstream os;
-  os << "{\"ok\":true,\"total\":" << page.total
-     << ",\"limit\":" << page.limit << ",\"offset\":" << page.offset
-     << ",\"group_sql\":" << (page.group_sql ? "true" : "false")
-     << ",\"records\":[";
-  for (std::size_t i = 0; i < page.records.size(); ++i) {
-    if (i) os << ",";
-    os << record_to_json(page.records[i]);
-  }
-  os << "]}";
-  send_json(resp, 200, os.str(), "");
+  parse_latency_filter_params(req.url, &filter);
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  std::ostringstream key_os;
+  key_os << "sqllist|" << filter.range << "|" << filter.latency_side << "|"
+         << filter.latency_bucket << "|" << filter.min_ms << "|"
+         << filter.max_ms << "|" << filter.kind << "|" << filter.status << "|"
+         << filter.served_by << "|" << filter.table_scope << "|"
+         << filter.duration << "|" << filter.replica_duration << "|"
+         << filter.limit << "|" << filter.offset << "|"
+         << (filter.group_sql ? "1" : "0") << "|"
+         << std::hash<std::string>{}(filter.q) << "|"
+         << std::hash<std::string>{}(filter.group_key);
+  BgJob job;
+  job.type = BgJobType::kSqlList;
+  job.key = key_os.str();
+  job.range = filter.range;
+  job.filter = filter;
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
 }
 
 void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
@@ -3405,123 +4389,121 @@ void Dashboard::route_analysis(uvcpp::uvcpp_http_request& req,
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   const std::string range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  SqlQueryFilter filter;
+  filter.range = range;
+  filter.kind = url_decode(query_value(req.url, "kind", ""));
+  filter.status = url_decode(query_value(req.url, "status", ""));
+  filter.served_by = url_decode(query_value(req.url, "served_by", ""));
+  filter.table_scope = url_decode(query_value(req.url, "tables", ""));
+  filter.duration = url_decode(query_value(req.url, "duration", ""));
+  filter.q = url_decode(query_value(req.url, "q", ""));
+  filter.group_key = url_decode(query_value(req.url, "group_key", ""));
+  parse_latency_filter_params(req.url, &filter);
   const uint64_t per_sql_raw = query_u64(req.url, "per_sql_limit", 0);
-  const int per_sql_limit = per_sql_raw > 100 ? 100 : static_cast<int>(per_sql_raw);
-  const bool group_sql = query_u64(req.url, "group_sql", 0) != 0;
-  const std::string key =
-      "analysis|" + range + "|" + std::to_string(per_sql_limit) + "|" +
-      (group_sql ? "1" : "0");
-  if (store != nullptr && store->is_open()) {
-    const int64_t max_id = store->max_record_id();
-    {
-      std::lock_guard<std::mutex> lock(analysis_cache_mu_);
-      auto it = response_cache_.find(key);
-      if (it != response_cache_.end() && it->second.max_id == max_id &&
-          cache_now_ms() - it->second.built_ms < 120000) {
-        send_json(resp, 200, it->second.json, "");
-        return;
-      }
-    }
-    SqlAnalysis a;
-    std::string err;
-    if (!store->analyze(range, &a, &err, per_sql_limit, group_sql)) {
-      send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
-      return;
-    }
-    auto append_side = [&](std::ostringstream& os, bool replica) {
-      const uint64_t total = replica ? a.replica_total : a.total;
-      const uint64_t* status = replica ? a.replica_status_counts : a.status_counts;
-      const uint64_t* kind = replica ? a.replica_kind_counts : a.kind_counts;
-      const uint64_t single = replica ? a.replica_single_table : a.single_table;
-      const uint64_t multi = replica ? a.replica_multi_table : a.multi_table;
-      const uint64_t* buckets = replica ? a.replica_duration_buckets : a.duration_buckets;
-      const uint64_t p50 = replica ? a.replica_p50_ms : a.p50_ms;
-      const uint64_t p95 = replica ? a.replica_p95_ms : a.p95_ms;
-      const uint64_t max_ms = replica ? a.replica_max_ms : a.max_ms;
-      const auto& top = replica ? a.replica_top_slow : a.top_slow;
-      os << "{\"total\":" << total
-         << ",\"per_sql_limit\":" << per_sql_limit
-         << ",\"group_sql\":" << (group_sql ? "true" : "false")
-         << ",\"status_counts\":{\"success\":" << status[0]
-         << ",\"inconsistent\":" << status[1]
-         << ",\"row_order\":" << status[2]
-         << ",\"error\":" << status[3]
-         << ",\"skipped\":" << status[4]
-         << ",\"tolerated\":" << status[5] << "}"
-         << ",\"kind_counts\":{\"SELECT\":" << kind[0]
-         << ",\"UPDATE\":" << kind[1]
-         << ",\"INSERT\":" << kind[2]
-         << ",\"DELETE\":" << kind[3]
-         << ",\"DDL\":" << kind[4]
-         << ",\"OTHER\":" << kind[5] << "}"
-         << ",\"single_table\":" << single
-         << ",\"multi_table\":" << multi
-         << ",\"duration_buckets\":{\"lt100ms\":" << buckets[0]
-         << ",\"ms100_1s\":" << buckets[1]
-         << ",\"s1_5\":" << buckets[2]
-         << ",\"s5_10\":" << buckets[3]
-         << ",\"gte10s\":" << buckets[4] << "}"
-         << ",\"p50_ms\":" << p50 << ",\"p95_ms\":" << p95
-         << ",\"max_ms\":" << max_ms
-         << ",\"top_slow\":[";
-      for (std::size_t i = 0; i < top.size(); ++i) {
-        if (i) os << ",";
-        os << record_to_json(top[i]);
-      }
-      os << "]}";
-    };
-    std::ostringstream os;
-    os << "{\"ok\":true,\"range\":" << json_quote(range)
-       << ",\"per_sql_limit\":" << per_sql_limit
-       << ",\"group_sql\":" << (group_sql ? "true" : "false")
-       << ",\"total\":" << a.total
-       << ",\"status_counts\":{\"success\":" << a.status_counts[0]
-       << ",\"inconsistent\":" << a.status_counts[1]
-       << ",\"row_order\":" << a.status_counts[2]
-       << ",\"error\":" << a.status_counts[3]
-       << ",\"skipped\":" << a.status_counts[4]
-       << ",\"tolerated\":" << a.status_counts[5] << "}"
-       << ",\"kind_counts\":{\"SELECT\":" << a.kind_counts[0]
-       << ",\"UPDATE\":" << a.kind_counts[1]
-       << ",\"INSERT\":" << a.kind_counts[2]
-       << ",\"DELETE\":" << a.kind_counts[3]
-       << ",\"DDL\":" << a.kind_counts[4]
-       << ",\"OTHER\":" << a.kind_counts[5] << "}"
-       << ",\"single_table\":" << a.single_table
-       << ",\"multi_table\":" << a.multi_table
-       << ",\"duration_buckets\":{\"lt100ms\":" << a.duration_buckets[0]
-       << ",\"ms100_1s\":" << a.duration_buckets[1]
-       << ",\"s1_5\":" << a.duration_buckets[2]
-       << ",\"s5_10\":" << a.duration_buckets[3]
-       << ",\"gte10s\":" << a.duration_buckets[4] << "}"
-       << ",\"p50_ms\":" << a.p50_ms << ",\"p95_ms\":" << a.p95_ms
-       << ",\"max_ms\":" << a.max_ms
-       << ",\"dropped_queue\":" << a.dropped
-       << ",\"top_slow\":[";
-    for (std::size_t i = 0; i < a.top_slow.size(); ++i) {
-      if (i) os << ",";
-      os << record_to_json(a.top_slow[i]);
-    }
-    os << "],\"replica\":";
-    append_side(os, true);
-    os << "}";
-    const std::string json = os.str();
-    {
-      std::lock_guard<std::mutex> lock(analysis_cache_mu_);
-      if (response_cache_.size() > 64) response_cache_.clear();
-      response_cache_[key] = {max_id, cache_now_ms(), json};
-    }
-    send_json(resp, 200, json, "");
+  filter.per_sql_limit =
+      per_sql_raw > 100 ? 100 : static_cast<int>(per_sql_raw);
+  filter.group_sql = query_u64(req.url, "group_sql", 0) != 0;
+  int top_limit = static_cast<int>(query_u64(req.url, "top_limit", 10));
+  if (top_limit <= 0) top_limit = 10;
+  if (top_limit > 100) top_limit = 100;
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  const std::string side =
+      filter.latency_side == "replica" ? "replica" : "primary";
+  std::ostringstream key_os;
+  key_os << "analysis|" << range << "|" << side << "|"
+         << filter.latency_bucket << "|" << filter.min_ms << "|"
+         << filter.max_ms << "|" << filter.kind << "|" << filter.status << "|"
+         << filter.served_by << "|" << filter.table_scope << "|"
+         << filter.duration << "|" << filter.per_sql_limit << "|"
+         << (filter.group_sql ? "1" : "0") << "|" << top_limit << "|"
+         << std::hash<std::string>{}(filter.q) << "|"
+         << std::hash<std::string>{}(filter.group_key);
+  if (store == nullptr || !store->is_open()) {
+    const std::string body = decorate_meta(
+        build_analysis_payload(filter, top_limit, SqlAnalysis()), true, false,
+        false, false, false, "", 0, 0, "", true);
+    send_json(resp, 200, body, "");
     return;
   }
-  std::ostringstream os;
-  os << R"({"ok":true,"range":)" << json_quote(range)
-     << R"(,"per_sql_limit":)" << per_sql_limit
-     << R"(,"group_sql":)" << (group_sql ? "true" : "false")
-     << R"(,"total":0,"status_counts":{"success":0,"inconsistent":0,"row_order":0,"error":0,"skipped":0,"tolerated":0},"kind_counts":{"SELECT":0,"UPDATE":0,"INSERT":0,"DELETE":0,"DDL":0,"OTHER":0},"single_table":0,"multi_table":0,"duration_buckets":{"lt100ms":0,"ms100_1s":0,"s1_5":0,"s5_10":0,"gte10s":0},"p50_ms":0,"p95_ms":0,"max_ms":0,"dropped_queue":0,"top_slow":[],"replica":{"total":0,"per_sql_limit":)" << per_sql_limit
-     << R"(,"group_sql":)" << (group_sql ? "true" : "false")
-     << R"(,"status_counts":{"success":0,"inconsistent":0,"row_order":0,"error":0,"skipped":0,"tolerated":0},"kind_counts":{"SELECT":0,"UPDATE":0,"INSERT":0,"DELETE":0,"DDL":0,"OTHER":0},"single_table":0,"multi_table":0,"duration_buckets":{"lt100ms":0,"ms100_1s":0,"s1_5":0,"s5_10":0,"gte10s":0},"p50_ms":0,"p95_ms":0,"max_ms":0,"top_slow":[]}})";
-  send_json(resp, 200, os.str(), "");
+  BgJob job;
+  job.type = BgJobType::kAnalysis;
+  job.key = key_os.str();
+  job.range = range;
+  job.filter = filter;
+  job.top_limit = top_limit;
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
+}
+
+void Dashboard::route_analysis_day_compare(uvcpp::uvcpp_http_request& req,
+                                           uvcpp::uvcpp_http_response& resp) {
+  SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
+  std::string date_raw = url_decode(query_value(req.url, "date", ""));
+  std::string base_raw = url_decode(query_value(req.url, "base", ""));
+  std::string target_date, baseline_date;
+  std::string lower, upper, norm;
+  bool invalid_date_param = false;
+  if (!date_raw.empty()) {
+    if (SqlStore::local_date_bounds_for_date(date_raw, &lower, &upper,
+                                             &norm)) {
+      target_date = norm;
+      baseline_date = shift_date_string(target_date, -1);
+    } else {
+      invalid_date_param = true;
+    }
+  }
+  if (!base_raw.empty() && base_raw != "yesterday" &&
+      base_raw != "today" && base_raw != "default") {
+    if (SqlStore::local_date_bounds_for_date(base_raw, &lower, &upper,
+                                             &norm)) {
+      baseline_date = norm;
+      if (target_date.empty()) target_date = shift_date_string(norm, 1);
+    } else {
+      invalid_date_param = true;
+    }
+  }
+  if (invalid_date_param) {
+    std::string tdate = date_raw.empty() ? std::string() : date_raw;
+    std::string bdate = base_raw.empty() ? std::string() : base_raw;
+    const std::string body = decorate_meta(
+        build_day_compare_payload(tdate, bdate, "", "", "", "", SqlAnalysis(),
+                                  SqlAnalysis()),
+        true, false, false, false, false, "", 0, 0, "", true);
+    send_json(resp, 200, body, "");
+    return;
+  }
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  BgJob job;
+  job.type = BgJobType::kDayCompare;
+  job.key = "daycompare|" + target_date + "|" + baseline_date;
+  job.range = "day";
+  job.target_date = target_date;
+  job.baseline_date = baseline_date;
+  if (store == nullptr || !store->is_open()) {
+    std::string tdate, bdate, tl, tu, bl, bu;
+    if (!target_date.empty()) {
+      SqlStore::local_date_bounds_for_date(target_date, &tl, &tu, &tdate);
+    } else {
+      SqlStore::local_date_bounds_utc(0, &tl, &tu, &tdate);
+    }
+    if (!baseline_date.empty()) {
+      SqlStore::local_date_bounds_for_date(baseline_date, &bl, &bu, &bdate);
+    } else {
+      SqlStore::local_date_bounds_utc(-1, &bl, &bu, &bdate);
+    }
+    const std::string body = decorate_meta(
+        build_day_compare_payload(tdate, bdate, tl, tu, bl, bu, SqlAnalysis(),
+                                  SqlAnalysis()),
+        true, false, false, false, false, "", 0, 0, "", true);
+    send_json(resp, 200, body, "");
+    return;
+  }
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
 }
 
 void Dashboard::route_analysis_compare(uvcpp::uvcpp_http_request& req,
@@ -3532,53 +4514,24 @@ void Dashboard::route_analysis_compare(uvcpp::uvcpp_http_request& req,
     return;
   }
   const SqlCompareFilter filter = parse_compare_filter(req.url);
-  const std::string key = "compare|" + compare_filter_key(filter);
-  const int64_t max_id = store->max_record_id();
-  {
-    std::lock_guard<std::mutex> lock(analysis_cache_mu_);
-    auto it = response_cache_.find(key);
-    if (it != response_cache_.end() && it->second.max_id == max_id &&
-        cache_now_ms() - it->second.built_ms < 120000) {
-      std::string cached = it->second.json;
-      const std::string marker = "\"cache_hit\":false";
-      const std::size_t pos = cached.find(marker);
-      if (pos != std::string::npos) cached.replace(pos, marker.size(), "\"cache_hit\":true");
-      send_json(resp, 200, cached, "");
-      return;
-    }
-  }
-  SqlComparePage page;
-  std::string err;
-  if (!store->compare_query(filter, 0, 0, &page, &err)) {
-    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
-    return;
-  }
-  std::ostringstream os;
-  os << "{\"ok\":true,\"cache_hit\":false,\"max_id\":" << max_id
-     << ",\"total\":" << page.total << ",\"limit\":" << filter.limit
-     << ",\"offset\":" << filter.offset
-     << ",\"per_sql_limit\":" << filter.per_sql_limit
-     << ",\"group_sql\":"
-     << ((filter.group_sql && filter.group_key.empty()) ? "true" : "false")
-     << ",\"records\":[";
-  for (std::size_t i = 0; i < page.rows.size(); ++i) {
-    if (i) os << ",";
-    os << compare_row_to_json(page.rows[i]);
-  }
-  os << "]}";
-  const std::string json = os.str();
-  {
-    std::lock_guard<std::mutex> lock(analysis_cache_mu_);
-    if (response_cache_.size() > 64) response_cache_.clear();
-    response_cache_[key] = {max_id, cache_now_ms(), json};
-  }
-  send_json(resp, 200, json, "");
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  BgJob job;
+  job.type = BgJobType::kCompare;
+  job.key = "compare|" + compare_filter_key(filter);
+  job.range = filter.range;
+  job.compare_filter = filter;
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
 }
 
 void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
                                               uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   std::string body;
+  std::string out_range = normalize_time_range(
+      url_decode(query_value(req.url, "range", "today")), "today");
   if (store != nullptr && store->is_open()) {
     SqlCompareFilter filter = parse_compare_filter(req.url);
     filter.limit = 5000;
@@ -3617,7 +4570,8 @@ void Dashboard::route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
   }
   std::vector<std::pair<std::string, std::string>> headers;
   headers.emplace_back("content-disposition",
-                       "attachment; filename=\"uvdbproxy-sql-compare.csv\"");
+                       "attachment; filename=\"uvdbproxy-sql-compare-" +
+                           out_range + ".csv\"");
   resp = make_response(uvcpp::http_status::OK, body,
                        "text/csv; charset=utf-8", headers);
   resp.set_header("cache-control", "no-store");
@@ -3635,6 +4589,15 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
   }
   const std::string range = normalize_time_range(
       url_decode(query_value(req.url, "range", "today")), "today");
+  SqlQueryFilter export_filter;
+  export_filter.range = range;
+  export_filter.kind = url_decode(query_value(req.url, "kind", ""));
+  export_filter.status = url_decode(query_value(req.url, "status", ""));
+  export_filter.served_by = url_decode(query_value(req.url, "served_by", ""));
+  export_filter.table_scope = url_decode(query_value(req.url, "tables", ""));
+  export_filter.duration = url_decode(query_value(req.url, "duration", ""));
+  export_filter.q = url_decode(query_value(req.url, "q", ""));
+  parse_latency_filter_params(req.url, &export_filter);
   int record_limit = static_cast<int>(query_u64(req.url, "limit", 1000));
   if (record_limit <= 0) record_limit = 1000;
   if (record_limit > 10000) record_limit = 10000;
@@ -3644,14 +4607,14 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
 
   SqlAnalysisExportRows rows;
   std::string err;
-  if (!store->export_analysis_rows(range, record_limit, top_limit, &rows,
-                                   &err)) {
+  if (!store->export_analysis_rows_filtered(export_filter, record_limit,
+                                            top_limit, &rows, &err)) {
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
               "");
     return;
   }
   SqlAnalysis a;
-  if (!store->analyze(range, &a, &err)) {
+  if (!store->analyze_filtered(export_filter, &a, &err, 10, true)) {
     send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}",
               "");
     return;
@@ -3744,12 +4707,8 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
        << ",\"DDL\":" << counts[4]
        << ",\"OTHER\":" << counts[5] << "}";
   };
-  auto append_durations = [](std::ostringstream& os, const uint64_t* counts) {
-    os << "{\"lt100ms\":" << counts[0]
-       << ",\"ms100_1s\":" << counts[1]
-       << ",\"s1_5\":" << counts[2]
-       << ",\"s5_10\":" << counts[3]
-       << ",\"gte10s\":" << counts[4] << "}";
+  auto append_durations = [](std::ostringstream& os, const uint64_t* fine) {
+    append_duration_buckets_json(os, fine);
   };
   auto export_record = [&](const SqlRecordRow& row) -> std::string {
     std::string base = record_to_json(row);
@@ -3794,8 +4753,8 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
     const uint64_t* kind = replica ? a.replica_kind_counts : a.kind_counts;
     const uint64_t single = replica ? a.replica_single_table : a.single_table;
     const uint64_t multi = replica ? a.replica_multi_table : a.multi_table;
-    const uint64_t* buckets = replica ? a.replica_duration_buckets
-                                      : a.duration_buckets;
+    const uint64_t* buckets = replica ? a.replica_duration_buckets_fine
+                                      : a.duration_buckets_fine;
     const uint64_t p50 = replica ? a.replica_p50_ms : a.p50_ms;
     const uint64_t p95 = replica ? a.replica_p95_ms : a.p95_ms;
     const uint64_t max_ms = replica ? a.replica_max_ms : a.max_ms;
@@ -3827,6 +4786,13 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
      << json_quote("各列表受 meta.limits 限制，meta.totals 给出区间真实命中数；密码类字段不会导出。")
      << "],\"meta\":{"
      << "\"range\":" << json_quote(range)
+     << ",\"side\":"
+     << json_quote(export_filter.latency_side == "replica" ? "replica"
+                                                           : "primary")
+     << ",\"latency_bucket\":"
+     << json_quote(export_filter.latency_bucket)
+     << ",\"min_ms\":" << export_filter.min_ms
+     << ",\"max_ms\":" << export_filter.max_ms
      << ",\"total_records\":" << rows.total_records
      << ",\"limits\":{\"records\":" << record_limit
      << ",\"top\":" << top_limit << ",\"schemas\":30}"
@@ -3882,7 +4848,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
   os << ",\"kind_counts\":";
   append_kinds(os, a.kind_counts);
   os << ",\"duration_buckets\":";
-  append_durations(os, a.duration_buckets);
+  append_durations(os, a.duration_buckets_fine);
   os << "},\"replica\":{\"total\":" << a.replica_total
      << ",\"p50_ms\":" << a.replica_p50_ms
      << ",\"p95_ms\":" << a.replica_p95_ms
@@ -3891,7 +4857,7 @@ void Dashboard::route_analysis_export(uvcpp::uvcpp_http_request& req,
   os << ",\"kind_counts\":";
   append_kinds(os, a.replica_kind_counts);
   os << ",\"duration_buckets\":";
-  append_durations(os, a.replica_duration_buckets);
+  append_durations(os, a.replica_duration_buckets_fine);
   os << "},\"replica_timed_total\":" << rows.total_replica_slowest
      << ",\"replica_slower_than_primary_total\":"
      << rows.total_replica_slower_than_primary
@@ -3981,100 +4947,19 @@ void Dashboard::route_analysis_timeseries(uvcpp::uvcpp_http_request& req,
   }
   bool id_mode = false;
   const SqlTimeseriesFilter filter = parse_timeseries_filter(req.url, &id_mode);
-  const std::string key = "ts|" + timeseries_filter_key(filter);
-  const uint64_t now = cache_now_ms();
-  const int64_t current_max = store->max_record_id();
-  std::lock_guard<std::mutex> lock(analysis_cache_mu_);
-  auto it = timeseries_cache_.find(key);
-  bool incremental = false;
-  if (it != timeseries_cache_.end()) {
-    if (now - it->second.built_ms > 120000) {
-      timeseries_cache_.erase(it);
-      it = timeseries_cache_.end();
-    } else if (it->second.max_id == current_max && !it->second.json.empty()) {
-      std::string cached = it->second.json;
-      const std::string marker = "\"cache_hit\":false";
-      const std::size_t pos = cached.find(marker);
-      if (pos != std::string::npos) cached.replace(pos, marker.size(), "\"cache_hit\":true");
-      send_json(resp, 200, cached, "");
-      return;
-    }
-  }
-  if (it == timeseries_cache_.end()) {
-    if (timeseries_cache_.size() > 8) timeseries_cache_.clear();
-    it = timeseries_cache_.emplace(key, TsCacheEntry()).first;
-    it->second.built_ms = now;
-  }
-  const int64_t after_id = it->second.primed ? it->second.max_id : 0;
-  incremental = it->second.primed;
-  std::vector<SqlTimeseriesAggRow> aggs;
-  int64_t snapshot_max = 0;
-  std::string err;
-  if (!store->timeseries_query(filter, after_id, &aggs, &snapshot_max, &err)) {
-    send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
-    return;
-  }
-  if (snapshot_max < it->second.max_id) {
-    it->second.buckets.clear();
-    it->second.max_id = 0;
-    it->second.primed = false;
-    aggs.clear();
-    if (!store->timeseries_query(filter, 0, &aggs, &snapshot_max, &err)) {
-      send_json(resp, 500, "{\"ok\":false,\"error\":" + json_quote(err) + "}", "");
-      return;
-    }
-  }
-  for (const SqlTimeseriesAggRow& row : aggs) {
-    TsAgg& agg = it->second.buckets[row.bucket][row.kind];
-    agg.count += row.count;
-    agg.sum_ms += row.sum_ms;
-    agg.max_ms = std::max(agg.max_ms, row.max_ms);
-  }
-  if (snapshot_max > it->second.max_id) it->second.max_id = snapshot_max;
-  it->second.primed = true;
-  it->second.built_ms = now;
-
-  const std::size_t total_buckets = it->second.buckets.size();
-  const std::size_t skip_buckets = total_buckets > 3000 ? total_buckets - 3000 : 0;
-  std::ostringstream os;
-  os << "{\"ok\":true,\"cache_hit\":false,\"incremental\":"
-     << (incremental ? "true" : "false") << ",\"mode\":"
-     << json_quote(id_mode ? "id" : "time") << ",\"metric\":"
-     << json_quote(filter.metric) << ",\"bucket_size\":" << filter.bucket
-     << ",\"max_id\":" << it->second.max_id << ",\"truncated\":"
-     << (skip_buckets ? "true" : "false") << ",\"points\":[";
-  std::size_t emitted = 0, idx = 0;
-  for (const auto& bucket_pair : it->second.buckets) {
-    if (idx++ < skip_buckets) continue;
-    if (emitted++) os << ",";
-    const auto& series = bucket_pair.second;
-    uint64_t total_count = 0;
-    long double total_sum = 0;
-    uint64_t total_max = 0;
-    for (const auto& kv : series) {
-      total_count += kv.second.count;
-      total_sum += kv.second.sum_ms;
-      total_max = std::max(total_max, kv.second.max_ms);
-    }
-    os << "{\"key\":" << bucket_pair.first << ",\"total\":{\"count\":"
-       << total_count << ",\"avg_ms\":"
-       << std::fixed << std::setprecision(2)
-       << (total_count ? static_cast<double>(total_sum / total_count) : 0.0)
-       << ",\"max_ms\":" << total_max << "},\"series\":{";
-    bool first = true;
-    for (const auto& kv : series) {
-      if (!first) os << ",";
-      first = false;
-      os << json_quote(kv.first) << ":{\"count\":" << kv.second.count
-         << ",\"avg_ms\":" << std::fixed << std::setprecision(2)
-         << (kv.second.count ? static_cast<double>(kv.second.sum_ms / kv.second.count) : 0.0)
-         << ",\"max_ms\":" << kv.second.max_ms << "}";
-    }
-    os << "}}";
-  }
-  os << "]}";
-  it->second.json = os.str();
-  send_json(resp, 200, it->second.json, "");
+  const std::string inner_key = "ts|" + timeseries_filter_key(filter);
+  const bool force_refresh = query_u64(req.url, "refresh", 0) != 0 ||
+                             query_u64(req.url, "force_refresh", 0) != 0;
+  BgJob job;
+  job.type = BgJobType::kTimeseries;
+  job.key = "timeseries|" + timeseries_filter_key(filter);
+  job.range = filter.range;
+  job.ts_filter = filter;
+  job.ts_id_mode = id_mode;
+  job.ts_inner_key = inner_key;
+  const BgFetchResult r =
+      fetch_bg_result(job, force_refresh, bg_cold_wait_ms_);
+  send_json(resp, r.status, r.body, "");
 }
 
 void Dashboard::route_analysis_timeseries_samples(uvcpp::uvcpp_http_request& req,
@@ -4191,6 +5076,8 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
                                  uvcpp::uvcpp_http_response& resp) {
   SqlStore* store = ctx_ != nullptr ? ctx_->sql_store() : nullptr;
   std::string body;
+  std::string out_range = normalize_time_range(
+      url_decode(query_value(req.url, "range", "today")), "today");
   if (store != nullptr && store->is_open()) {
     SqlQueryFilter filter;
     filter.limit = 500;
@@ -4206,6 +5093,7 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
     filter.group_key = url_decode(query_value(req.url, "group_key", ""));
     filter.range = normalize_time_range(
         url_decode(query_value(req.url, "range", "today")), "today");
+    parse_latency_filter_params(req.url, &filter);
     SqlQueryPage page;
     std::string err;
     if (store->query(filter, &page, &err)) {
@@ -4230,7 +5118,8 @@ void Dashboard::route_sql_export(uvcpp::uvcpp_http_request& req,
   }
   std::vector<std::pair<std::string, std::string>> headers;
   headers.emplace_back("content-disposition",
-                       "attachment; filename=\"uvdbproxy-sql.csv\"");
+                       "attachment; filename=\"uvdbproxy-sql-" + out_range +
+                           ".csv\"");
   resp = make_response(uvcpp::http_status::OK, body,
                        "text/csv; charset=utf-8", headers);
   resp.set_header("cache-control", "no-store");

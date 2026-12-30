@@ -1,5 +1,14 @@
 # 更新日志
 
+## 未发布（0.2.45 后续）
+
+- 新增 `yesterday` 时间范围与本地自然日边界：`today`/`yesterday` 按服务器本地时区换算为 UTC `ts >= ? AND ts < ?`（覆盖 CST 00:00–08:00 记录），`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/compare`、`/api/analysis/compare/export.csv`、`/api/analysis/export.json`、`/api/analysis/timeseries`、`/api/analysis/timeseries/samples`、`/api/analysis/manual/runs` 均支持；默认范围仍为今天。
+- 新增 `GET /api/analysis/day-compare` 昨日 vs 今日对比接口：返回本地日期标签、主库/从库两侧 `total/sum_ms/avg_ms/p50_ms/p95_ms/max_ms/success/status_counts`、慢 SQL 计数与占比（≥100ms/≥500ms/≥1s）、昨日→今日绝对变化/百分比/方向（避免除零，`baseline_zero`），以及 Wodenbase vs MySQL 的 `speedup`/`improvement_pct`（今日、昨日及变化）；无效日期或无数据返回 0；数据分析页新增「昨日 vs 今日」卡片。
+- 延时分析增强：`SqlAnalysis` 增加 `sum_ms`/`avg_ms` 与六档细粒度分桶（`lt100ms`/`ms100_500ms`/`ms500_1s`/`s1_5`/`s5_10`/`gte10s`，保留 `ms100_1s` 等旧 key，新增 `ge100ms`/`ge500ms`/`ge1000ms`）；`/api/sql`、`/api/sql/export.csv`、`/api/analysis`、`/api/analysis/export.json`、`/api/analysis/compare` 支持 `latency_bucket`（`lt100ms`/`ms100_500`/`ms500_1s`/`ge100ms`/`ge500ms`/`ge1000ms`）、`min_ms`/`max_ms`、`side=primary|replica`，兼容 `duration`/`replica_duration`；数据列表与分析页新增快速筛选并随导出携带；筛选作用于统计、Top 慢 SQL、分页与导出。
+- 性能与稳定性：`/api/analysis`、`/api/analysis/day-compare`、`/api/analysis/compare`、`/api/analysis/timeseries`、`/api/sql` 改为 dashboard 单后台 worker 执行（single-flight、在途上限 32、快照最多 64 项/约 32 MiB、worker 随 Dashboard 关闭 join），采用有界快照 + stale-while-revalidate（默认 5s，`UVDBPROXY_ANALYSIS_REFRESH_MS`；结合 writer `written_max_id()` 检测新写入），响应增加 `ready/loading/stale/refreshing/as_of/as_of_id/age_ms/cache_hit`，首次无快照最多等待 80ms（`UVDBPROXY_ANALYSIS_COLD_WAIT_MS`，worker 忙时不等待）后返回空骨架，UI 自动重试，不阻塞 libuv 事件循环。
+- 查询优化与保护：分析使用独立只读 SQLite 连接（不与列表查询互锁）；分析/对比/导出/列表/时序查询增加 `sqlite3_progress_handler` 超时与关闭取消保护（默认 8s，`UVDBPROXY_ANALYSIS_TIMEOUT_MS`），失败保留旧快照并记录慢日志（不输出 SQL 文本）；`analyze_locked()` 单次覆盖索引扫描完成总量/状态/类型/细分桶/和/最大值，`top_slow` 的 `group_sql`/`per_sql_limit` 由全量窗口函数改为按耗时序最多 5000 条候选扫描 + C++ 聚合（截断时 `top_slow_group_estimated=true`，小结果集精确）。
+- 测试与文档：新增单元测试（本地昨日/今日边界与 CST 00:00–08:00、99/100/499/500/999/1000ms 主从分桶与过滤、分组/导出兼容、分析超时）、独立集成测试（无需 MySQL 的 range=yesterday/day-compare 数学/快照刷新/并发/关闭）与 100 万行性能/压力探针 `tests/analytics_perf_probe.py`；补充 [`docs/ANALYTICS.md`](docs/ANALYTICS.md)、README 与架构说明。版本号保持不变（由后续统一发布处理）。
+
 ## 0.2.45 — 2026-12-24
 
 - 新增 `binlog_test` 主从 binlog 复制监控、控制与同步日志（Wodenbase 主库 + MySQL 8 从库）：

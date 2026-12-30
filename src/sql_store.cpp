@@ -93,6 +93,52 @@ bool exec_sql(sqlite3* db, const char* sql, std::string* err) {
   return true;
 }
 
+struct ReadDeadlineState {
+  std::chrono::steady_clock::time_point deadline;
+  bool expired = false;
+  int ticks = 0;
+  const std::atomic<bool>* cancel = nullptr;
+};
+
+int read_progress_cb(void* arg) {
+  ReadDeadlineState* st = static_cast<ReadDeadlineState*>(arg);
+  if (++st->ticks < 64) return 0;
+  st->ticks = 0;
+  if (std::chrono::steady_clock::now() >= st->deadline ||
+      (st->cancel != nullptr && st->cancel->load())) {
+    st->expired = true;
+    return 1;
+  }
+  return 0;
+}
+
+class ReadProgressGuard {
+ public:
+  ReadProgressGuard(sqlite3* db, int timeout_ms,
+                    const std::atomic<bool>* cancel)
+      : db_(db),
+        state_{std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 8000),
+               false, 0, cancel} {
+    sqlite3_progress_handler(db_, 1000, read_progress_cb, &state_);
+  }
+  ~ReadProgressGuard() {
+    sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+  }
+  bool expired() const { return state_.expired; }
+  bool cancelled() const {
+    return state_.cancel != nullptr && state_.cancel->load();
+  }
+  std::string error(const char* what) const {
+    if (cancelled()) return std::string(what) + " cancelled";
+    return std::string(what) + " timed out";
+  }
+
+ private:
+  sqlite3* db_;
+  ReadDeadlineState state_;
+};
+
 std::string utc_date_prefix(std::time_t secs) {
   std::tm tm_utc;
 #ifdef _WIN32
@@ -105,28 +151,6 @@ std::string utc_date_prefix(std::time_t secs) {
                 tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
                 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
   return std::string(buf);
-}
-
-// Start of the current day in the server's local timezone, converted back to
-// the UTC ISO prefix used by sql_records.ts. Using UTC midnight here would
-// exclude local 00:00-08:00 records on CST/UTC+8 hosts.
-std::string local_day_start_utc() {
-  const std::time_t now = std::time(nullptr);
-  std::tm local;
-#ifdef _WIN32
-  localtime_s(&local, &now);
-#else
-  localtime_r(&now, &local);
-#endif
-  local.tm_hour = 0;
-  local.tm_min = 0;
-  local.tm_sec = 0;
-  local.tm_isdst = -1;
-  const std::time_t start = std::mktime(&local);
-  if (start == static_cast<std::time_t>(-1)) {
-    return utc_date_prefix(now).substr(0, 10) + "T00:00:00";
-  }
-  return utc_date_prefix(start);
 }
 
 }  // namespace
@@ -782,9 +806,37 @@ bool SqlStore::open(const std::string& path, std::string* err) {
     sqlite3_close(db);
     return false;
   }
+  sqlite3* adb = nullptr;
+  const int arc = sqlite3_open_v2(
+      path.c_str(), &adb,
+      SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+  if (arc != SQLITE_OK) {
+    if (err != nullptr) {
+      *err = adb != nullptr ? sqlite3_errmsg(adb) : "sqlite3_open_v2 failed";
+    }
+    if (adb != nullptr) sqlite3_close(adb);
+    sqlite3_close(rdb);
+    sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(adb, 3000);
+  if (sqlite3_create_function(
+          adb, "uvdb_sql_fingerprint", 1,
+          SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
+          sql_fingerprint_sqlite, nullptr, nullptr) != SQLITE_OK) {
+    if (err != nullptr) *err = sqlite3_errmsg(adb);
+    sqlite3_close(adb);
+    sqlite3_close(rdb);
+    sqlite3_close(db);
+    return false;
+  }
   path_ = path;
   write_db_ = db;
   read_db_ = rdb;
+  {
+    std::lock_guard<std::mutex> lock(analysis_mu_);
+    analysis_db_ = adb;
+  }
   {
     std::lock_guard<std::mutex> lock(mu_);
     stop_ = false;
@@ -955,6 +1007,15 @@ void SqlStore::close() {
     if (wdb != nullptr) sqlite3_close(wdb);
   }
   {
+    // Heavy analysis has its own connection/lock; close it before the list
+    // reader connection. Any in-flight analysis returns an error instead of
+    // touching a closed handle.
+    std::lock_guard<std::mutex> lock(analysis_mu_);
+    sqlite3* adb = analysis_db_;
+    analysis_db_ = nullptr;
+    if (adb != nullptr) sqlite3_close(adb);
+  }
+  {
     // Readers run on dashboard threads: take the lock before closing.
     std::lock_guard<std::mutex> lock(read_mu_);
     sqlite3* rdb = read_db_;
@@ -1064,6 +1125,13 @@ void SqlStore::write_batch(const std::vector<SqlRecord>& batch) {
       ok = false;
       break;
     }
+    {
+      const int64_t rid = sqlite3_last_insert_rowid(db);
+      int64_t prev = written_max_id_.load();
+      while (rid > prev &&
+             !written_max_id_.compare_exchange_weak(prev, rid)) {
+      }
+    }
     const bool data_mutation =
         r.kind == "INSERT" || r.kind == "UPDATE" || r.kind == "DELETE" ||
         r.kind == "DDL";
@@ -1122,24 +1190,9 @@ struct WhereClause {
   std::vector<std::string> args;
 };
 
-bool time_range_bound(const std::string& range, std::string* bound) {
-  bound->clear();
-  if (range.empty() || range == "all") return false;
-  const std::time_t now = std::time(nullptr);
-  if (range == "today") {
-    *bound = local_day_start_utc();
-  } else if (range == "24h") {
-    *bound = utc_date_prefix(now - 86400);
-  } else if (range == "7d") {
-    *bound = utc_date_prefix(now - 7 * 86400);
-  } else if (range == "30d") {
-    *bound = utc_date_prefix(now - 30 * 86400);
-  } else if (range == "365d") {
-    *bound = utc_date_prefix(now - 365 * 86400);
-  } else {
-    return false;
-  }
-  return true;
+bool time_range_bound(const std::string& range, std::string* lower,
+                      std::string* upper) {
+  return SqlStore::time_range_bounds(range, lower, upper);
 }
 
 std::string epoch_to_iso_utc(int64_t sec, bool end_ms) {
@@ -1159,52 +1212,49 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
     w.sql += cond;
     w.args.push_back(arg);
   };
+  auto add_raw = [&w](const std::string& cond) {
+    if (!w.sql.empty()) w.sql += " AND ";
+    w.sql += cond;
+  };
   if (with_filters) {
-    std::string filter_bound;
-    if (time_range_bound(filter.range, &filter_bound)) {
-      add("ts >= ?", filter_bound);
+    std::string filter_lower, filter_upper;
+    if (time_range_bound(filter.range, &filter_lower, &filter_upper)) {
+      add("ts >= ?", filter_lower);
+      if (!filter_upper.empty()) add("ts < ?", filter_upper);
     }
+    if (!filter.time_from_utc.empty()) add("ts >= ?", filter.time_from_utc);
+    if (!filter.time_to_utc.empty()) add("ts < ?", filter.time_to_utc);
     if (!filter.kind.empty()) add("kind = ?", filter.kind);
     if (!filter.served_by.empty()) add("served_by = ?", filter.served_by);
     if (!filter.status.empty()) {
       if (filter.status == "manual_skip" || filter.status == "skip") {
         // 筛选“跳过”：手动标记跳过 / 忽略的 SQL（保留在历史记录中，不参与重试）
-        w.sql += (w.sql.empty() ? "" : " AND ");
-        w.sql += "manual_skip = 1";
+        add_raw("manual_skip = 1");
       } else {
         add("status = ?", filter.status);
       }
     }
-    if (!filter.duration.empty()) {
-      if (filter.duration == "lt1") {
-        w.sql += (w.sql.empty() ? "" : " AND ");
-        w.sql += "mysql_ms < 1000";
-      } else {
-        long secs = std::strtol(filter.duration.c_str(), nullptr, 10);
-        if (secs > 0) {
-          if (!w.sql.empty()) w.sql += " AND ";
-          w.sql += "mysql_ms >= " + std::to_string(secs * 1000);
-        }
+    auto add_duration = [&](const std::string& token, const std::string& col) {
+      if (token.empty()) return;
+      uint64_t bmin = 0, bmax = 0;
+      if (SqlStore::parse_latency_bucket(token, &bmin, &bmax)) {
+        if (bmin > 0) add_raw(col + " >= " + std::to_string(bmin));
+        if (bmax > 0) add_raw(col + " <= " + std::to_string(bmax));
+        return;
       }
-    }
-    if (!filter.replica_duration.empty()) {
-      if (filter.replica_duration == "lt1") {
-        w.sql += (w.sql.empty() ? "" : " AND ");
-        w.sql += "replica_ms < 1000";
+      if (token == "lt1") {
+        add_raw(col + " < 1000");
       } else {
-        long secs = std::strtol(filter.replica_duration.c_str(), nullptr, 10);
-        if (secs > 0) {
-          if (!w.sql.empty()) w.sql += " AND ";
-          w.sql += "replica_ms >= " + std::to_string(secs * 1000);
-        }
+        long secs = std::strtol(token.c_str(), nullptr, 10);
+        if (secs > 0) add_raw(col + " >= " + std::to_string(secs * 1000));
       }
-    }
+    };
+    add_duration(filter.duration, "mysql_ms");
+    add_duration(filter.replica_duration, "replica_ms");
     if (filter.table_scope == "multi") {
-      if (!w.sql.empty()) w.sql += " AND ";
-      w.sql += "table_count > 1";
+      add_raw("table_count > 1");
     } else if (filter.table_scope == "single") {
-      if (!w.sql.empty()) w.sql += " AND ";
-      w.sql += "table_count <= 1";
+      add_raw("table_count <= 1");
     }
     if (!filter.q.empty()) {
       add("instr(lower(sql), lower(?)) > 0", filter.q);
@@ -1212,10 +1262,27 @@ WhereClause build_where(const SqlQueryFilter& filter, bool with_filters,
     if (!filter.group_key.empty()) {
       add("uvdb_sql_fingerprint(sql) = ?", filter.group_key);
     }
+    // New symbolic/explicit latency filter (independent of the legacy
+    // duration/replica_duration tokens; combining them is an AND).
+    uint64_t min_ms = filter.min_ms;
+    uint64_t max_ms = filter.max_ms;
+    if (!filter.latency_bucket.empty()) {
+      uint64_t bmin = 0, bmax = 0;
+      if (SqlStore::parse_latency_bucket(filter.latency_bucket, &bmin, &bmax)) {
+        if (bmin > min_ms) min_ms = bmin;
+        if (bmax > 0 && (max_ms == 0 || bmax < max_ms)) max_ms = bmax;
+      }
+    }
+    const std::string col = filter.latency_side == "replica"
+                                ? "replica_ms"
+                                : "mysql_ms";
+    if (min_ms > 0) add_raw(col + " >= " + std::to_string(min_ms));
+    if (max_ms > 0) add_raw(col + " <= " + std::to_string(max_ms));
   }
-  std::string range_bound;
-  if (time_range_bound(range, &range_bound)) {
-    add("ts >= ?", range_bound);
+  std::string range_lower, range_upper;
+  if (time_range_bound(range, &range_lower, &range_upper)) {
+    add("ts >= ?", range_lower);
+    if (!range_upper.empty()) add("ts < ?", range_upper);
   }
   return w;
 }
@@ -1240,6 +1307,170 @@ const char* const kSelectColumns =
     "read_mode";
 
 }  // namespace
+
+bool SqlStore::time_range_bounds(const std::string& range, std::string* lower,
+                                 std::string* upper) {
+  if (lower != nullptr) lower->clear();
+  if (upper != nullptr) upper->clear();
+  if (range.empty() || range == "all") return false;
+  if (range == "today") {
+    return local_date_bounds_utc(0, lower, upper, nullptr);
+  }
+  if (range == "yesterday") {
+    return local_date_bounds_utc(-1, lower, upper, nullptr);
+  }
+  const std::time_t now = std::time(nullptr);
+  std::string bound;
+  if (range == "24h") {
+    bound = utc_date_prefix(now - 86400);
+  } else if (range == "7d") {
+    bound = utc_date_prefix(now - 7 * 86400);
+  } else if (range == "30d") {
+    bound = utc_date_prefix(now - 30 * 86400);
+  } else if (range == "365d") {
+    bound = utc_date_prefix(now - 365 * 86400);
+  } else {
+    return false;
+  }
+  if (lower != nullptr) *lower = bound;
+  return true;
+}
+
+bool SqlStore::local_date_bounds_utc(int day_offset, std::string* lower,
+                                     std::string* upper, std::string* date_out) {
+  if (lower != nullptr) lower->clear();
+  if (upper != nullptr) upper->clear();
+  if (date_out != nullptr) date_out->clear();
+  const std::time_t now = std::time(nullptr);
+  std::tm local;
+#ifdef _WIN32
+  localtime_s(&local, &now);
+#else
+  localtime_r(&now, &local);
+#endif
+  local.tm_hour = 0;
+  local.tm_min = 0;
+  local.tm_sec = 0;
+  local.tm_mday += day_offset;
+  local.tm_isdst = -1;
+  const std::time_t start = std::mktime(&local);
+  if (start == static_cast<std::time_t>(-1)) return false;
+  std::tm start_local;
+#ifdef _WIN32
+  localtime_s(&start_local, &start);
+#else
+  localtime_r(&start, &start_local);
+#endif
+  std::tm next_local = start_local;
+  next_local.tm_mday += 1;
+  next_local.tm_hour = 0;
+  next_local.tm_min = 0;
+  next_local.tm_sec = 0;
+  next_local.tm_isdst = -1;
+  const std::time_t end = std::mktime(&next_local);
+  if (end == static_cast<std::time_t>(-1)) return false;
+  if (lower != nullptr) *lower = utc_date_prefix(start);
+  if (upper != nullptr) *upper = utc_date_prefix(end);
+  if (date_out != nullptr) {
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &start_local);
+    *date_out = buf;
+  }
+  return true;
+}
+
+bool SqlStore::local_date_bounds_for_date(const std::string& date,
+                                          std::string* lower,
+                                          std::string* upper,
+                                          std::string* date_out) {
+  if (lower != nullptr) lower->clear();
+  if (upper != nullptr) upper->clear();
+  if (date_out != nullptr) date_out->clear();
+  int y = 0, m = 0, d = 0;
+  if (date.size() != 10 || date[4] != '-' || date[7] != '-') return false;
+  auto digits = [&](std::size_t pos, int len, int* out) -> bool {
+    int v = 0;
+    for (int i = 0; i < len; ++i) {
+      const char c = date[pos + i];
+      if (c < '0' || c > '9') return false;
+      v = v * 10 + (c - '0');
+    }
+    *out = v;
+    return true;
+  };
+  if (!digits(0, 4, &y) || !digits(5, 2, &m) || !digits(8, 2, &d)) return false;
+  if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  std::tm local{};
+  local.tm_year = y - 1900;
+  local.tm_mon = m - 1;
+  local.tm_mday = d;
+  local.tm_isdst = -1;
+  const std::time_t start = std::mktime(&local);
+  if (start == static_cast<std::time_t>(-1)) return false;
+  std::tm start_local;
+#ifdef _WIN32
+  localtime_s(&start_local, &start);
+#else
+  localtime_r(&start, &start_local);
+#endif
+  char norm[16];
+  std::strftime(norm, sizeof(norm), "%Y-%m-%d", &start_local);
+  if (date != norm) return false;
+  std::tm next_local = start_local;
+  next_local.tm_mday += 1;
+  next_local.tm_hour = 0;
+  next_local.tm_min = 0;
+  next_local.tm_sec = 0;
+  next_local.tm_isdst = -1;
+  const std::time_t end = std::mktime(&next_local);
+  if (end == static_cast<std::time_t>(-1)) return false;
+  if (lower != nullptr) *lower = utc_date_prefix(start);
+  if (upper != nullptr) *upper = utc_date_prefix(end);
+  if (date_out != nullptr) *date_out = norm;
+  return true;
+}
+
+bool SqlStore::parse_latency_bucket(const std::string& raw, uint64_t* min_ms,
+                                    uint64_t* max_ms) {
+  std::string v;
+  v.reserve(raw.size());
+  for (char c : raw) {
+    if (std::isspace(static_cast<unsigned char>(c))) continue;
+    v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  uint64_t lo = 0, hi = 0;
+  if (v == "lt100" || v == "lt100ms" || v == "<100" || v == "<100ms" ||
+      v == "lt_100ms" || v == "ms_lt100") {
+    hi = 99;
+  } else if (v == "ms100_500" || v == "100_500ms" || v == "100-500ms" ||
+             v == "100ms-500ms" || v == "100_500" || v == "100ms_500ms") {
+    lo = 100;
+    hi = 499;
+  } else if (v == "ms500_1s" || v == "ms500_1000" || v == "500_1s" ||
+             v == "500ms-1s" || v == "500-1000ms" || v == "500ms_1s" ||
+             v == "500_1000ms") {
+    lo = 500;
+    hi = 999;
+  } else if (v == "ge100" || v == "ge100ms" || v == ">=100" ||
+             v == ">=100ms" || v == "100ms_plus" || v == "gte100ms") {
+    lo = 100;
+  } else if (v == "ge500" || v == "ge500ms" || v == ">=500" ||
+             v == ">=500ms" || v == "500ms_plus" || v == "gte500ms") {
+    lo = 500;
+  } else if (v == "ge1000" || v == "ge1000ms" || v == "ge1s" ||
+             v == ">=1000ms" || v == ">=1s" || v == "1s_plus" ||
+             v == "ge_1000ms" || v == "gte1000ms" || v == "gte1s") {
+    lo = 1000;
+  } else if (v == "lt1s" || v == "lt1000ms" || v == "<1s" ||
+             v == "<1000ms") {
+    hi = 999;
+  } else {
+    return false;
+  }
+  if (min_ms != nullptr) *min_ms = lo;
+  if (max_ms != nullptr) *max_ms = hi;
+  return true;
+}
 
 // Offset-aware record reader for the list query (id occupies column 0).
 namespace {
@@ -1281,6 +1512,7 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
+  ReadProgressGuard progress(read_db_, 8000, nullptr);
   const WhereClause where = build_where(filter, true, "");
   SqlQueryPage page;
   page.limit = limit;
@@ -1297,14 +1529,27 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
                   (where.sql.empty() ? std::string() : " WHERE " + where.sql);
     if (sqlite3_prepare_v2(read_db_, count_sql.c_str(), -1, &stmt, nullptr) !=
         SQLITE_OK) {
-      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+      if (err != nullptr) {
+        *err = progress.expired() || progress.cancelled()
+                   ? progress.error("query")
+                   : sqlite3_errmsg(read_db_);
+      }
       return false;
     }
     for (std::size_t i = 0; i < where.args.size(); ++i) {
       bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
     }
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const int count_rc = sqlite3_step(stmt);
+    if (count_rc == SQLITE_ROW) {
       page.total = sqlite3_column_int64(stmt, 0);
+    } else if (count_rc != SQLITE_DONE) {
+      if (err != nullptr) {
+        *err = progress.expired() || progress.cancelled()
+                   ? progress.error("query")
+                   : sqlite3_errmsg(read_db_);
+      }
+      sqlite3_finalize(stmt);
+      return false;
     }
     sqlite3_finalize(stmt);
   }
@@ -1328,7 +1573,11 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) !=
       SQLITE_OK) {
-    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    if (err != nullptr) {
+      *err = progress.expired() || progress.cancelled()
+                 ? progress.error("query")
+                 : sqlite3_errmsg(read_db_);
+    }
     return false;
   }
   const int base = static_cast<int>(where.args.size());
@@ -1337,7 +1586,8 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
   }
   sqlite3_bind_int(stmt, base + 1, limit);
   sqlite3_bind_int(stmt, base + 2, offset);
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
+  int step_rc = SQLITE_ROW;
+  while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
     SqlRecordRow row;
     row.id = sqlite3_column_int64(stmt, 0);
     row.record = read_record_from(stmt, 1);
@@ -1346,6 +1596,15 @@ bool SqlStore::query(const SqlQueryFilter& filter, SqlQueryPage* out,
       row.group_key = SqlStore::sql_fingerprint(row.record.sql);
     }
     page.records.push_back(std::move(row));
+  }
+  if (step_rc != SQLITE_DONE) {
+    if (err != nullptr) {
+      *err = progress.expired() || progress.cancelled()
+                 ? progress.error("query")
+                 : sqlite3_errmsg(read_db_);
+    }
+    sqlite3_finalize(stmt);
+    return false;
   }
   sqlite3_finalize(stmt);
   if (out != nullptr) *out = std::move(page);
@@ -1750,21 +2009,69 @@ bool SqlStore::update_record_outcome(int64_t id, const std::string& status,
   return ok;
 }
 
-bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
-                              std::string* err, int per_sql_limit,
-                              bool group_sql) {
-  if (read_db_ == nullptr) {
+bool SqlStore::analyze_locked(sqlite3* db, const SqlQueryFilter& filter,
+                              SqlAnalysis* out, std::string* err, int top_limit,
+                              bool include_top_slow, int timeout_ms) {
+  if (db == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
-  SqlQueryFilter empty;
-  const WhereClause where = build_where(empty, false, range);
+  if (top_limit <= 0) top_limit = 10;
+  if (top_limit > 100) top_limit = 100;
+  if (timeout_ms <= 0) timeout_ms = 8000;
+  const auto started = std::chrono::steady_clock::now();
+  const auto deadline = started + std::chrono::milliseconds(timeout_ms);
+  struct DeadlineState {
+    std::chrono::steady_clock::time_point deadline;
+    bool expired = false;
+    int ticks = 0;
+    const std::atomic<bool>* cancel_flag = nullptr;
+  } dstate{deadline, false, 0, &analysis_cancel_};
+  auto progress_cb = [](void* arg) -> int {
+    DeadlineState* st = static_cast<DeadlineState*>(arg);
+    if (++st->ticks < 32) return 0;
+    st->ticks = 0;
+    if (std::chrono::steady_clock::now() >= st->deadline ||
+        (st->cancel_flag != nullptr && st->cancel_flag->load())) {
+      st->expired = true;
+      return 1;
+    }
+    return 0;
+  };
+  sqlite3_progress_handler(db, 1000, progress_cb, &dstate);
+  struct ProgressReset {
+    sqlite3* db;
+    ~ProgressReset() { sqlite3_progress_handler(db, 0, nullptr, nullptr); }
+  } progress_reset{db};
+  auto timeout_error = [&]() {
+    if (err != nullptr) {
+      if (analysis_cancel_.load()) {
+        *err = "analysis query cancelled";
+      } else {
+        *err = "analysis query timed out after " + std::to_string(timeout_ms) +
+               " ms";
+      }
+    }
+  };
+  auto step_error = [&](int rc, const char* what) -> bool {
+    if (dstate.expired || rc == SQLITE_INTERRUPT) {
+      timeout_error();
+      return false;
+    }
+    if (err != nullptr) {
+      std::string detail = sqlite3_errmsg(db);
+      *err = std::string("analysis ") + what + " failed: " + detail;
+    }
+    return false;
+  };
+
+  const WhereClause where = build_where(filter, true, "");
   SqlAnalysis result;
   result.dropped = dropped_.load();
 
-  // Totals, status, kind, table split, duration buckets, max in ONE scan.
-  // The covering idx_sql_records_analytics index serves this query without
-  // touching the big sql text/error columns.
+  // Totals, sums, status, kind, table split, fine duration buckets and max in
+  // ONE covering-index scan. The covering idx_sql_records_analytics[_replica]
+  // index serves this without touching the big sql text/error columns.
   {
     const std::string sql =
         "SELECT COUNT(*),"
@@ -1783,35 +2090,32 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
         "COALESCE(SUM(CASE WHEN kind = 'DDL' THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN kind = 'OTHER' THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN mysql_ms < 100 THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN mysql_ms >= 100 AND mysql_ms < 1000 "
-        "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN mysql_ms >= 1000 AND mysql_ms < 5000 "
-        "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN mysql_ms >= 5000 AND mysql_ms < 10000 "
-        "THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN mysql_ms >= 100 AND mysql_ms < 500 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN mysql_ms >= 500 AND mysql_ms < 1000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN mysql_ms >= 1000 AND mysql_ms < 5000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN mysql_ms >= 5000 AND mysql_ms < 10000 THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN mysql_ms >= 10000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(mysql_ms),0),"
         "COALESCE(MAX(replica_ms),0),"
         "COALESCE(SUM(CASE WHEN replica_ms < 100 THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN replica_ms >= 100 AND replica_ms < 1000 "
-        "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN replica_ms >= 1000 AND replica_ms < 5000 "
-        "THEN 1 ELSE 0 END),0),"
-        "COALESCE(SUM(CASE WHEN replica_ms >= 5000 AND replica_ms < 10000 "
-        "THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 100 AND replica_ms < 500 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 500 AND replica_ms < 1000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 1000 AND replica_ms < 5000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(CASE WHEN replica_ms >= 5000 AND replica_ms < 10000 THEN 1 ELSE 0 END),0),"
         "COALESCE(SUM(CASE WHEN replica_ms >= 10000 THEN 1 ELSE 0 END),0),"
+        "COALESCE(SUM(replica_ms),0),"
         "COALESCE(SUM(CASE WHEN status = 'tolerated' THEN 1 ELSE 0 END),0)"
         " FROM sql_records" +
         (where.sql.empty() ? "" : " WHERE " + where.sql);
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) !=
-        SQLITE_OK) {
-      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
-      return false;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+      return step_error(SQLITE_ERROR, "aggregate prepare");
     }
     for (std::size_t i = 0; i < where.args.size(); ++i) {
       bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
     }
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
       result.total = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
       result.max_ms = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
       result.multi_table = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
@@ -1821,45 +2125,73 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 4 + i));
       }
       result.status_counts[5] =
-          static_cast<uint64_t>(sqlite3_column_int64(stmt, 26));
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 30));
       for (int i = 0; i < 6; ++i) {
         result.kind_counts[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 9 + i));
       }
-      for (int i = 0; i < 5; ++i) {
-        result.duration_buckets[i] =
+      for (int i = 0; i < 6; ++i) {
+        result.duration_buckets_fine[i] =
             static_cast<uint64_t>(sqlite3_column_int64(stmt, 15 + i));
       }
+      result.duration_buckets[0] = result.duration_buckets_fine[0];
+      result.duration_buckets[1] = result.duration_buckets_fine[1] +
+                                   result.duration_buckets_fine[2];
+      result.duration_buckets[2] = result.duration_buckets_fine[3];
+      result.duration_buckets[3] = result.duration_buckets_fine[4];
+      result.duration_buckets[4] = result.duration_buckets_fine[5];
+      result.sum_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 21));
       result.replica_total = result.total;
       result.replica_max_ms =
-          static_cast<uint64_t>(sqlite3_column_int64(stmt, 20));
-      for (int i = 0; i < 5; ++i) {
-        result.replica_duration_buckets[i] =
-            static_cast<uint64_t>(sqlite3_column_int64(stmt, 21 + i));
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 22));
+      for (int i = 0; i < 6; ++i) {
+        result.replica_duration_buckets_fine[i] =
+            static_cast<uint64_t>(sqlite3_column_int64(stmt, 23 + i));
       }
-      for (int i = 0; i < 6; ++i) result.replica_status_counts[i] = result.status_counts[i];
-      for (int i = 0; i < 6; ++i) result.replica_kind_counts[i] = result.kind_counts[i];
+      result.replica_duration_buckets[0] =
+          result.replica_duration_buckets_fine[0];
+      result.replica_duration_buckets[1] =
+          result.replica_duration_buckets_fine[1] +
+          result.replica_duration_buckets_fine[2];
+      result.replica_duration_buckets[2] =
+          result.replica_duration_buckets_fine[3];
+      result.replica_duration_buckets[3] =
+          result.replica_duration_buckets_fine[4];
+      result.replica_duration_buckets[4] =
+          result.replica_duration_buckets_fine[5];
+      result.replica_sum_ms =
+          static_cast<uint64_t>(sqlite3_column_int64(stmt, 29));
+      for (int i = 0; i < 6; ++i) {
+        result.replica_status_counts[i] = result.status_counts[i];
+        result.replica_kind_counts[i] = result.kind_counts[i];
+      }
       result.replica_single_table = result.single_table;
       result.replica_multi_table = result.multi_table;
+    } else if (rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return step_error(rc, "aggregate");
     }
     sqlite3_finalize(stmt);
   }
 
-  // p50 / p95 via nearest-rank.
+  // p50 / p95 via nearest-rank using the ms-ordered covering indexes.
   auto percentile_for = [&](int pct, const std::string& metric,
-                            const std::string& index_name) -> uint64_t {
-    if (result.total == 0) return 0;
+                            const std::string& index_name, uint64_t* dst) -> bool {
+    if (result.total == 0) {
+      *dst = 0;
+      return true;
+    }
     const uint64_t rank =
         (result.total * static_cast<uint64_t>(pct) + 99) / 100;
     const uint64_t offset = rank > 0 ? rank - 1 : 0;
     const std::string sql =
-        std::string("SELECT ") + metric + " FROM sql_records INDEXED BY " + index_name +
-        (where.sql.empty() ? "" : " WHERE " + where.sql) +
+        std::string("SELECT ") + metric + " FROM sql_records INDEXED BY " +
+        index_name + (where.sql.empty() ? "" : " WHERE " + where.sql) +
         " ORDER BY " + metric + " ASC LIMIT 1 OFFSET ?";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) !=
-        SQLITE_OK) {
-      return 0;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+      return step_error(SQLITE_ERROR, "percentile prepare");
     }
     for (std::size_t i = 0; i < where.args.size(); ++i) {
       bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
@@ -1867,103 +2199,232 @@ bool SqlStore::analyze_locked(const std::string& range, SqlAnalysis* out,
     sqlite3_bind_int64(stmt, static_cast<int>(where.args.size() + 1),
                        static_cast<sqlite3_int64>(offset));
     uint64_t value = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
       value = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+    } else if (rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return step_error(rc, "percentile");
     }
     sqlite3_finalize(stmt);
-    return value;
+    *dst = value;
+    return true;
   };
-  result.p50_ms = percentile_for(50, "mysql_ms", "idx_sql_records_ms_id_ts");
-  result.p95_ms = percentile_for(95, "mysql_ms", "idx_sql_records_ms_id_ts");
-  result.replica_p50_ms =
-      percentile_for(50, "replica_ms", "idx_sql_records_replica_ms_id_ts");
-  result.replica_p95_ms =
-      percentile_for(95, "replica_ms", "idx_sql_records_replica_ms_id_ts");
+  if (!percentile_for(50, "mysql_ms", "idx_sql_records_ms_id_ts",
+                      &result.p50_ms) ||
+      !percentile_for(95, "mysql_ms", "idx_sql_records_ms_id_ts",
+                      &result.p95_ms) ||
+      !percentile_for(50, "replica_ms", "idx_sql_records_replica_ms_id_ts",
+                      &result.replica_p50_ms) ||
+      !percentile_for(95, "replica_ms", "idx_sql_records_replica_ms_id_ts",
+                      &result.replica_p95_ms)) {
+    return false;
+  }
 
-  // Top slow statements. With group_sql, collapse each normalized SQL
-  // template into one group row (representative = slowest occurrence) and
-  // keep its occurrence count/min/avg/max latency. Otherwise, with
-  // per_sql_limit > 0, cap each template so repeated queries with different
-  // literal values do not fill the whole ranking.
-  auto top_slow_for = [&](const std::string& metric, const std::string& index_name,
-                          std::vector<SqlRecordRow>* dst) {
-    const std::string base =
-        std::string("SELECT ") + kSelectColumns +
-        " FROM sql_records INDEXED BY " + index_name +
-        (where.sql.empty() ? "" : " WHERE " + where.sql);
-    std::string sql;
-    if (group_sql) {
-      const std::string fp = "uvdb_sql_fingerprint(sql)";
-      const std::string inner =
-          std::string("SELECT ") + kSelectColumns +
-          ", COUNT(*) OVER (PARTITION BY " + fp + ") AS uvdb_gcount"
-          ", AVG(CAST(" + metric + " AS REAL)) OVER (PARTITION BY " + fp +
-          ") AS uvdb_gavg"
-          ", MIN(" + metric + ") OVER (PARTITION BY " + fp + ") AS uvdb_gmin"
-          ", MAX(" + metric + ") OVER (PARTITION BY " + fp + ") AS uvdb_gmax"
-          ", ROW_NUMBER() OVER (PARTITION BY " + fp + " ORDER BY " + metric +
-          " DESC, id DESC) AS uvdb_rn FROM sql_records INDEXED BY " +
-          index_name + (where.sql.empty() ? "" : " WHERE " + where.sql);
-      sql = std::string("SELECT ") + kSelectColumns +
-            ", uvdb_gcount, uvdb_gavg, uvdb_gmin, uvdb_gmax FROM (" + inner +
-            ") AS uvdb_grouped WHERE uvdb_rn = 1 ORDER BY " + metric +
-            " DESC, id DESC LIMIT 10";
-    } else if (per_sql_limit > 0) {
-      const std::string inner =
-          std::string("SELECT ") + kSelectColumns +
-          ", ROW_NUMBER() OVER (PARTITION BY uvdb_sql_fingerprint(sql)"
-          " ORDER BY " +
-          metric + " DESC, id DESC) AS uvdb_rn FROM sql_records INDEXED BY " +
-          index_name + (where.sql.empty() ? "" : " WHERE " + where.sql);
-      sql = std::string("SELECT ") + kSelectColumns + " FROM (" + inner +
-            ") AS uvdb_grouped WHERE uvdb_rn <= " +
-            std::to_string(per_sql_limit) + " ORDER BY " + metric +
-            " DESC, id DESC LIMIT 10";
-    } else {
-      sql = base + " ORDER BY " + metric + " DESC, id DESC LIMIT 10";
-    }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &stmt, nullptr) ==
-        SQLITE_OK) {
+  // Top slow statements. Non-grouped/unlimited ranking is a single index
+  // LIMIT query. Grouped (group_sql) or per-template-capped (per_sql_limit)
+  // ranking scans a bounded number of the slowest rows in metric order and
+  // groups in C++ instead of running ROW_NUMBER()/PARTITION window functions
+  // with uvdb_sql_fingerprint() over every matching row (which needs huge
+  // temp B-trees on million-row days). On small/medium result sets the scan
+  // is complete and counts/min/max/avg are exact; when the scan cap is hit the
+  // response flags top_slow_group_estimated / replica_top_slow_group_estimated
+  // and group_count/min/max/avg cover the scanned slowest prefix.
+  const int group_sql = filter.group_sql ? 1 : 0;
+  const int per_sql_limit = filter.per_sql_limit > 100
+                                ? 100
+                                : (filter.per_sql_limit > 0
+                                       ? filter.per_sql_limit
+                                       : 0);
+  auto top_slow_for = [&](const std::string& metric,
+                          const std::string& index_name,
+                          std::vector<SqlRecordRow>* dst,
+                          bool* estimated) -> bool {
+    const std::string where_sql =
+        where.sql.empty() ? std::string() : (" WHERE " + where.sql);
+    auto bind_all = [&](sqlite3_stmt* st) {
       for (std::size_t i = 0; i < where.args.size(); ++i) {
-        bind_text(stmt, static_cast<int>(i + 1), where.args[i]);
+        bind_text(st, static_cast<int>(i + 1), where.args[i]);
       }
-      while (sqlite3_step(stmt) == SQLITE_ROW) {
+    };
+    if (!group_sql && per_sql_limit <= 0) {
+      const std::string sql =
+          std::string("SELECT ") + kSelectColumns + " FROM sql_records INDEXED BY " +
+          index_name + where_sql + " ORDER BY " + metric +
+          " DESC, id DESC LIMIT " + std::to_string(top_limit);
+      sqlite3_stmt* stmt = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        return step_error(SQLITE_ERROR, "top_slow prepare");
+      }
+      bind_all(stmt);
+      int rc = SQLITE_ROW;
+      while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         SqlRecordRow row;
         row.id = sqlite3_column_int64(stmt, 0);
         row.record = read_record_from(stmt, 1);
-        if (group_sql) {
-          row.group_count =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 20));
-          row.group_avg_ms = static_cast<uint64_t>(
-              sqlite3_column_double(stmt, 21) + 0.5);
-          row.group_min_ms =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 22));
-          row.group_max_ms =
-              static_cast<uint64_t>(sqlite3_column_int64(stmt, 23));
-          row.group_key = SqlStore::sql_fingerprint(row.record.sql);
-        }
         dst->push_back(std::move(row));
       }
+      const bool ok = (rc == SQLITE_DONE) || !step_error(rc, "top_slow");
       sqlite3_finalize(stmt);
+      if (!ok) return false;
+      *estimated = false;
+      return true;
     }
-  };
-  top_slow_for("mysql_ms", "idx_sql_records_ms_id_ts", &result.top_slow);
-  top_slow_for("replica_ms", "idx_sql_records_replica_ms_id_ts",
-               &result.replica_top_slow);
 
+    static const int kTopScanCap = 5000;
+    const int fetch_limit = kTopScanCap + 1;
+    const std::string sql =
+        std::string("SELECT ") + kSelectColumns + " FROM sql_records INDEXED BY " +
+        index_name + where_sql + " ORDER BY " + metric +
+        " DESC, id DESC LIMIT " + std::to_string(fetch_limit);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+      return step_error(SQLITE_ERROR, "top_slow prepare");
+    }
+    bind_all(stmt);
+    std::vector<SqlRecordRow> candidates;
+    candidates.reserve(static_cast<std::size_t>(fetch_limit));
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      SqlRecordRow row;
+      row.id = sqlite3_column_int64(stmt, 0);
+      row.record = read_record_from(stmt, 1);
+      candidates.push_back(std::move(row));
+      if (static_cast<int>(candidates.size()) > kTopScanCap) break;
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return step_error(rc, "top_slow");
+    }
+    sqlite3_finalize(stmt);
+    bool truncated = static_cast<int>(candidates.size()) > kTopScanCap;
+    if (truncated) candidates.resize(static_cast<std::size_t>(kTopScanCap));
+    auto metric_of = [&](const SqlRecordRow& row) -> uint64_t {
+      return metric == "replica_ms" ? row.record.replica_ms
+                                    : row.record.mysql_ms;
+    };
+    if (group_sql) {
+      struct Group {
+        SqlRecordRow row;
+        std::string key;
+        uint64_t count = 0;
+        long double sum = 0;
+        uint64_t min_ms = 0;
+        uint64_t max_ms = 0;
+      };
+      std::map<std::string, std::size_t> known;
+      std::vector<Group> groups;
+      for (const SqlRecordRow& row : candidates) {
+        const std::string fp = SqlStore::sql_fingerprint(row.record.sql);
+        const uint64_t ms = metric_of(row);
+        auto it = known.find(fp);
+        if (it == known.end()) {
+          known[fp] = groups.size();
+          Group g;
+          g.row = row;
+          g.key = fp;
+          g.count = 1;
+          g.sum = static_cast<long double>(ms);
+          g.min_ms = ms;
+          g.max_ms = ms;
+          groups.push_back(std::move(g));
+        } else {
+          Group& g = groups[it->second];
+          ++g.count;
+          g.sum += static_cast<long double>(ms);
+          if (ms < g.min_ms) g.min_ms = ms;
+          if (ms > g.max_ms) g.max_ms = ms;
+        }
+      }
+      for (std::size_t i = 0;
+           i < groups.size() && static_cast<int>(i) < top_limit; ++i) {
+        Group& g = groups[i];
+        SqlRecordRow row = std::move(g.row);
+        row.group_count = g.count;
+        row.group_key = std::move(g.key);
+        row.group_min_ms = g.min_ms;
+        row.group_max_ms = g.max_ms;
+        row.group_avg_ms = static_cast<uint64_t>(
+            g.sum / static_cast<long double>(g.count) + 0.5L);
+        dst->push_back(std::move(row));
+      }
+      *estimated = truncated;
+    } else {
+      std::map<std::string, int> counts;
+      for (const SqlRecordRow& row : candidates) {
+        if (static_cast<int>(dst->size()) >= top_limit) break;
+        const std::string fp = SqlStore::sql_fingerprint(row.record.sql);
+        int& seen = counts[fp];
+        if (seen >= per_sql_limit) continue;
+        ++seen;
+        dst->push_back(row);
+      }
+      *estimated =
+          truncated && static_cast<int>(dst->size()) < top_limit;
+    }
+    return true;
+  };
+  if (include_top_slow) {
+    if (!top_slow_for("mysql_ms", "idx_sql_records_ms_id_ts",
+                      &result.top_slow, &result.top_slow_estimated) ||
+        !top_slow_for("replica_ms", "idx_sql_records_replica_ms_id_ts",
+                      &result.replica_top_slow,
+                      &result.replica_top_slow_estimated)) {
+      return false;
+    }
+  }
+
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - started)
+          .count();
+  if (elapsed_ms >= 500) {
+    std::fprintf(stderr,
+                 "[sql-analysis] slow query range=%s rows=%llu elapsed_ms=%lld "
+                 "timeout_ms=%d filter=%s\n",
+                 filter.range.empty() ? "custom" : filter.range.c_str(),
+                 static_cast<unsigned long long>(result.total),
+                 static_cast<long long>(elapsed_ms), timeout_ms,
+                 (filter.kind.empty() && filter.status.empty() &&
+                  filter.q.empty() && filter.latency_bucket.empty() &&
+                  filter.min_ms == 0 && filter.max_ms == 0)
+                     ? "none"
+                     : "filtered");
+  }
   if (out != nullptr) *out = std::move(result);
   return true;
 }
 
 bool SqlStore::analyze(const std::string& range, SqlAnalysis* out,
                        std::string* err, int per_sql_limit, bool group_sql) {
-  std::lock_guard<std::mutex> lock(read_mu_);
-  if (read_db_ == nullptr) {
+  SqlQueryFilter filter;
+  filter.range = range;
+  filter.per_sql_limit = per_sql_limit;
+  filter.group_sql = group_sql;
+  return analyze_filtered(filter, out, err, 10, true);
+}
+
+bool SqlStore::analyze_filtered(const SqlQueryFilter& filter, SqlAnalysis* out,
+                                std::string* err, int top_limit,
+                                bool include_top_slow) {
+  std::lock_guard<std::mutex> lock(analysis_mu_);
+  if (analysis_db_ == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
-  return analyze_locked(range, out, err, per_sql_limit, group_sql);
+  analysis_cancel_.store(false);
+  return analyze_locked(analysis_db_, filter, out, err, top_limit,
+                        include_top_slow, analysis_timeout_ms_.load());
+}
+
+void SqlStore::cancel_analysis() { analysis_cancel_.store(true); }
+
+void SqlStore::set_analysis_timeout_ms(int ms) {
+  analysis_timeout_ms_.store(ms > 0 ? ms : 8000);
+}
+
+int SqlStore::analysis_timeout_ms() const {
+  return analysis_timeout_ms_.load();
 }
 
 bool SqlStore::set_table_state(const std::string& table,
@@ -2054,11 +2515,12 @@ bool SqlStore::list_table_states(std::vector<TableSyncState>* out,
 
 
 int64_t SqlStore::max_record_id() {
-  std::lock_guard<std::mutex> lock(read_mu_);
-  if (read_db_ == nullptr) return 0;
+  std::lock_guard<std::mutex> lock(analysis_mu_);
+  if (analysis_db_ == nullptr) return 0;
   sqlite3_stmt* st = nullptr;
   int64_t max_id = 0;
-  if (sqlite3_prepare_v2(read_db_, "SELECT COALESCE(MAX(id),0) FROM sql_records",
+  if (sqlite3_prepare_v2(analysis_db_,
+                         "SELECT COALESCE(MAX(id),0) FROM sql_records",
                          -1, &st, nullptr) == SQLITE_OK) {
     if (sqlite3_step(st) == SQLITE_ROW) max_id = sqlite3_column_int64(st, 0);
     sqlite3_finalize(st);
@@ -2071,11 +2533,21 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
                              std::string* err) {
   if (out == nullptr) return false;
   *out = SqlComparePage();
-  std::lock_guard<std::mutex> lock(read_mu_);
-  if (read_db_ == nullptr) {
+  std::lock_guard<std::mutex> lock(analysis_mu_);
+  sqlite3* db = analysis_db_;
+  if (db == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
+  analysis_cancel_.store(false);
+  ReadProgressGuard progress(db, analysis_timeout_ms_.load(), &analysis_cancel_);
+  auto fail_error = [&](const char* what) {
+    if (err != nullptr) {
+      *err = progress.expired() || progress.cancelled()
+                 ? progress.error(what)
+                 : sqlite3_errmsg(db);
+    }
+  };
   SqlQueryFilter qf;
   qf.kind = filter.kind;
   qf.status = filter.status;
@@ -2151,19 +2623,24 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
             where.sql + ") WHERE uvdb_rn <= " +
             std::to_string(per_sql_limit);
     }
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
       return -1;
     }
     for (std::size_t i = 0; i < where.args.size(); ++i) {
       bind_text(st, static_cast<int>(i + 1), where.args[i]);
     }
-    if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      total = sqlite3_column_int64(st, 0);
+    } else if (rc != SQLITE_DONE) {
+      total = -1;
+    }
     sqlite3_finalize(st);
     return total;
   };
   const int64_t total = run_count();
   if (total < 0) {
-    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    fail_error("compare query");
     return false;
   }
   out->total = total;
@@ -2213,14 +2690,15 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
           std::to_string(limit) + " OFFSET " + std::to_string(offset);
   }
   sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
-    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    fail_error("compare query");
     return false;
   }
   for (std::size_t i = 0; i < where.args.size(); ++i) {
     bind_text(st, static_cast<int>(i + 1), where.args[i]);
   }
-  while (sqlite3_step(st) == SQLITE_ROW) {
+  int step_rc = SQLITE_ROW;
+  while ((step_rc = sqlite3_step(st)) == SQLITE_ROW) {
     SqlCompareRow row;
     row.id = sqlite3_column_int64(st, 0);
     row.record = read_record_from(st, 1);
@@ -2246,6 +2724,11 @@ bool SqlStore::compare_query(const SqlCompareFilter& filter, int64_t after_id,
     }
     out->rows.push_back(std::move(row));
   }
+  if (step_rc != SQLITE_DONE) {
+    fail_error("compare query");
+    sqlite3_finalize(st);
+    return false;
+  }
   sqlite3_finalize(st);
   return true;
 }
@@ -2262,6 +2745,7 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
+  ReadProgressGuard progress(read_db_, 8000, nullptr);
   int64_t snapshot_max = 0;
   {
     sqlite3_stmt* st = nullptr;
@@ -2350,7 +2834,8 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
       " GROUP BY b, kind ORDER BY b";
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
-    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    if (err != nullptr) *err = progress.expired() ? progress.error("timeseries")
+                                                  : sqlite3_errmsg(read_db_);
     return false;
   }
   for (std::size_t i = 0; i < where.args.size(); ++i) {
@@ -2359,7 +2844,8 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
   for (std::size_t i = 0; i < bind.size(); ++i) {
     bind_text(st, static_cast<int>(where.args.size() + i + 1), bind[i]);
   }
-  while (sqlite3_step(st) == SQLITE_ROW) {
+  int rc = SQLITE_ROW;
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     SqlTimeseriesAggRow row;
     row.bucket = sqlite3_column_int64(st, 0);
     row.kind = column_text(st, 1);
@@ -2367,6 +2853,12 @@ bool SqlStore::timeseries_query(const SqlTimeseriesFilter& filter,
     row.sum_ms = sqlite3_column_double(st, 3);
     row.max_ms = static_cast<uint64_t>(sqlite3_column_int64(st, 4));
     out->push_back(std::move(row));
+  }
+  if (rc != SQLITE_DONE) {
+    if (err != nullptr) *err = progress.expired() ? progress.error("timeseries")
+                                                  : sqlite3_errmsg(read_db_);
+    sqlite3_finalize(st);
+    return false;
   }
   sqlite3_finalize(st);
   return true;
@@ -2383,6 +2875,7 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
+  ReadProgressGuard progress(read_db_, 8000, nullptr);
   if (limit <= 0) limit = 20;
   if (limit > 200) limit = 200;
   uint64_t span = filter.bucket > 0 ? filter.bucket : 1;
@@ -2452,7 +2945,8 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
       std::to_string(limit);
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
-    if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+    if (err != nullptr) *err = progress.expired() ? progress.error("timeseries")
+                                                  : sqlite3_errmsg(read_db_);
     return false;
   }
   for (std::size_t i = 0; i < where.args.size(); ++i) {
@@ -2461,11 +2955,18 @@ bool SqlStore::timeseries_samples(const SqlTimeseriesFilter& filter,
   for (std::size_t i = 0; i < bind.size(); ++i) {
     bind_text(st, static_cast<int>(where.args.size() + i + 1), bind[i]);
   }
-  while (sqlite3_step(st) == SQLITE_ROW) {
+  int rc = SQLITE_ROW;
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     SqlRecordRow row;
     row.id = sqlite3_column_int64(st, 0);
     row.record = read_record_from(st, 1);
     out->push_back(std::move(row));
+  }
+  if (rc != SQLITE_DONE) {
+    if (err != nullptr) *err = progress.expired() ? progress.error("timeseries")
+                                                  : sqlite3_errmsg(read_db_);
+    sqlite3_finalize(st);
+    return false;
   }
   sqlite3_finalize(st);
   return true;
@@ -2475,20 +2976,38 @@ bool SqlStore::export_analysis_rows(const std::string& range,
                                     int record_limit, int top_limit,
                                     SqlAnalysisExportRows* out,
                                     std::string* err) {
+  SqlQueryFilter filter;
+  filter.range = range;
+  return export_analysis_rows_filtered(filter, record_limit, top_limit, out,
+                                       err);
+}
+
+bool SqlStore::export_analysis_rows_filtered(const SqlQueryFilter& filter,
+                                             int record_limit, int top_limit,
+                                             SqlAnalysisExportRows* out,
+                                             std::string* err) {
   if (out == nullptr) return false;
   *out = SqlAnalysisExportRows();
   if (record_limit <= 0) record_limit = 1000;
   if (record_limit > 10000) record_limit = 10000;
   if (top_limit <= 0) top_limit = 200;
   if (top_limit > 2000) top_limit = 2000;
-  std::lock_guard<std::mutex> lock(read_mu_);
-  if (read_db_ == nullptr) {
+  std::lock_guard<std::mutex> lock(analysis_mu_);
+  sqlite3* db = analysis_db_;
+  if (db == nullptr) {
     if (err != nullptr) *err = "sqlite store is not open";
     return false;
   }
-  SqlQueryFilter qf;
-  qf.range = range;
-  WhereClause base = build_where(qf, true, "");
+  analysis_cancel_.store(false);
+  ReadProgressGuard progress(db, analysis_timeout_ms_.load(), &analysis_cancel_);
+  auto fail_error = [&](const char* what) {
+    if (err != nullptr) {
+      *err = progress.expired() || progress.cancelled()
+                 ? progress.error(what)
+                 : sqlite3_errmsg(db);
+    }
+  };
+  WhereClause base = build_where(filter, true, "");
   auto combined = [&](const std::string& extra) {
     std::string w = base.sql;
     if (!extra.empty()) {
@@ -2502,16 +3021,23 @@ bool SqlStore::export_analysis_rows(const std::string& range,
     const std::string sql = "SELECT COUNT(*) FROM sql_records" +
                             (where.empty() ? "" : " WHERE " + where);
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) !=
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) !=
         SQLITE_OK) {
-      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+      fail_error("export query");
       return false;
     }
     for (std::size_t i = 0; i < base.args.size(); ++i) {
       bind_text(st, static_cast<int>(i + 1), base.args[i]);
     }
     *count = 0;
-    if (sqlite3_step(st) == SQLITE_ROW) *count = sqlite3_column_int64(st, 0);
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      *count = sqlite3_column_int64(st, 0);
+    } else if (rc != SQLITE_DONE) {
+      fail_error("export query");
+      sqlite3_finalize(st);
+      return false;
+    }
     sqlite3_finalize(st);
     return true;
   };
@@ -2524,20 +3050,26 @@ bool SqlStore::export_analysis_rows(const std::string& range,
                             " ORDER BY " + order + " LIMIT " +
                             std::to_string(lim);
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(read_db_, sql.c_str(), -1, &st, nullptr) !=
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) !=
         SQLITE_OK) {
-      if (err != nullptr) *err = sqlite3_errmsg(read_db_);
+      fail_error("export query");
       return false;
     }
     for (std::size_t i = 0; i < base.args.size(); ++i) {
       bind_text(st, static_cast<int>(i + 1), base.args[i]);
     }
     rows->clear();
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
       SqlRecordRow row;
       row.id = sqlite3_column_int64(st, 0);
       row.record = read_record_from(st, 1);
       rows->push_back(std::move(row));
+    }
+    if (rc != SQLITE_DONE) {
+      fail_error("export query");
+      sqlite3_finalize(st);
+      return false;
     }
     sqlite3_finalize(st);
     return true;
@@ -2674,10 +3206,14 @@ bool SqlStore::list_manual_runs(const std::string& range, int limit, int offset,
   if (limit > 500) limit = 500;
   if (offset < 0) offset = 0;
   WhereClause w;
-  std::string bound;
-  if (time_range_bound(range, &bound)) {
+  std::string bound, upper_bound;
+  if (time_range_bound(range, &bound, &upper_bound)) {
     w.sql = "ts >= ?";
     w.args.push_back(bound);
+    if (!upper_bound.empty()) {
+      w.sql += " AND ts < ?";
+      w.args.push_back(upper_bound);
+    }
   }
   auto count = [&]() -> int64_t {
     sqlite3_stmt* st = nullptr;

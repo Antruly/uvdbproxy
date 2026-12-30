@@ -22,6 +22,7 @@ import os
 import shutil
 import sqlite3
 import datetime
+import zoneinfo
 import socket
 import struct
 import subprocess
@@ -968,6 +969,479 @@ def wait_for_records(proxy, cookie, predicate, timeout=5.0):
     return last
 
 
+def wait_analysis_fresh(proxy, cookie, query, predicate=None,
+                        timeout=8.0):
+    """Wait until a background analysis refresh completes for query."""
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        sep = "&" if "?" in query else "?"
+        st, _, body = proxy.http(
+            "GET", "/api/analysis?" + query + sep + "refresh=1",
+            cookie=cookie)
+        if st == 200:
+            try:
+                last = json.loads(body)
+            except Exception:
+                last = None
+            if (last and last.get("ready") is not False and
+                    last.get("refreshing") is not True and
+                    (predicate is None or predicate(last))):
+                return last
+        time.sleep(0.12)
+    return last
+
+
+def test_analytics_features(binary, tmp):
+    """Exercise yesterday ranges, day-compare, latency filters, buckets,
+    exports, background snapshots and refresh without needing MySQL."""
+    tz = zoneinfo.ZoneInfo("Asia/Shanghai")
+    now_local = datetime.datetime.now(tz)
+    today_date = now_local.date()
+    yest_date = today_date - datetime.timedelta(days=1)
+    before_date = today_date - datetime.timedelta(days=2)
+    tomorrow_date = today_date + datetime.timedelta(days=1)
+
+    def _utc_ts(day, hour=0, minute=0, second=0):
+        dt = datetime.datetime(day.year, day.month, day.day, hour, minute,
+                               second, tzinfo=tz)
+        return dt.astimezone(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z")
+
+    rows = [
+        # Range boundary rows.
+        (_utc_ts(before_date, 23, 59, 59), "SELECT before_yesterday", 10, 20,
+         "success"),
+        (_utc_ts(yest_date, 0, 0, 0), "SELECT yest_start", 100, 200,
+         "success"),
+        (_utc_ts(yest_date, 12, 0, 0), "SELECT yest_mid", 600, 700,
+         "success"),
+        (_utc_ts(today_date, 0, 0, 0), "SELECT today_start", 100, 50,
+         "success"),
+        (_utc_ts(today_date, 0, 30, 0), "SELECT today_early", 500, 600,
+         "success"),
+        (_utc_ts(today_date, 12, 0, 0), "SELECT today_mid", 1000, 1200,
+         "inconsistent"),
+        (_utc_ts(tomorrow_date, 0, 0, 0), "SELECT tomorrow", 5, 5, "success"),
+        # Latency boundary rows (today local 01:00..01:05).
+        (_utc_ts(today_date, 1, 0, 0), "SELECT lat99", 99, 1000, "success"),
+        (_utc_ts(today_date, 1, 1, 0), "SELECT lat100", 100, 999, "success"),
+        (_utc_ts(today_date, 1, 2, 0), "SELECT lat499", 499, 500, "success"),
+        (_utc_ts(today_date, 1, 3, 0), "SELECT lat500", 500, 499, "success"),
+        (_utc_ts(today_date, 1, 4, 0), "SELECT lat999", 999, 100, "success"),
+        (_utc_ts(today_date, 1, 5, 0), "SELECT lat1000", 1000, 99, "success"),
+    ]
+    today_rows = [r for r in rows if r[0] >= _utc_ts(today_date) and
+                  r[0] < _utc_ts(tomorrow_date)]
+    yest_rows = [r for r in rows if r[0] >= _utc_ts(yest_date) and
+                 r[0] < _utc_ts(today_date)]
+
+    data = os.path.join(tmp, "analytics_features")
+    env = {"TZ": "Asia/Shanghai"}
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "analytics proxy starts")
+    p.setup()
+    p.stop()
+    db_path = os.path.join(data, "sql-timing.sqlite3")
+    conn = sqlite3.connect(db_path)
+    for ts, sql, ms, rms, status in rows:
+        conn.execute(
+            "INSERT INTO sql_records (ts,connection_id,kind,sql,table_count,"
+            "status,mysql_ms,replica_ms,affected_rows,error,replica_engine,"
+            "db,manual_skip,tables) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, 9, "SELECT", sql, 1, status, ms, rms, 1, "", "mysql",
+             "analytics_db", 0, ""))
+    conn.commit()
+    conn.close()
+
+    p = Proxy(binary, data, env=env)
+    check(p.start(), "analytics proxy restarts with seeded DB")
+    if not p.proc:
+        return
+    try:
+        st, headers, _ = p.login()
+        cookie = p.cookie_from(headers)
+
+        # ---- 1. yesterday/local-day ranges on all endpoints ----
+        st, _, body = p.http("GET", "/api/sql?range=yesterday&limit=50",
+                             cookie=cookie)
+        d = json.loads(body)
+        sqls = [r["sql"] for r in d.get("records", [])]
+        check(st == 200 and d.get("total") == len(yest_rows) and
+              set(sqls) == {"SELECT yest_start", "SELECT yest_mid"},
+              "sql range=yesterday uses local day boundaries (%s)" % sqls)
+        st, _, body = p.http("GET", "/api/sql?range=today&limit=50",
+                             cookie=cookie)
+        d = json.loads(body)
+        sqls = set(r["sql"] for r in d.get("records", []))
+        check(st == 200 and d.get("total") == len(today_rows) and
+              "SELECT today_early" in sqls and
+              "SELECT tomorrow" not in sqls and
+              "SELECT yest_mid" not in sqls,
+              "sql range=today uses local boundaries and upper bound")
+        # Default /api/sql remains today.
+        st, _, body = p.http("GET", "/api/sql?limit=50", cookie=cookie)
+        d = json.loads(body)
+        check(st == 200 and d.get("total") == len(today_rows),
+              "sql default range remains today")
+
+        # Export and other endpoints accept yesterday.
+        st, hdrs, body = p.http(
+            "GET", "/api/sql/export.csv?range=yesterday", cookie=cookie)
+        txt = body.decode("utf-8", "replace")
+        check(st == 200 and "yesterday" in hdrs.get(
+            "content-disposition", "") and '"SELECT yest_mid"' in txt and
+            "today_early" not in txt,
+            "sql CSV export range=yesterday carries range and rows")
+        for path in ("/api/analysis?range=yesterday",
+                     "/api/analysis/compare?range=yesterday",
+                     "/api/analysis/timeseries?range=yesterday",
+                     "/api/analysis/timeseries/samples?range=yesterday",
+                     "/api/analysis/manual/runs?range=yesterday",
+                     "/api/analysis/export.json?range=yesterday&limit=50&top=20",
+                     "/api/analysis/compare/export.csv?range=yesterday"):
+            st, _, body = p.http("GET", path, cookie=cookie)
+            check(st == 200, "endpoint accepts range=yesterday: " + path)
+        st, _, body = p.http("GET", "/api/analysis?range=yesterday",
+                             cookie=cookie)
+        ya = json.loads(body)
+        check(st == 200 and ya.get("ready") is True and
+              ya.get("total") == len(yest_rows),
+              "analysis range=yesterday total (%s)" % ya.get("total"))
+        st, _, body = p.http(
+            "GET", "/api/analysis/export.json?range=yesterday&limit=50&top=20",
+            cookie=cookie)
+        ex = json.loads(body)
+        check(ex.get("meta", {}).get("range") == "yesterday" and
+              ex.get("summary", {}).get("primary", {}).get("total") ==
+              len(yest_rows),
+              "analysis export range=yesterday carries yesterday data")
+
+        # ---- 2. fine duration buckets and latency filters ----
+        st, _, body = p.http("GET", "/api/analysis?range=today",
+                             cookie=cookie)
+        a = json.loads(body)
+        dbk = a.get("duration_buckets", {})
+        expected_fine = {
+            "lt100ms": sum(1 for r in today_rows if r[2] < 100),
+            "ms100_500ms": sum(1 for r in today_rows if 100 <= r[2] < 500),
+            "ms500_1s": sum(1 for r in today_rows if 500 <= r[2] < 1000),
+            "s1_5": sum(1 for r in today_rows if 1000 <= r[2] < 5000),
+            "s5_10": sum(1 for r in today_rows if 5000 <= r[2] < 10000),
+            "gte10s": sum(1 for r in today_rows if r[2] >= 10000),
+        }
+        check(all(dbk.get(k) == v for k, v in expected_fine.items()),
+              "fine duration buckets match boundary rows (%s)" % dbk)
+        check(dbk.get("ms100_1s") ==
+              expected_fine["ms100_500ms"] + expected_fine["ms500_1s"] and
+              dbk.get("ge100ms") ==
+              sum(1 for r in today_rows if r[2] >= 100) and
+              dbk.get("ge500ms") ==
+              sum(1 for r in today_rows if r[2] >= 500) and
+              dbk.get("ge1000ms") ==
+              sum(1 for r in today_rows if r[2] >= 1000),
+              "legacy duration keys and >= summaries are consistent")
+        check(sum(expected_fine.values()) == len(today_rows),
+              "fine bucket counts sum to total")
+        check(a.get("avg_ms") is not None and
+              abs(float(a.get("avg_ms")) -
+                  sum(r[2] for r in today_rows) / len(today_rows)) < 0.02,
+              "analysis avg_ms matches sum/total (%s)" % a.get("avg_ms"))
+
+        def expect_sql_count(query, expected, label):
+            st, _, body = p.http("GET", "/api/sql?range=today&" + query,
+                                 cookie=cookie)
+            dd = json.loads(body)
+            check(st == 200 and dd.get("total") == expected,
+                  "sql %s filter count %s != %s" %
+                  (label, dd.get("total"), expected))
+
+        expect_sql_count("latency_bucket=lt100ms",
+                         sum(1 for r in today_rows if r[2] < 100), "lt100ms")
+        expect_sql_count("latency_bucket=ge100ms",
+                         sum(1 for r in today_rows if r[2] >= 100), "ge100ms")
+        expect_sql_count("latency_bucket=ge500ms",
+                         sum(1 for r in today_rows if r[2] >= 500), "ge500ms")
+        expect_sql_count("latency_bucket=ge1000ms",
+                         sum(1 for r in today_rows if r[2] >= 1000), "ge1000ms")
+        expect_sql_count("latency_bucket=ms100_500",
+                         sum(1 for r in today_rows if 100 <= r[2] < 500),
+                         "ms100_500")
+        expect_sql_count("duration=lt100ms",
+                         sum(1 for r in today_rows if r[2] < 100),
+                         "legacy duration=lt100ms")
+        expect_sql_count("latency_bucket=ge500ms&latency_side=replica",
+                         sum(1 for r in today_rows if r[3] >= 500),
+                         "replica ge500ms")
+        st, _, body = p.http(
+            "GET", "/api/sql?range=today&latency_bucket=ge500ms&"
+                   "limit=2&offset=1", cookie=cookie)
+        paged = json.loads(body)
+        check(st == 200 and paged.get("total") ==
+              sum(1 for r in today_rows if r[2] >= 500) and
+              len(paged.get("records", [])) <= 2 and
+              all(r.get("mysql_ms", 0) >= 500
+                  for r in paged.get("records", [])),
+              "sql latency filter applies to pagination and total")
+
+        exp_primary_ge500 = sum(1 for r in today_rows if r[2] >= 500)
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today&side=primary&"
+                   "latency_bucket=ge500ms", cookie=cookie)
+        fa = json.loads(body)
+        fb = fa.get("duration_buckets", {})
+        check(st == 200 and fa.get("total") == exp_primary_ge500 and
+              fb.get("ge100ms", 0) == exp_primary_ge500 and
+              all(r.get("mysql_ms", 0) >= 500 for r in fa.get("top_slow", [])),
+              "analysis side=primary latency filter applies to stats/top_slow")
+        exp_replica_ge500 = sum(1 for r in today_rows if r[3] >= 500)
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today&side=replica&"
+                   "latency_bucket=ge500ms", cookie=cookie)
+        ra = json.loads(body)
+        check(st == 200 and ra.get("total") == exp_replica_ge500 and
+              ra.get("replica", {}).get("total") == exp_replica_ge500 and
+              all(r.get("replica_ms", 0) >= 500
+                  for r in ra.get("replica", {}).get("top_slow", [])),
+              "analysis side=replica filters by replica_ms")
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today&side=primary&"
+                   "latency_bucket=ge500ms&group_sql=1", cookie=cookie)
+        ga = json.loads(body)
+        check(st == 200 and ga.get("group_sql") is True and
+              ga.get("total") == exp_primary_ge500,
+              "analysis latency filter keeps group_sql compatible")
+        st, _, body = p.http(
+            "GET", "/api/analysis/export.json?range=today&side=primary&"
+                   "latency_bucket=ge500ms&limit=50&top=20", cookie=cookie)
+        fex = json.loads(body)
+        check(st == 200 and
+              fex.get("summary", {}).get("primary", {}).get("total") ==
+              exp_primary_ge500 and
+              fex.get("meta", {}).get("latency_bucket") == "ge500ms",
+              "analysis export carries latency filter")
+        st, _, body = p.http(
+            "GET", "/api/sql/export.csv?range=today&latency_bucket=ge500ms",
+            cookie=cookie)
+        csv_text = body.decode("utf-8", "replace")
+        check(st == 200 and '"SELECT lat500"' in csv_text and
+              '"SELECT lat99"' not in csv_text,
+              "sql CSV export carries latency filter")
+
+        # Compare endpoint runs on the background worker and caches responses.
+        cmp_q = ("/api/analysis/compare?range=today&latency_bucket=ge500ms"
+                 "&limit=50")
+        deadline = time.time() + 5
+        cmp_done = None
+        while time.time() < deadline:
+            st, _, body = p.http("GET", cmp_q, cookie=cookie)
+            cmp_done = json.loads(body)
+            if cmp_done.get("ready") is True and \
+                    cmp_done.get("refreshing") is not True:
+                break
+            time.sleep(0.12)
+        check(st == 200 and cmp_done and cmp_done.get("ready") is True and
+              cmp_done.get("total", 0) >= 1,
+              "compare runs through background worker (%s)" %
+              (cmp_done and cmp_done.get("total")))
+        st, _, body = p.http("GET", cmp_q, cookie=cookie)
+        cmp_hit = json.loads(body)
+        check(st == 200 and cmp_hit.get("cache_hit") is True,
+              "compare snapshot reports cache_hit on repeat")
+
+        # Timeseries aggregation is also background + supports yesterday.
+        ts_q = ("/api/analysis/timeseries?range=today&mode=time&bucket=3600"
+                "&metric=mysql_ms")
+        deadline = time.time() + 5
+        ts_done = None
+        while time.time() < deadline:
+            st, _, body = p.http("GET", ts_q, cookie=cookie)
+            ts_done = json.loads(body)
+            if ts_done.get("ready") is True and \
+                    ts_done.get("refreshing") is not True:
+                break
+            time.sleep(0.12)
+        check(st == 200 and ts_done and ts_done.get("ready") is True and
+              sum(pt.get("total", {}).get("count", 0)
+                  for pt in ts_done.get("points", [])) == len(today_rows),
+              "timeseries background result covers today rows")
+
+        # ---- 3. yesterday vs today day-compare math ----
+        st, _, body = p.http("GET", "/api/analysis/day-compare", cookie=cookie)
+        dc = json.loads(body)
+        check(st == 200 and dc.get("ready") is True and
+              dc.get("today", {}).get("date") == today_date.isoformat() and
+              dc.get("yesterday", {}).get("date") == yest_date.isoformat(),
+              "day-compare returns today/yesterday local date labels")
+        tp = dc.get("today", {}).get("primary", {})
+        yp = dc.get("yesterday", {}).get("primary", {})
+        tr = dc.get("today", {}).get("replica", {})
+        yr = dc.get("yesterday", {}).get("replica", {})
+        check(tp.get("total") == len(today_rows) and
+              yp.get("total") == len(yest_rows),
+              "day-compare totals match range totals")
+        t_avg = sum(r[2] for r in today_rows) / len(today_rows)
+        y_avg = sum(r[2] for r in yest_rows) / len(yest_rows)
+        check(abs(float(tp.get("avg_ms", -1)) - t_avg) < 0.02 and
+              abs(float(yp.get("avg_ms", -1)) - y_avg) < 0.02,
+              "day-compare avg_ms math (%s/%s)" %
+              (tp.get("avg_ms"), yp.get("avg_ms")))
+        t_r_avg = sum(r[3] for r in today_rows) / len(today_rows)
+        y_r_avg = sum(r[3] for r in yest_rows) / len(yest_rows)
+        check(abs(float(tr.get("avg_ms", -1)) - t_r_avg) < 0.02 and
+              abs(float(yr.get("avg_ms", -1)) - y_r_avg) < 0.02,
+              "day-compare replica avg_ms math")
+        check(tp.get("p50_ms", -1) >= 0 and tp.get("p95_ms", 0) >=
+              tp.get("p50_ms", 0) and tp.get("max_ms") ==
+              max(r[2] for r in today_rows),
+              "day-compare percentiles/max are ordered")
+        check(tp.get("slow", {}).get("ge100ms") ==
+              sum(1 for r in today_rows if r[2] >= 100) and
+              tp.get("slow", {}).get("ge500ms") ==
+              sum(1 for r in today_rows if r[2] >= 500) and
+              tp.get("slow", {}).get("ge1000ms") ==
+              sum(1 for r in today_rows if r[2] >= 1000) and
+              abs(float(tp.get("slow_pct", {}).get("ge500ms", -1)) -
+                  exp_primary_ge500 * 100.0 / len(today_rows)) < 0.05,
+              "day-compare slow counts and ratios")
+        check(tp.get("success") == sum(1 for r in today_rows
+                                       if r[4] == "success") and
+              tp.get("status_counts", {}).get("inconsistent") == 1,
+              "day-compare status counts")
+        dap = dc.get("delta", {}).get("primary", {}).get("avg_ms", {})
+        check(abs(float(dap.get("abs", 0)) - (t_avg - y_avg)) < 0.02 and
+              abs(float(dap.get("pct", 0)) -
+                  (t_avg - y_avg) * 100.0 / y_avg) < 0.05 and
+              dap.get("direction") == ("slower" if t_avg > y_avg else "faster"),
+              "day-compare delta abs/pct/direction (%s)" % dap)
+        rvp = dc.get("replica_vs_primary", {})
+        t_imp = (t_avg - t_r_avg) * 100.0 / t_avg
+        y_imp = (y_avg - y_r_avg) * 100.0 / y_avg
+        check(abs(float(rvp.get("today", {}).get("avg_ms", {}).get(
+                  "improvement_pct", 999)) - t_imp) < 0.05 and
+              abs(float(rvp.get("yesterday", {}).get("avg_ms", {}).get(
+                  "improvement_pct", 999)) - y_imp) < 0.05 and
+              "today_speedup" in rvp.get("delta", {}),
+              "day-compare Wodenbase vs MySQL improvement/speedup")
+        # Empty date -> zeros, not an error.
+        st, _, body = p.http(
+            "GET", "/api/analysis/day-compare?date=2000-01-01",
+            cookie=cookie)
+        empty = json.loads(body)
+        check(st == 200 and empty.get("ready") is True and
+              empty.get("today", {}).get("primary", {}).get("total") == 0 and
+              empty.get("delta", {}).get("primary", {}).get("total", {}).get(
+                  "baseline_zero") is True,
+              "day-compare empty date returns zeros")
+        # base=yesterday accepted; invalid date returns zeros, not an error.
+        st, _, body = p.http(
+            "GET", "/api/analysis/day-compare?base=yesterday", cookie=cookie)
+        check(st == 200 and json.loads(body).get("today", {}).get(
+                  "date") == today_date.isoformat(),
+              "day-compare accepts base=yesterday")
+        st, _, body = p.http(
+            "GET", "/api/analysis/day-compare?date=not-a-date",
+            cookie=cookie)
+        bad_date = json.loads(body)
+        check(st == 200 and bad_date.get("today", {}).get(
+                  "primary", {}).get("total") == 0,
+              "day-compare invalid date returns zeros")
+
+        # ---- 4. cache snapshot metadata + background refresh ----
+        check(all(k in a for k in ("as_of", "as_of_id", "stale",
+                                   "refreshing", "ready")),
+              "analysis response exposes snapshot metadata")
+        # Insert a new row directly (simulating a writer committed after the
+        # snapshot) and force refresh; stale-while-revalidate returns quickly,
+        # then the background worker updates the snapshot.
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO sql_records (ts,connection_id,kind,sql,table_count,"
+            "status,mysql_ms,replica_ms,affected_rows,error,replica_engine,"
+            "db,manual_skip,tables) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (_utc_ts(today_date, 2, 0, 0), 9, "SELECT", "SELECT cache_new",
+             1, "success", 777, 888, 1, "", "mysql", "analytics_db", 0, ""))
+        conn.commit()
+        conn.close()
+        t0 = time.time()
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today&refresh=1", cookie=cookie)
+        first_ms = (time.time() - t0) * 1000.0
+        d = json.loads(body)
+        check(st == 200 and first_ms < 1000 and
+              (d.get("refreshing") is True or d.get("total") == len(today_rows) + 1),
+              "refresh returns stale snapshot quickly (%dms)" % int(first_ms))
+        refreshed = wait_analysis_fresh(
+            p, cookie, "range=today",
+            lambda x: x.get("total") == len(today_rows) + 1)
+        check(refreshed is not None and
+              refreshed.get("total") == len(today_rows) + 1 and
+              refreshed.get("ready") is True and
+              refreshed.get("refreshing") is False and
+              refreshed.get("stale") is False,
+              "background refresh eventually updates snapshot to new row")
+        # Day-compare snapshot refresh also picks up the new row.
+        st, _, body = p.http(
+            "GET", "/api/analysis/day-compare?refresh=1", cookie=cookie)
+        check(st == 200, "day-compare refresh accepted")
+        deadline = time.time() + 5
+        dc_new = None
+        while time.time() < deadline:
+            st, _, body = p.http("GET", "/api/analysis/day-compare",
+                                 cookie=cookie)
+            dc_new = json.loads(body)
+            if (dc_new.get("ready") is True and
+                    dc_new.get("refreshing") is not True and
+                    dc_new.get("today", {}).get("primary", {}).get(
+                        "total") == len(today_rows) + 1):
+                break
+            time.sleep(0.12)
+        check(dc_new and dc_new.get("today", {}).get("primary", {}).get(
+                  "total") == len(today_rows) + 1,
+              "day-compare background refresh updates after insert")
+
+        # Concurrent requests for the same query are safe (single-flight) and
+        # /api/status stays responsive.
+        results = []
+        status_lat = []
+
+        def hit_analysis():
+            t = time.time()
+            st2, _, b2 = p.http(
+                "GET", "/api/analysis?range=today&side=replica&"
+                       "latency_bucket=ge100ms", cookie=cookie)
+            results.append((st2, time.time() - t, b2))
+
+        def hit_status():
+            t = time.time()
+            st3, _, _ = p.http("GET", "/api/status", cookie=cookie)
+            status_lat.append((st3, time.time() - t))
+
+        threads = [threading.Thread(target=hit_analysis) for _ in range(6)]
+        threads += [threading.Thread(target=hit_status) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        check(all(st2 == 200 for st2, _, _ in results),
+              "concurrent analysis requests all return 200")
+        check(all(st3 == 200 and dt < 1.5 for st3, dt in status_lat),
+              "status stays responsive during concurrent analysis (%s)" %
+              [round(x[1], 3) for x in status_lat])
+        # Wait for that key to finish and verify it reports a valid result.
+        st, _, body = p.http(
+            "GET", "/api/analysis?range=today&side=replica&"
+                   "latency_bucket=ge100ms", cookie=cookie)
+        check(st == 200 and json.loads(body).get("ok") is True,
+              "concurrent analysis key returns ok")
+    finally:
+        out = p.output()
+        check("shutting down" in out or p.proc.poll() is not None,
+              "analytics proxy shuts down cleanly")
+        check("Segmentation fault" not in out and "Aborted" not in out,
+              "analytics proxy did not crash")
+
+
 def test_sql_records(binary, tmp, args):
     if not args.mysql_port:
         print("SKIP sql record tests (no --mysql-port)")
@@ -1324,10 +1798,11 @@ def test_sql_records(binary, tmp, args):
         conn.commit()
         conn.close()
 
-        st, _, body = p.http(
-            "GET", "/api/analysis?range=today", cookie=cookie)
-        with_rep = json.loads(body)
-        check(st == 200 and with_rep.get("replica", {}).get("total") ==
+        with_rep = wait_analysis_fresh(
+            p, cookie, "range=today",
+            lambda x: x.get("max_ms") == 1500)
+        check(with_rep is not None and
+              with_rep.get("replica", {}).get("total") ==
               with_rep.get("total"),
               "analysis primary and replica totals both include synthetic rows")
         check(with_rep.get("replica", {}).get("max_ms") == 1200 and
@@ -1420,8 +1895,19 @@ def test_sql_records(binary, tmp, args):
              db, 0, ""))
         conn.commit()
         conn.close()
-        st, _, body = p.http("GET", ts_path, cookie=cookie)
-        ts3 = json.loads(body)
+        deadline = time.time() + 5
+        ts3 = {}
+        while time.time() < deadline:
+            st, _, body = p.http(
+                "GET", ts_path + "&refresh=1", cookie=cookie)
+            ts3 = json.loads(body)
+            if (st == 200 and ts3.get("ready") is True and
+                    ts3.get("refreshing") is not True and
+                    ts3.get("incremental") is True and
+                    sum(pt["total"]["count"] for pt in ts3.get("points", []))
+                    == before_total + 1):
+                break
+            time.sleep(0.12)
         check(st == 200 and ts3.get("incremental") is True and
               sum(pt["total"]["count"] for pt in ts3.get("points", []))
               == before_total + 1,
@@ -1521,22 +2007,23 @@ def test_sql_records(binary, tmp, args):
         status_after_idempotent = json.loads(body)
         check(st == 200 and status_after_idempotent.get("failed") is False,
               "affected_rows (mysql=0, replica=1) does not latch replica")
-        st, _, body = p.http(
-            "GET", "/api/sql?range=today&status=tolerated&limit=50",
-            cookie=cookie)
-        tolerated_page = json.loads(body)
+        tolerated_page = wait_for_records(
+            p, cookie,
+            lambda d: any("rec_probe SET name='two'" in x.get("sql", "")
+                          for x in d.get("records", []))) or {}
         tolerated_rec = next(
             (x for x in tolerated_page.get("records", [])
              if "rec_probe SET name='two'" in x.get("sql", "")), None)
-        check(st == 200 and tolerated_rec is not None and
+        check(tolerated_rec is not None and
               tolerated_rec.get("status") == "tolerated" and
               ("差异已忽略" in tolerated_rec.get("error", "") or
                "affected rows" in tolerated_rec.get("error", "").lower()),
               "tolerated UPDATE is recorded and filterable by status")
-        st, _, body = p.http("GET", "/api/analysis?range=today",
-                             cookie=cookie)
-        tolerated_analysis = json.loads(body)
-        check(tolerated_analysis.get("status_counts", {}).get(
+        tolerated_analysis = wait_analysis_fresh(
+            p, cookie, "range=today",
+            lambda x: x.get("status_counts", {}).get("tolerated", 0) >= 1)
+        check(tolerated_analysis is not None and
+              tolerated_analysis.get("status_counts", {}).get(
                   "tolerated", 0) >= 1 and
               tolerated_analysis.get("replica", {}).get(
                   "status_counts", {}).get("tolerated", 0) >= 1,
@@ -1564,15 +2051,16 @@ def test_sql_records(binary, tmp, args):
         status_after_sym = json.loads(body)
         check(st == 200 and status_after_sym.get("failed") is False,
               "affected_rows (mysql=1, replica=0 matched) does not latch replica")
-        st, _, body = p.http(
-            "GET", "/api/sql?range=today&status=tolerated&limit=50",
-            cookie=cookie)
-        sym_page = json.loads(body)
+        sym_page = wait_for_records(
+            p, cookie,
+            lambda d: any("rec_probe SET name='after-idempotent'" in
+                          x.get("sql", "") for x in d.get("records", []))
+            ) or {}
         sym_rec = next(
             (x for x in sym_page.get("records", [])
              if "rec_probe SET name='after-idempotent'" in x.get("sql", "") and
              x.get("mysql_ms", 0) >= 0), None)
-        check(st == 200 and sym_rec is not None and
+        check(sym_rec is not None and
               sym_rec.get("status") == "tolerated",
               "symmetric idempotent UPDATE recorded tolerated (%s)" % (sym_rec,))
         ok, r = mysql_query(
@@ -3026,6 +3514,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="uvdbproxy-it-")
     try:
         test_console(args.binary, tmp)
+        test_analytics_features(args.binary, tmp)
         test_mysql_auth(args.binary, tmp)
         test_startup_guards(args.binary, tmp)
         test_upstream(args.binary, tmp, args)

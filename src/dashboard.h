@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +37,9 @@ class Dashboard {
   Dashboard& operator=(const Dashboard&) = delete;
 
   bool start(const Config& cfg, std::string* err);
+  // Stop the background analysis worker (joined; safe to call more than once)
+  // before the SQLite store is closed at process shutdown.
+  void shutdown();
 
   // Number of live admin sessions. Exposed for tests and status.
   std::size_t session_count();
@@ -149,6 +155,8 @@ class Dashboard {
                  uvcpp::uvcpp_http_response& resp);
   void route_analysis(uvcpp::uvcpp_http_request& req,
                       uvcpp::uvcpp_http_response& resp);
+  void route_analysis_day_compare(uvcpp::uvcpp_http_request& req,
+                                  uvcpp::uvcpp_http_response& resp);
   void route_analysis_compare(uvcpp::uvcpp_http_request& req,
                               uvcpp::uvcpp_http_response& resp);
   void route_analysis_compare_export(uvcpp::uvcpp_http_request& req,
@@ -241,6 +249,71 @@ class Dashboard {
     uint64_t built_ms = 0;
     std::string json;
   };
+  // Background single-worker analytics jobs + stale-while-revalidate snapshots.
+  // HTTP handlers never run heavy analytics on the libuv event-loop thread:
+  // they enqueue a single-flight job, wait briefly for a cold result, and
+  // otherwise return a loading/empty skeleton or a stale snapshot while the
+  // worker refreshes in the background.
+  enum class BgJobType {
+    kAnalysis, kCompare, kDayCompare, kSqlList, kTimeseries
+  };
+  struct BgJob {
+    BgJobType type = BgJobType::kAnalysis;
+    std::string key;
+    std::string range;
+    SqlQueryFilter filter;
+    int top_limit = 10;
+    SqlCompareFilter compare_filter;
+    std::string target_date;
+    std::string baseline_date;
+    SqlTimeseriesFilter ts_filter;
+    bool ts_id_mode = false;
+    std::string ts_inner_key;
+  };
+  struct BgSnapshot {
+    bool valid = false;
+    std::string payload;
+    uint64_t built_ms = 0;
+    std::string as_of;
+    int64_t as_of_id = 0;
+    std::string last_error;
+  };
+  struct BgJobError {
+    std::string error;
+    uint64_t at_ms = 0;
+  };
+  struct BgFetchResult {
+    int status = 200;
+    std::string body;
+    bool ready = false;
+    bool refreshing = false;
+    bool stale = false;
+  };
+  void analysis_worker_loop();
+  bool enqueue_bg_job_locked(const BgJob& job, uint64_t now_ms);
+  BgFetchResult fetch_bg_result(const BgJob& job, bool force_refresh,
+                                uint64_t cold_wait_ms);
+  std::string decorate_meta(const std::string& payload, bool ready,
+                            bool loading, bool stale, bool refreshing,
+                            bool cache_hit, const std::string& as_of,
+                            int64_t as_of_id, uint64_t age_ms,
+                            const std::string& last_error,
+                            bool include_cache_hit) const;
+  std::string run_bg_job(const BgJob& job, std::string* error,
+                         int64_t* max_id, std::string* as_of);
+  std::thread analysis_worker_;
+  std::mutex bg_mu_;
+  std::condition_variable bg_cv_;
+  std::deque<BgJob> bg_queue_;
+  std::set<std::string> bg_inflight_;
+  std::map<std::string, BgSnapshot> bg_snapshots_;
+  std::size_t bg_snapshot_bytes_ = 0;
+  std::map<std::string, BgJobError> bg_errors_;
+  std::atomic<bool> bg_stop_{false};
+  bool bg_started_ = false;
+  bool bg_running_ = false;
+  uint64_t bg_refresh_ms_ = 5000;
+  uint64_t bg_cold_wait_ms_ = 80;
   struct TsAgg {
     uint64_t count = 0;
     long double sum_ms = 0;
